@@ -42,7 +42,7 @@ bool HasNetworkService() {
 
 static bool QueryInterfaceCount(stduint& out_count) {
 	out_count = 0;
-#if (_ACCM & 0xFF00) == 0x8600
+#if CONFIG_ENABLE_NETWORK
 	stdsint rc = (stdsint)syscall(syscall_t::ROUT,
 		stduint(syscall_net_route_func_t::IPv4InterfaceCount),
 		_IMM(&out_count), sizeof(out_count));
@@ -54,7 +54,7 @@ static bool QueryInterfaceCount(stduint& out_count) {
 
 static bool QueryInterfaceByIndex(stduint index, syscall_net_interface_ipv4_t& out_iface) {
 	MemSet(&out_iface, 0, sizeof(out_iface));
-#if (_ACCM & 0xFF00) == 0x8600
+#if CONFIG_ENABLE_NETWORK
 	out_iface.link_index = uint16(index);
 	stdsint rc = (stdsint)syscall(syscall_t::ROUT,
 		stduint(syscall_net_route_func_t::IPv4Interface),
@@ -68,7 +68,7 @@ static bool QueryInterfaceByIndex(stduint index, syscall_net_interface_ipv4_t& o
 
 static bool QueryDefaultRoute(syscall_net_route_ipv4_t& out_route) {
 	MemSet(&out_route, 0, sizeof(out_route));
-#if (_ACCM & 0xFF00) == 0x8600
+#if CONFIG_ENABLE_NETWORK
 	stdsint rc = (stdsint)syscall(syscall_t::ROUT,
 		stduint(syscall_net_route_func_t::IPv4Default),
 		_IMM(&out_route), sizeof(out_route));
@@ -80,7 +80,7 @@ static bool QueryDefaultRoute(syscall_net_route_ipv4_t& out_route) {
 
 static bool QueryNetStats(syscall_net_stats_t& out_stats) {
 	MemSet(&out_stats, 0, sizeof(out_stats));
-#if (_ACCM & 0xFF00) == 0x8600
+#if CONFIG_ENABLE_NETWORK
 	stdsint rc = (stdsint)syscall(syscall_t::ROUT,
 		stduint(syscall_net_route_func_t::NetStats),
 		_IMM(&out_stats), sizeof(out_stats));
@@ -577,7 +577,7 @@ bool RunNetworkPopup(Size2 screen, stduint anchor_x) {
 						switched_if = true;
 					}
 				} else if (dhcp_was && !btn_net_dhcp.pressed && nmsg.event == SheetEvent::onClick && btn_net_dhcp.sheet_area.ifContain(nrel)) {
-					#if (_ACCM & 0xFF00) == 0x8600
+					#if CONFIG_ENABLE_NETWORK
 					(void)mcca_net_dhcp_renew();
 					#endif
 					(void)PollNetworkTrayState();

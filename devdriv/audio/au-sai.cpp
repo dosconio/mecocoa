@@ -57,7 +57,9 @@ namespace {
 
 	alignas(32) byte sai_conversion_buffer[BoardConfig::Sai::DmaBufferBytes / 2];
 
-	uni::AudioDeviceInterface* ProbeConfiguredCodec(bool& probe_completed) {
+	uni::AudioDeviceInterface* ProbeConfiguredCodec(bool& probe_completed,
+		DeviceI2cBusRuntime*& bus_runtime) {
+		bus_runtime = nullptr;
 		probe_completed = true;
 		if (!BoardConfig::AudioCodec::Enabled ||
 			!BoardConfig::AudioCodec::ControlBus ||
@@ -66,16 +68,17 @@ namespace {
 		probe_completed = false;
 		auto* bus_node = Devsman::FindNamedNode(DeviceNodeType::I2cBus,
 			BoardConfig::AudioCodec::ControlBus);
-		if (!bus_node || DeviceBusType(bus_node->fields.bus_type) != DeviceBusType::I2C ||
-			!bus_node->fields.binding.driver_data)
+		bus_runtime = Devsman::GetI2cBusRuntime(bus_node);
+		if (!bus_runtime)
 			return nullptr;
 		probe_completed = true;
-		auto& bus = *static_cast<uni::IIC_t*>(bus_node->fields.binding.driver_data);
+		auto& bus = bus_runtime->Bus();
 		for (stduint index = 0; index < BoardConfig::AudioCodec::CandidateCount; ++index) {
 			const auto& candidate = BoardConfig::AudioCodec::Candidates[index];
 			if (!candidate.Driver || !candidate.Driver->NodeName ||
 				!candidate.Driver->DriverName || !candidate.Driver->ProbeInitialize)
 				continue;
+			DeviceI2cBusLock guard(*bus_runtime);
 			auto* codec = candidate.Driver->ProbeInitialize(bus, candidate.Address);
 			if (!codec || !codec->isReady()) continue;
 			const auto name = String::newFormat("%s@%02X",
@@ -96,6 +99,7 @@ namespace {
 		uni::SAI_Block* block = nullptr;
 		const uni::DMAStream* stream = nullptr;
 		uni::AudioDeviceInterface* codec = nullptr;
+		DeviceI2cBusRuntime* codec_bus_runtime = nullptr;
 		byte* buffers[2]{};
 		uni::AudioPcmRefillHandler refill = nullptr;
 		void* refill_context = nullptr;
@@ -111,6 +115,8 @@ namespace {
 
 		bool SetCodecVolume(uint32 percent) {
 			if (!codec || !codec->isReady()) return false;
+			if (!codec_bus_runtime) return false;
+			DeviceI2cBusLock guard(*codec_bus_runtime);
 			bool result = true;
 			for (stduint channel = 0; channel < codec->getChannelCount(); ++channel)
 				result = codec->setVolume(channel, percent, percent) && result;
@@ -119,6 +125,8 @@ namespace {
 
 		bool SetCodecMute(bool value) {
 			if (!codec || !codec->isReady()) return false;
+			if (!codec_bus_runtime) return false;
+			DeviceI2cBusLock guard(*codec_bus_runtime);
 			bool result = true;
 			for (stduint channel = 0; channel < codec->getChannelCount(); ++channel)
 				result = codec->setMute(channel, value) && result;
@@ -129,7 +137,7 @@ namespace {
 			if (codec && codec->isReady()) return AudioHardwareProbeResult::Ready;
 			if (codec_probe_completed) return AudioHardwareProbeResult::Unavailable;
 			bool probe_completed = false;
-			codec = ProbeConfiguredCodec(probe_completed);
+			codec = ProbeConfiguredCodec(probe_completed, codec_bus_runtime);
 			codec_probe_completed = probe_completed;
 			if (!codec) return probe_completed
 				? AudioHardwareProbeResult::Unavailable
@@ -255,8 +263,11 @@ namespace {
 				.channels = 2,
 				.sample_rate = BoardConfig::Sai::OutputSampleRate,
 			};
-			if (!codec->setFormat(wire_format) || !codec->ConfigI2S(0, 16))
-				return false;
+			{
+				DeviceI2cBusLock guard(*codec_bus_runtime);
+				if (!codec->setFormat(wire_format) || !codec->ConfigI2S(0, 16))
+					return false;
+			}
 
 			refill = refill_handler;
 			refill_context = context;

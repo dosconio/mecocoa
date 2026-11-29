@@ -21,7 +21,7 @@ enum {
 	Task_ConsoleVideo,// [inner of Task_Console] manage mice and GUI
 	Task_FileSys,
 	Task_Devsman,
-	#if (_MCCA & 0xFF00) == 0x8600 || (_ACCM & 0xFF00) == 0x8600
+	#if CONFIG_ENABLE_NETWORK
 	Task_Net_Serv,
 	#endif
 	#if CONFIG_ENABLE_USB

@@ -12,7 +12,13 @@
 #include <cpp/System/Network/Layer/Transport/TCP.hpp>
 #include <cpp/System/Network/Layer/Transport/UDP.hpp>
 
-#if (_MCCA & 0xFF00) == 0x8600
+#if defined(_MCU_STM32H7x)
+bool EthernetPollLink();
+bool EthernetRegisterLinkDevice();
+bool EthernetResetBusReady();
+#endif
+
+#if CONFIG_ENABLE_NETWORK
 
 #ifndef NET_IPV4_PENDING_CAPACITY
 #define NET_IPV4_PENDING_CAPACITY 32U
@@ -104,6 +110,10 @@ namespace {
 	const uni::Network::IPv4Address NetStaticIPv4Gateway = {{ 10, 0, 2, 1 }};
 	uni::Network::LinkDevice* net_link_devices[NetLinkDeviceCapacity]{};
 	stduint net_link_device_count = 0;
+	uni::Network::LinkDevice* net_previous_default_link = nullptr;
+	stduint net_link_poll_deadline = 0;
+	bool net_local_eth_registration_attempted = false;
+	bool net_eth_bus_retry_armed = false;
 
 enum class NetIPv4ConfigSource : uint8 {
 	Static,
@@ -402,6 +412,7 @@ enum class NetIPv4ConfigSource : uint8 {
 	NetRemoteLinkState net_remote_link{};
 
 	void DispatchLinkFrame(uni::Network::LinkDevice& dev, const void* data, stduint length);
+	void PollLinkDevices();
 
 	class NetRemoteLinkDevice : public uni::Network::LinkDevice {
 	public:
@@ -2916,6 +2927,10 @@ enum class NetIPv4ConfigSource : uint8 {
 		if (net_fault.tx_held.valid && net_fault.tx_held.release_tick) {
 			ConsiderNetDeadline(valid, deadline, net_fault.tx_held.release_tick);
 		}
+		if (net_link_device_count) {
+			const stduint poll_deadline = net_link_poll_deadline ? net_link_poll_deadline : tick.load() + 1;
+			ConsiderNetDeadline(valid, deadline, poll_deadline);
+		}
 		return valid;
 	}
 
@@ -3214,7 +3229,17 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void SendICMPv4PortUnreachable(uni::Network::LinkDevice& dev,
-		const uni::Network::EthernetFrameView& frame, const uni::Network::IPv4PacketView& ipv4) {
+		const uni::Network::EthernetFrameView& frame, const uni::Network::IPv4PacketView& ipv4,
+		const uni::Network::UDPDatagramView& udp) {
+		// RFC 1122 section 3.2.2: suppress ICMP errors for broadcast, multicast and invalid sources.
+		if ((frame.destination.octet[0] & 1u) || (frame.source.octet[0] & 1u) ||
+			frame.source.isZero() || IsIPv4Broadcast(ipv4.destination) ||
+			ipv4.destination.octet[0] >= 224 || !IsIPv4LocalAddress(ipv4.destination) ||
+			!ipv4.source.octet[0] || ipv4.source.octet[0] >= 224 ||
+			IsIPv4Broadcast(ipv4.source) ||
+			(uni::Network::EthernetRead16(ipv4.header->flags_fragment) & 0x1FFFu)) return;
+		// Only a validated local unicast destination can become the reply source.
+		const auto reply_source = ipv4.destination;
 		const stduint quoted_payload = minof(stduint(8), ipv4.payload_length);
 		const stduint quoted_length = ipv4.header_length + quoted_payload;
 		const stduint icmp_length = uni::Network::ICMPv4HeaderLength + quoted_length;
@@ -3230,7 +3255,7 @@ enum class NetIPv4ConfigSource : uint8 {
 
 		auto* response_ipv4 = reinterpret_cast<uni::Network::IPv4Header*>(
 			net_buffers.tx + uni::Network::EthernetHeaderLength);
-		uni::Network::BuildIPv4Header(*response_ipv4, ipv4.destination, ipv4.source,
+		uni::Network::BuildIPv4Header(*response_ipv4, reply_source, ipv4.source,
 			uint8(uni::Network::IPv4Protocol::ICMP), uint16(ipv4_length), net_ipv4_identification++);
 
 		auto* icmp = net_buffers.tx + uni::Network::EthernetHeaderLength + uni::Network::IPv4MinHeaderLength;
@@ -3251,7 +3276,13 @@ enum class NetIPv4ConfigSource : uint8 {
 			frame_length,
 		};
 		const stdsint sent = SendLinkFrameOrLoopback(dev, reply, ipv4.source);
-		if (sent <= 0) plogwarn("[Net] icmp port unreachable send failed");
+		if (sent <= 0) {
+			plogwarn("[Net] icmp port unreachable send failed result=%d UDP=%u.%u.%u.%u:%u -> %u.%u.%u.%u:%u",
+				(int)sent, (unsigned)ipv4.source.octet[0], (unsigned)ipv4.source.octet[1],
+				(unsigned)ipv4.source.octet[2], (unsigned)ipv4.source.octet[3], (unsigned)udp.source_port,
+				(unsigned)ipv4.destination.octet[0], (unsigned)ipv4.destination.octet[1],
+				(unsigned)ipv4.destination.octet[2], (unsigned)ipv4.destination.octet[3], (unsigned)udp.destination_port);
+		}
 		else {
 			net_stats.tx_icmp++;
 			net_stats.icmp_unreachable_tx++;
@@ -3299,7 +3330,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		auto handler = FindUdpPortHandler(udp.destination_port);
 		if (!handler) {
 			net_stats.udp_no_port++;
-			SendICMPv4PortUnreachable(dev, frame, ipv4);
+			SendICMPv4PortUnreachable(dev, frame, ipv4, udp);
 			return;
 		}
 		NetUdpPacket packet{
@@ -3315,7 +3346,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		};
 		if (!handler(dev, packet)) {
 			net_stats.udp_no_port++;
-			SendICMPv4PortUnreachable(dev, frame, ipv4);
+			SendICMPv4PortUnreachable(dev, frame, ipv4, udp);
 		}
 	}
 
@@ -3746,6 +3777,48 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 	}
 
+	void PollLinkDevices() {
+#if defined(_MCU_STM32H7x)
+		(void)EthernetPollLink();
+#endif
+		auto* default_device = FindDefaultLinkDevice();
+		if (default_device != net_previous_default_link) {
+			net_previous_default_link = default_device;
+			if (default_device && default_device != &net_remote_link_device)
+				(void)StartDhcpDiscovery();
+		}
+		if (!net_buffers.rx) return;
+		for0(device_index, net_link_device_count) {
+			auto* device = net_link_devices[device_index];
+			if (!device || device == &net_remote_link_device ||
+				device->getLinkState() != uni::Network::LinkState::Up) continue;
+			for (unsigned packet = 0; packet < 8; ++packet) {
+				uni::Network::LinkMutableFrameView frame{net_buffers.rx, NetFrameBufferSize, 0};
+				const stdsint received = device->Receive(frame);
+				if (received <= 0) break;
+				if (frame.length > NetFrameBufferSize) break;
+				DispatchLinkFrame(*device, frame.data, frame.length);
+			}
+		}
+	}
+
+	void RegisterConfiguredEthernet() {
+#if defined(_MCU_STM32H7x)
+		if (net_local_eth_registration_attempted || !net_buffers.IsReady()) return;
+		if (!EthernetResetBusReady()) {
+			if (!net_eth_bus_retry_armed) {
+				net_eth_bus_retry_armed = Systime::AppendDriverMessage(
+					maxof(stduint(1), CONFIG_SysTickFreq / 4), Task_Net_Serv,
+					_IMM(NetworkMsg::TIMER_REFRESH), 0);
+			}
+			return;
+		}
+		net_eth_bus_retry_armed = false;
+		net_local_eth_registration_attempted = true;
+		if (!EthernetRegisterLinkDevice()) plogwarn("[Net] ETH link-device registration failed");
+#endif
+	}
+
 	void RegisterBuiltinUdpPorts() {
 		if (!RegisterUdpPortHandler(NetUdpEchoPort, HandleUdpEchoDatagram)) {
 			plogwarn("[Net] udp echo port registration failed");
@@ -3782,6 +3855,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			net_remote_link.name[0] ? net_remote_link.name : "(unnamed)",
 			(unsigned)sig_src, (unsigned)attach.mtu);
 		if (net_remote_link.state == uni::Network::LinkState::Up) {
+			net_previous_default_link = &net_remote_link_device;
 			(void)StartDhcpDiscovery();
 		}
 		return true;
@@ -3806,6 +3880,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			syscall(syscall_t::REST, 1, 10);
 			return;
 		}
+		RegisterConfiguredEthernet();
 		stduint sig_type = 0;
 		stduint sig_src = 0;
 		auto* msgbuf = net_buffers.driver_frame;
@@ -3837,6 +3912,8 @@ enum class NetIPv4ConfigSource : uint8 {
 			ArmNetServiceTimer();
 			return;
 		case NetworkMsg::TIMER_REFRESH:
+			net_eth_bus_retry_armed = false;
+			RegisterConfiguredEthernet();
 			ProcessNetTimers();
 			ArmNetServiceTimer();
 			return;
@@ -3847,6 +3924,10 @@ enum class NetIPv4ConfigSource : uint8 {
 				net_timer_armed = false;
 				net_timer_deadline = 0;
 				ProcessNetTimers();
+				RegisterConfiguredEthernet();
+				PollLinkDevices();
+				if (net_link_device_count)
+					net_link_poll_deadline = tick.load() + maxof(stduint(1), Systime::GetTickFrequency() / 1000);
 			}
 			ArmNetServiceTimer();
 			return;
@@ -3866,6 +3947,10 @@ bool Devsman::RegisterLinkDevice(uni::Network::LinkDevice* device) {
 	}
 	if (net_link_device_count >= NetLinkDeviceCapacity) return false;
 	net_link_devices[net_link_device_count++] = device;
+	if (!net_link_poll_deadline) {
+		const stduint interval = maxof(stduint(1), Systime::GetTickFrequency() / 1000);
+		net_link_poll_deadline = tick.load() + interval;
+	}
 	ploginfo("[Net] registered link device %s mtu=%u",
 		device->getName() ? device->getName() : "(unnamed)",
 		(unsigned)device->getMtu());
@@ -5281,7 +5366,11 @@ bool Devsman::ReleaseDhcp() {
 void serv_netw_loop() {
 	RegisterBuiltinUdpPorts();
 	ploginfo("[Net] Service thread start pid=%u", Taskman::CurrentPID());
+	if (!EnsureNetServiceBuffers()) plogwarn("[Net] frame buffer allocation failed");
+	RegisterConfiguredEthernet();
 	ProcessNetTimers();
+	PollLinkDevices();
+	if (net_link_device_count) net_link_poll_deadline = tick.load() + maxof(stduint(1), Systime::GetTickFrequency() / 1000);
 	ArmNetServiceTimer();
 	while (true) {
 		NetServiceHandleMessage();

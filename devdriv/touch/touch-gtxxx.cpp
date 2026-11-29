@@ -54,7 +54,8 @@ namespace {
 		uint16 error_register = 0;
 		volatile stduint interrupts = 0;
 	private:
-		Gt1xxIic& iic;
+		uni::IIC_t* iic = nullptr;
+		DeviceI2cBusRuntime* bus_runtime = nullptr;
 		uni::GPIN& reset;
 		uni::GPIN& interrupt;
 		uni::Size2 screen;
@@ -70,30 +71,34 @@ namespace {
 		uint64 elapsed_ticks_ = 0;
 
 		bool SendChecked(byte value, byte stage) {
-			if (iic << value) return true;
+			if (*iic << value) return true;
 			ack_stage = stage;
-			iic.SendStop();
+			iic->SendStop();
 			return false;
 		}
 		bool AddressRegister(uint16 reg) {
 			ack_stage = 0xFF;
 			error_register = reg;
-			iic.SendStart();
+			iic->SendStart();
 			return SendChecked(byte(BoardConfig::Touch::Address7 << 1), 0) &&
 				SendChecked(byte(reg >> 8), 1) && SendChecked(byte(reg), 2);
 		}
 		bool ReadRegister(uint16 reg, byte* data, unsigned length) {
+			if (!bus_runtime) return false;
+			DeviceI2cBusLock guard(*bus_runtime);
 			if (!AddressRegister(reg)) return false;
-			iic.SendStart();
+			iic->SendStart();
 			if (!SendChecked(byte((BoardConfig::Touch::Address7 << 1) | 1), 3)) return false;
-			for (unsigned i = 0; i < length; ++i) data[i] = iic.ReadByte(true, i + 1 < length);
-			iic.SendStop();
-			return !iic.getError();
+			for (unsigned i = 0; i < length; ++i) data[i] = iic->ReadByte(true, i + 1 < length);
+			iic->SendStop();
+			return !iic->getError();
 		}
 		bool WriteRegister(uint16 reg, byte value) {
+			if (!bus_runtime) return false;
+			DeviceI2cBusLock guard(*bus_runtime);
 			if (!AddressRegister(reg) || !SendChecked(value, 4)) return false;
-			iic.SendStop();
-			return !iic.getError();
+			iic->SendStop();
+			return !iic->getError();
 		}
 		static uint16 Read16(const byte* p) { return uint16(p[0] | (uint16(p[1]) << 8)); }
 		TouchReadStatus FinishFrame(uni::TouchFrameWriter& target) {
@@ -109,14 +114,18 @@ namespace {
 			return TouchReadStatus::Frame;
 		}
 	public:
-		Gt1xxController(Gt1xxIic& bus, uni::GPIN& rst, uni::GPIN& irq, uni::Size2 size)
-			: iic(bus), reset(rst), interrupt(irq), screen(size) {}
+		Gt1xxController(uni::GPIN& rst, uni::GPIN& irq, uni::Size2 size)
+			: reset(rst), interrupt(irq), screen(size) {}
+
+		void BindBus(DeviceI2cBusRuntime& runtime) {
+			bus_runtime = &runtime;
+			iic = &runtime.Bus();
+		}
 
 		bool Initialize() {
 			raw_.reset(new (std::nothrow_t{}) byte[BoardConfig::Touch::MaxContacts * 8]);
 			latest_.reset(new (std::nothrow_t{}) uni::TouchContact[BoardConfig::Touch::MaxContacts]);
 			if (!raw_ || !latest_) return false;
-			iic.Initialize();
 			// INT selects the seven-bit address while reset is asserted.
 			reset.setMode(uni::GPIOMode::OUT_PushPull);
 			reset = false;
@@ -267,6 +276,7 @@ namespace {
 		uni::TouchControlBlock control;
 		DeviceNode* bus_node = nullptr;
 		DeviceNode* device_node = nullptr;
+		bool owns_bus_node = false;
 		uni::TouchFrameToken capture_token;
 		uni::TouchFrameWriter capture_target;
 		bool capture_active = false;
@@ -279,7 +289,7 @@ namespace {
 		TouchRuntime(const uni::Size2& screen)
 			: bus(uni::GPIO[BoardConfig::Touch::SdaPort][BoardConfig::Touch::SdaPin],
 				uni::GPIO[BoardConfig::Touch::SclPort][BoardConfig::Touch::SclPin]),
-			controller(bus, uni::GPIO[BoardConfig::Touch::ResetPort][BoardConfig::Touch::ResetPin],
+			controller(uni::GPIO[BoardConfig::Touch::ResetPort][BoardConfig::Touch::ResetPin],
 				uni::GPIO[BoardConfig::Touch::InterruptPort][BoardConfig::Touch::InterruptPin], screen) {}
 	};
 
@@ -290,10 +300,11 @@ namespace {
 			ready = Devsman::UnregisterDevice(runtime.device_node);
 			if (ready) runtime.device_node = nullptr;
 		}
-		if (ready && runtime.bus_node) {
+		if (ready && runtime.bus_node && runtime.owns_bus_node) {
 			ready = Devsman::UnregisterBus(runtime.bus_node);
 			if (ready) runtime.bus_node = nullptr;
 		}
+		else if (ready) runtime.bus_node = nullptr;
 		if (restore_interrupts) IC.enInterrupt(true);
 		return ready;
 	}
@@ -309,12 +320,26 @@ namespace {
 		const auto bus_name = String::newFormat("i2c-soft@P%c%u-P%c%u",
 			(int)BoardConfig::Touch::SclPort, (unsigned)BoardConfig::Touch::SclPin,
 			(int)BoardConfig::Touch::SdaPort, (unsigned)BoardConfig::Touch::SdaPin);
-		runtime.bus_node = Devsman::RegisterBus(DeviceBusType::I2C, DeviceNodeType::I2cBus,
-			bus_name.reference(), nullptr, "i2c-soft", static_cast<uni::IIC_SOFT*>(&runtime.bus));
-		bool ready = runtime.bus_node &&
-			Devsman::AddPinResource(runtime.bus_node, 0, "SCL", BoardConfig::Touch::SclPort, BoardConfig::Touch::SclPin) &&
-			Devsman::AddPinResource(runtime.bus_node, 1, "SDA", BoardConfig::Touch::SdaPort, BoardConfig::Touch::SdaPin) &&
-			Devsman::AddConfigurationResource(runtime.bus_node, 0, "delay-loops", BoardConfig::Touch::IicDelayLoops);
+		runtime.bus_node = Devsman::FindNamedNode(DeviceNodeType::I2cBus, bus_name.reference());
+		bool ready = true;
+		if (runtime.bus_node) {
+			auto* bus_runtime = Devsman::GetI2cBusRuntime(runtime.bus_node);
+			ready = bus_runtime != nullptr;
+			if (ready) runtime.controller.BindBus(*bus_runtime);
+		}
+		else {
+			runtime.bus.Initialize();
+			bool created = false;
+			runtime.bus_node = Devsman::RegisterBus(DeviceBusType::I2C, DeviceNodeType::I2cBus,
+				bus_name.reference(), nullptr, "i2c-soft", static_cast<uni::IIC_SOFT*>(&runtime.bus), &created);
+			runtime.owns_bus_node = created;
+			auto* bus_runtime = Devsman::GetI2cBusRuntime(runtime.bus_node);
+			ready = runtime.bus_node && bus_runtime &&
+				Devsman::AddPinResource(runtime.bus_node, 0, "SCL", BoardConfig::Touch::SclPort, BoardConfig::Touch::SclPin) &&
+				Devsman::AddPinResource(runtime.bus_node, 1, "SDA", BoardConfig::Touch::SdaPort, BoardConfig::Touch::SdaPin) &&
+				Devsman::AddConfigurationResource(runtime.bus_node, 0, "delay-loops", BoardConfig::Touch::IicDelayLoops);
+			if (ready) runtime.controller.BindBus(*bus_runtime);
+		}
 		if (ready) {
 			const auto name = String::newFormat("touch@%02X", (unsigned)BoardConfig::Touch::Address7);
 			runtime.device_node = Devsman::RegisterDevice(runtime.bus_node, DeviceNodeType::I2cDevice,
@@ -514,19 +539,23 @@ uni::TouchTrait* TouchGt1xx::Initialize(const uni::Size2& screen) {
 		return nullptr;
 	}
 	auto& touch = runtime->controller;
-	if (!touch.Initialize() || !runtime->storage.Initialize(BoardConfig::Touch::MaxContacts, kTouchFrameSlots) ||
-		!runtime->control.Initialize(touch, runtime->storage)) {
-		plogerro("[TOUCH B] init failed reg=%04X ack_stage=%u PID=%02X%02X%02X%02X; display stays active",
-			(unsigned)touch.error_register, (unsigned)touch.ack_stage, (unsigned)touch.pid[0],
-			(unsigned)touch.pid[1], (unsigned)touch.pid[2], (unsigned)touch.pid[3]);
-		delete runtime;
-		return nullptr;
-	}
 	if (!RegisterTouchTopology(*runtime)) {
 		plogerro("[TOUCH] topology registration failed");
 		if (UnregisterTouchTopology(*runtime)) delete runtime;
 		else {
 			plogerro("[TOUCH] cannot remove incomplete topology; runtime retained");
+			touch_runtime = runtime;
+		}
+		return nullptr;
+	}
+	if (!touch.Initialize() || !runtime->storage.Initialize(BoardConfig::Touch::MaxContacts, kTouchFrameSlots) ||
+		!runtime->control.Initialize(touch, runtime->storage)) {
+		plogerro("[TOUCH B] init failed reg=%04X ack_stage=%u PID=%02X%02X%02X%02X; display stays active",
+			(unsigned)touch.error_register, (unsigned)touch.ack_stage, (unsigned)touch.pid[0],
+			(unsigned)touch.pid[1], (unsigned)touch.pid[2], (unsigned)touch.pid[3]);
+		if (UnregisterTouchTopology(*runtime)) delete runtime;
+		else {
+			plogerro("[TOUCH] cannot remove failed topology; runtime retained");
 			touch_runtime = runtime;
 		}
 		return nullptr;

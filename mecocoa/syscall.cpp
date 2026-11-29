@@ -651,7 +651,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	case syscall_net_route_func_t::IPv4Default: {
 		syscall_net_route_ipv4_t route{};
 		if (p2 < sizeof(route)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		if (!Devsman::GetDefaultIPv4Route(&route, sizeof(route))) return -1;
 		MccaMemCopyP((void*)p1, pb, false, &route, nullptr, true, sizeof(route));
 		return 0;
@@ -661,7 +661,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::IPv4InterfaceCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::LinkDeviceCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -670,7 +670,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::IPv4Interface: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_interface_ipv4_t iface{};
 		if (p2 < sizeof(iface)) return -1;
 		MccaMemCopyP(&iface, nullptr, true, (void*)p1, pb, false, sizeof(iface));
@@ -683,7 +683,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::IPv4ApplyConfig: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_config_ipv4_t config{};
 		if (p2 < sizeof(config)) return -1;
 		MccaMemCopyP(&config, nullptr, true, (void*)p1, pb, false, sizeof(config));
@@ -694,7 +694,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::IPv4ArpCacheCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::IPv4ArpCacheCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -703,7 +703,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::IPv4ArpCacheEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_arp_ipv4_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -717,7 +717,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::TCPListenerCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::TcpListenerCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -726,7 +726,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::TCPListenerEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_tcp_listener_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -740,7 +740,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::TCPConnectionCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::TcpConnectionCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -749,7 +749,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::TCPConnectionEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_tcp_connection_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -762,7 +762,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::NetStats: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_stats_t stats{};
 		if (p2 < sizeof(stats)) return -1;
 		if (!Devsman::GetNetStats(&stats, sizeof(stats))) return -1;
@@ -773,14 +773,14 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DHCPRenew: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		return Devsman::RenewDhcp() ? 0 : -1;
 		#else
 		return -1;
 		#endif
 	}
 	case syscall_net_route_func_t::DHCPRelease: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		return Devsman::ReleaseDhcp() ? 0 : -1;
 		#else
 		return -1;
@@ -788,7 +788,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::UDPInboxCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::UdpInboxCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -797,7 +797,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::UDPInboxEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_udp_inbox_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -811,7 +811,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::UDPPendingCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::PendingUdpCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -820,7 +820,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::UDPPendingEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_pending_udp_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -834,7 +834,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	}
 	case syscall_net_route_func_t::DNSCacheCount: {
 		if (p2 < sizeof(stduint)) return -1;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		const stduint count = Devsman::DnsCacheCount();
 		MccaMemCopyP((void*)p1, pb, false, &count, nullptr, true, sizeof(count));
 		return 0;
@@ -843,7 +843,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DNSCacheEntry: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_dns_cache_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -856,7 +856,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DNSCacheStore: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_dns_cache_t entry{};
 		if (p2 < sizeof(entry)) return -1;
 		MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -866,7 +866,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DNSCacheClear: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		if (p1 && p2 >= sizeof(syscall_net_dns_cache_t)) {
 			syscall_net_dns_cache_t entry{};
 			MccaMemCopyP(&entry, nullptr, true, (void*)p1, pb, false, sizeof(entry));
@@ -878,7 +878,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DNSSetServer: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_dns_server_t server{};
 		if (p2 < sizeof(server.address)) return -1;
 		const stduint copy_length = p2 < sizeof(server) ? p2 : sizeof(server);
@@ -905,7 +905,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::DNSGetServers: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_dns_server_t server{};
 		if (p2 < sizeof(server)) return -1;
 		uni::Network::IPv4Address addresses[syscall_net_dns_server_capacity]{};
@@ -924,7 +924,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::FaultGet: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_fault_t state{};
 		if (p2 < sizeof(state)) return -1;
 		if (!Devsman::GetNetFault(&state, sizeof(state))) return -1;
@@ -935,7 +935,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::FaultSet: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		syscall_net_fault_t config{};
 		if (p2 < sizeof(config)) return -1;
 		MccaMemCopyP(&config, nullptr, true, (void*)p1, pb, false, sizeof(config));
@@ -945,7 +945,7 @@ DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 		#endif
 	}
 	case syscall_net_route_func_t::FaultReset: {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		return Devsman::ResetNetFault() ? 0 : -1;
 		#else
 		return -1;
@@ -1499,7 +1499,7 @@ DEFSYSC sysc_TEST(stduint t, stduint e, stduint s) {
 			#endif
 			break;
 		case TestFeature_Network:
-			#if (_MCCA & 0xFF00) == 0x8600
+			#if CONFIG_ENABLE_NETWORK
 			service = Taskman::Locate(Task_Net_Serv);
 			#endif
 			break;

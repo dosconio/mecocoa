@@ -66,21 +66,25 @@ namespace {
 			func_delay = PowerIicDelay;
 			setMode();
 		}
-		bool SetPower(bool enabled) {
-			SendStart();
-			Send(byte((Board::PowerAddress7 << 1) | 1), true);
-			if (getError()) { SendStop(); return false; }
-			byte value = ReadByte(true, false);
-			SendStop();
-			if (getError()) return false;
+		static bool SetPower(DeviceNode* bus_node, bool enabled) {
+			auto* bus_runtime = Devsman::GetI2cBusRuntime(bus_node);
+			if (!bus_runtime) return false;
+			DeviceI2cBusLock guard(*bus_runtime);
+			auto& bus = bus_runtime->Bus();
+			bus.SendStart();
+			bus.Send(byte((Board::PowerAddress7 << 1) | 1), true);
+			if (bus.getError()) { bus.SendStop(); return false; }
+			byte value = bus.ReadByte(true, false);
+			bus.SendStop();
+			if (bus.getError()) return false;
 			const byte bit = byte(1u << Board::PowerBit);
 			if (enabled == bool(Board::PowerActiveHigh)) value |= bit;
 			else value &= byte(~bit);
-			SendStart(Board::PowerAddress7);
-			if (getError()) { SendStop(); return false; }
-			Send(value, true);
-			SendStop();
-			return !getError();
+			bus.SendStart(Board::PowerAddress7);
+			if (bus.getError()) { bus.SendStop(); return false; }
+			bus.Send(value, true);
+			bus.SendStop();
+			return !bus.getError();
 		}
 	};
 
@@ -145,6 +149,7 @@ namespace {
 		DeviceNode* node = nullptr;
 		DeviceNode* power_bus_node = nullptr;
 		DeviceNode* power_device_node = nullptr;
+		bool owns_power_bus_node = false;
 		stduint owner_tid;
 		UsbRole hardware_role = UsbRole::None;
 		SwitchPhase phase = SwitchPhase::Idle;
@@ -183,10 +188,11 @@ namespace {
 			ready = Devsman::UnregisterDevice(runtime.power_device_node);
 			if (ready) runtime.power_device_node = nullptr;
 		}
-		if (ready && runtime.power_bus_node) {
+		if (ready && runtime.power_bus_node && runtime.owns_power_bus_node) {
 			ready = Devsman::UnregisterBus(runtime.power_bus_node);
 			if (ready) runtime.power_bus_node = nullptr;
 		}
+		else if (ready) runtime.power_bus_node = nullptr;
 		if (restore_interrupts) IC.enInterrupt(true);
 		return ready;
 	}
@@ -195,12 +201,22 @@ namespace {
 		const bool restore_interrupts = IC.TryMaskInterrupt();
 		const auto bus_name = String::newFormat("i2c-soft@P%c%u-P%c%u",
 			(int)Board::SclPort, (unsigned)Board::SclPin, (int)Board::SdaPort, (unsigned)Board::SdaPin);
-		runtime.power_bus_node = Devsman::RegisterBus(DeviceBusType::I2C, DeviceNodeType::I2cBus,
-			bus_name.reference(), nullptr, "i2c-soft", static_cast<uni::IIC_SOFT*>(&runtime.power));
-		bool ready = runtime.power_bus_node &&
-			Devsman::AddPinResource(runtime.power_bus_node, 0, "SCL", Board::SclPort, Board::SclPin) &&
-			Devsman::AddPinResource(runtime.power_bus_node, 1, "SDA", Board::SdaPort, Board::SdaPin) &&
-			Devsman::AddConfigurationResource(runtime.power_bus_node, 0, "delay-loops", Board::IicDelayLoops);
+		runtime.power_bus_node = Devsman::FindNamedNode(DeviceNodeType::I2cBus, bus_name.reference());
+		bool ready = true;
+		if (runtime.power_bus_node) {
+			ready = Devsman::GetI2cBusRuntime(runtime.power_bus_node) != nullptr;
+		}
+		else {
+			runtime.power.Initialize();
+			bool created = false;
+			runtime.power_bus_node = Devsman::RegisterBus(DeviceBusType::I2C, DeviceNodeType::I2cBus,
+				bus_name.reference(), nullptr, "i2c-soft", static_cast<uni::IIC_SOFT*>(&runtime.power), &created);
+			runtime.owns_power_bus_node = created;
+			ready = runtime.power_bus_node && Devsman::GetI2cBusRuntime(runtime.power_bus_node) &&
+				Devsman::AddPinResource(runtime.power_bus_node, 0, "SCL", Board::SclPort, Board::SclPin) &&
+				Devsman::AddPinResource(runtime.power_bus_node, 1, "SDA", Board::SdaPort, Board::SdaPin) &&
+				Devsman::AddConfigurationResource(runtime.power_bus_node, 0, "delay-loops", Board::IicDelayLoops);
+		}
 		if (ready) {
 			const auto name = String::newFormat("gpio-expander@%02X", (unsigned)Board::PowerAddress7);
 			runtime.power_device_node = Devsman::RegisterDevice(runtime.power_bus_node,
@@ -520,7 +536,7 @@ namespace {
 		HCD2.setInterrupt(nullptr);
 		runtime.hardware_role = UsbRole::None;
 		runtime.phase = SwitchPhase::Idle;
-		return runtime.power.SetPower(false);
+		return PowerIic::SetPower(runtime.power_bus_node, false);
 	}
 
 	void FailTransition(OtgRuntime& runtime, UsbRoleError error) {
@@ -646,7 +662,7 @@ namespace {
 			HCD2.SOFHandler = HostSof;
 			HCD2.NotifyURBChangeHandler = HostUrbCompleted;
 			HCD2.setInterruptPriority(1, 0);
-			if (!runtime.power.SetPower(true)) { FailTransition(runtime, UsbRoleError::Power); return; }
+			if (!PowerIic::SetPower(runtime.power_bus_node, true)) { FailTransition(runtime, UsbRoleError::Power); return; }
 			runtime.phase = SwitchPhase::HostPowerWait;
 			if (!ArmTimer(runtime, Board::PowerStableMs))
 				FailTransition(runtime, UsbRoleError::Notification);
@@ -897,7 +913,6 @@ bool Devsman::InitializeOTG(stduint owner_tid) {
 	runtime->descriptors.GetLangIDStrDescriptor = GetLanguageDescriptor;
 	runtime->descriptors.GetManufacturerStrDescriptor = GetManufacturerDescriptor;
 	runtime->descriptors.GetProductStrDescriptor = GetProductDescriptor;
-	runtime->power.Initialize();
 	if (!RegisterPowerTopology(*runtime))
 		plogwarn("[USB OTG2] power topology registration failed");
 	HCD2.base = PCD2.base = _OTG2_FS_ADDR;
@@ -906,7 +921,7 @@ bool Devsman::InitializeOTG(stduint owner_tid) {
 	HIDMouseDriver::default_observer = OtgMouseReport;
 	HIDKeyboardDriver::default_observer = OtgKeyboardReport;
 	#endif
-	const bool power_off = runtime->power.SetPower(false);
+	const bool power_off = PowerIic::SetPower(runtime->power_bus_node, false);
 	if (!power_off) {
 		runtime->status.state = UsbRoleState::Fault;
 		runtime->status.error = UsbRoleError::Power;

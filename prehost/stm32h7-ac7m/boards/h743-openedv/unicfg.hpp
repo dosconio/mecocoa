@@ -11,6 +11,7 @@
 #include <c/driver/RealtimeClock.h>
 #include <cpp/MCU/_DEVLIST/DEVL-STM32.h>
 #include "../../../../devdriv/audio/aucoder.hpp"
+#include "../../../../devdriv/net/netphy.hpp"
 
 #define BOARD_CONFIG_GPIO_DEVICES 1
 
@@ -23,6 +24,30 @@ namespace BoardConfig {
 		constexpr bool Dma1Enabled = true;
 		constexpr bool Dma2Enabled = false;
 	}
+	struct Ethernet {
+		static constexpr bool Enabled = true;
+		struct PinConfig {
+			unsigned Port, Pin, AlternateFunction;
+		};
+		inline static constexpr PinConfig Pins[] = {
+			{ 'A', 1, 11 }, { 'A', 2, 11 }, { 'A', 7, 11 }, { 'B', 11, 11 },
+			{ 'C', 1, 11 }, { 'C', 4, 11 }, { 'C', 5, 11 }, { 'G', 13, 11 }, { 'G', 14, 11 },
+		};
+		static constexpr stduint DescriptorCount = 4;
+		static constexpr stduint DescriptorBase = 0x30040000;
+		static constexpr stduint ReceiveBufferBase = 0x30040200;
+		static constexpr stduint ReceiveBufferSize = 1536;
+		static constexpr stduint DmaMemorySize = 8192;
+		inline static constexpr byte MacAddress[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x96 };
+	};
+	struct EthernetPhy {
+		inline static constexpr const EthernetPhyDriver* Driver = &EthernetPhyYT8512;
+		static constexpr unsigned Address = 0;
+		static constexpr unsigned ResetPort = 'H', ResetSdaPin = 5, ResetSclPin = 4;
+		static constexpr unsigned ResetExpanderAddress = 0x20, ResetExpanderBit = 7;
+		static constexpr bool ResetAssertHigh = false;
+		static constexpr unsigned ResetDelayMs = 100, ResetIicDelayLoops = 500;
+	};
 	namespace AudioCodec {
 		constexpr bool Enabled = true;
 		constexpr const char* ControlBus = "i2c-soft@PH4-PH5";

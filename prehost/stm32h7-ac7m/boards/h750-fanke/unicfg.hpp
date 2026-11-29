@@ -12,6 +12,7 @@
 #include <c/driver/RealtimeClock.h>
 #include <cpp/MCU/_DEVLIST/DEVL-STM32.h>
 #include "../../../../devdriv/audio/aucoder.hpp"
+#include "../../../../devdriv/net/netphy.hpp"
 
 
 #define BOARD_CONFIG_GPIO_DEVICES 1
@@ -21,6 +22,12 @@ namespace BoardConfig {
 		constexpr bool Dma1Enabled = false;
 		constexpr bool Dma2Enabled = false;
 	}
+	struct Ethernet {
+		static constexpr bool Enabled = false;
+	};
+	struct EthernetPhy {
+		inline static constexpr const EthernetPhyDriver* Driver = nullptr;
+	};
 	namespace AudioCodec {
 		constexpr bool Enabled = false;
 		constexpr const char* ControlBus = nullptr;

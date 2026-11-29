@@ -41,6 +41,7 @@ namespace Powercall {
 
 namespace uni {
 	enum class IICTransferStatus : uint8;
+	class IIC_t;
 	struct IICMessage;
 	struct IICTransferResult;
 }
@@ -79,6 +80,27 @@ struct DeviceI2cTransferRequest {
 	stduint timeout;
 	uni::IICTransferResult* result;
 	uni::IICTransferStatus status;
+};
+
+class DeviceI2cBusRuntime {
+public:
+	virtual ~DeviceI2cBusRuntime() = default;
+	virtual uni::IIC_t& Bus() = 0;
+	virtual void Lock() = 0;
+	virtual void Unlock() = 0;
+};
+
+class DeviceI2cBusLock {
+	DeviceI2cBusRuntime* runtime_;
+public:
+	explicit DeviceI2cBusLock(DeviceI2cBusRuntime& runtime) : runtime_(&runtime) {
+		runtime_->Lock();
+	}
+	DeviceI2cBusLock(const DeviceI2cBusLock&) = delete;
+	DeviceI2cBusLock& operator=(const DeviceI2cBusLock&) = delete;
+	~DeviceI2cBusLock() {
+		if (runtime_) runtime_->Unlock();
+	}
 };
 
 enum class VideoCtrlCommand : uint32 {
@@ -575,6 +597,7 @@ struct DevExt {
 	DeviceControllerResourceContract* controller_resources;
 	// Bus nodes reference their physical controller without owning it.
 	DeviceNode* controller;
+	DeviceI2cBusRuntime* i2c_runtime;
 	DriverBinding binding;
 };
 
@@ -837,6 +860,7 @@ public: // Device tree
 	static DeviceNode* RegisterDevice(DeviceNode* parent, DeviceNodeType node_type,
 		DeviceBusType bus_type, const char* name, const char* driver_name = nullptr,
 		void* driver_data = nullptr, bool* created = nullptr);
+	static DeviceI2cBusRuntime* GetI2cBusRuntime(const DeviceNode* bus_node);
 	// Stop I/O and release external references before unregistering; the backend remains caller-owned.
 	static bool UnregisterDevice(DeviceNode* node);
 	static bool UnregisterBus(DeviceNode* bus);
@@ -968,7 +992,7 @@ public: // Input
 
 public: // Network
 	// Link devices and socket waits
-	#if (_MCCA & 0xFF00) == 0x8600
+	#if CONFIG_ENABLE_NETWORK
 	static bool RegisterLinkDevice(uni::Network::LinkDevice* device);
 	static stduint LinkDeviceCount();
 	static uni::Network::LinkDevice* GetLinkDevice(stduint index);
@@ -1084,7 +1108,7 @@ public: // Debug queries
 	static const char* GetDriverProcessName(stduint index);
 
 	// Network state
-	#if (_MCCA & 0xFF00) == 0x8600
+	#if CONFIG_ENABLE_NETWORK
 	static stduint IPv4ArpCacheCount();
 	static bool GetIPv4ArpCacheEntry(stduint index, void* entry, stduint length);
 	static stduint UdpInboxCount();

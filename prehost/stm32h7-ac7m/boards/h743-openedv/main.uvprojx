@@ -491,14 +491,19 @@
               <FilePath>..\..\..\..\mecocoa\devsman.cpp</FilePath>
             </File>
             <File>
+              <FileName>devsman-au.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\mecocoa\devsman-au.cpp</FilePath>
+            </File>
+            <File>
               <FileName>devsman-usb.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\..\..\..\mecocoa\devsman-usb.cpp</FilePath>
             </File>
             <File>
-              <FileName>devsman-au.cpp</FileName>
+              <FileName>devsman-net.cpp</FileName>
               <FileType>8</FileType>
-              <FilePath>..\..\..\..\mecocoa\devsman-au.cpp</FilePath>
+              <FilePath>..\..\..\..\mecocoa\devsman-net.cpp</FilePath>
             </File>
             <File>
               <FileName>threads.cpp</FileName>
@@ -639,6 +644,21 @@
               <FileName>aucoder-wm8978.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\..\..\..\devdriv\audio\aucoder-wm8978.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>net-eth.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\devdriv\net\net-eth.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>phy-yt8512.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\devdriv\net\phy-yt8512.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>YT8512.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Device\Network\Physical\YT8512.cpp</FilePath>
             </File>
           </Files>
         </Group>

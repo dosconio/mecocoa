@@ -12,6 +12,7 @@
 #endif
 #include <cpp/Device/Bus/ISA.hpp>
 #include <cpp/Device/Bus/PCI.hpp>
+#include <cpp/Device/IIC>
 #include <c/storage/AHCI.h>
 #include <c/storage/NVMe.h>
 #include <cpp/System/Audiosys/AudioManager.hpp>
@@ -523,6 +524,8 @@ namespace Devs {
 	void release_device_node_payload(pureptr_t inp) {
 		if (!inp) return;
 		auto* node = reinterpret_cast<DeviceNode*>(inp);
+		delete node->fields.i2c_runtime;
+		node->fields.i2c_runtime = nullptr;
 		if (node->fields.text_manufacturer) {
 			auto* text = const_cast<char*>(node->fields.text_manufacturer);
 			mfree(text);
@@ -649,6 +652,17 @@ namespace Devs {
 
 	#endif
 	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	class I2cBusRuntimeImpl final : public DeviceI2cBusRuntime {
+		uni::IIC_t* bus_;
+		Mutex mutex_;
+	public:
+		explicit I2cBusRuntimeImpl(uni::IIC_t* bus) : bus_(bus) {}
+		uni::IIC_t& Bus() override { return *bus_; }
+		void Lock() override { mutex_.Acquire(); }
+		void Unlock() override { mutex_.Release(); }
+	};
+	#endif
 
 	DeviceNode* append_plain_device(DeviceNode* parent, DeviceNodeType node_type, DeviceBusType bus_type, const char* name) {
 		if (!name) return nullptr;
@@ -4214,9 +4228,30 @@ DeviceNode* Devsman::RegisterBus(DeviceBusType bus_type, DeviceNodeType node_typ
 		plogwarn("[DEVSMAN] bus controller conflict node=%s", name);
 		return nullptr;
 	}
-	auto* bus = RegisterDevice(root, node_type, bus_type, name, driver_name, driver_data, created);
+	bool node_created = false;
+	auto* bus = RegisterDevice(root, node_type, bus_type, name, driver_name, driver_data, &node_created);
 	if (bus && controller) bus->fields.controller = controller;
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	if (bus && node_type == DeviceNodeType::I2cBus && bus_type == DeviceBusType::I2C &&
+		driver_name && StrCompare(driver_name, "i2c-soft") == 0 &&
+		bus->fields.binding.driver_data && !bus->fields.i2c_runtime) {
+		bus->fields.i2c_runtime = new I2cBusRuntimeImpl(
+			static_cast<uni::IIC_t*>(bus->fields.binding.driver_data));
+		if (!bus->fields.i2c_runtime) {
+			if (node_created) UnregisterBus(bus);
+			return nullptr;
+		}
+	}
+	#endif
+	if (created) *created = bus && node_created;
 	return bus;
+}
+
+DeviceI2cBusRuntime* Devsman::GetI2cBusRuntime(const DeviceNode* bus_node) {
+	if (!bus_node ||
+		DeviceNodeType(bus_node->fields.node_type) != DeviceNodeType::I2cBus ||
+		DeviceBusType(bus_node->fields.bus_type) != DeviceBusType::I2C) return nullptr;
+	return bus_node->fields.i2c_runtime;
 }
 
 namespace {
