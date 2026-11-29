@@ -105,4 +105,12 @@ bool HasAudioService();
 void DrawSpeakerTrayIcon(Color* buffer, stduint pitch, stduint width, stduint height, stduint x, stduint y);
 bool RunVolumePopup(Size2 screen, stduint anchor_x);
 
+// Network Tray & Popup module (network.cpp)
+void ApplyNetworkLango(Lango lang);
+void InitNetworkState();
+bool HasNetworkService();
+bool PollNetworkTrayState();
+void DrawNetworkTrayIcon(Color* buffer, stduint pitch, stduint width, stduint height, stduint x, stduint y);
+bool RunNetworkPopup(Size2 screen, stduint anchor_x);
+
 #endif

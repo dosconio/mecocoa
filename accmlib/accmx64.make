@@ -11,6 +11,7 @@ cplfile=$(wildcard $(ulibpath)/c/*.c) $(wildcard $(ulibpath)/c/**/*.c) $(wildcar
 
 cpppref=_cx_
 cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) $(wildcard $(ulibpath)/cpp/Datype/*.cpp) $(wildcard accmlib/*.cpp) prehost/_auxiliary.cpp $(ulibpath)/cpp/Datype/bstring.cpp
+cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 
 dest_obj=$(uobjpath)/accm-$(arch)
 COMWAN = -Wno-builtin-declaration-mismatch

@@ -20,6 +20,7 @@ cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/**/**/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/**/**/**/*.cpp) \
 	$(wildcard accmlib/*.cpp) prehost/_auxiliary.cpp
+cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 
 # Exclude the Lango compiler frontends and backends from the user library.
 accm_lango_end_cpp := $(wildcard $(ulibpath)/cpp/Lango/*end/*.cpp) \

@@ -5,6 +5,7 @@
 
 #include <cpp/string>
 #include <cpp/System/Filesys.hpp>
+#include <cpp/System/Network/Layer/Transport.hpp>
 #include <c/bitmap.h>
 #include <c/msgface.h>
 using namespace uni;
@@ -118,6 +119,17 @@ namespace uni {
 	static constexpr uint16 SocketHandleFlagTcpErrorConsumed = 0x0010u;
 	static constexpr uint16 SocketHandleFlagKeepAlive = 0x0020u;
 	static constexpr uint16 SocketHandleFlagPeerEof = 0x0040u;
+
+	static int UDPTransportError(stdsint result) {
+		switch (Network::TransportError(result)) {
+		case Network::TransportError::WouldBlock: return EAGAIN;
+		case Network::TransportError::BufferTooSmall: return EMSGSIZE;
+		case Network::TransportError::QueueFull: return ENOBUFS;
+		case Network::TransportError::InvalidArgument: return EINVAL;
+		case Network::TransportError::NotReady: return ENOTCONN;
+		default: return EIO;
+		}
+	}
 
 	static void SetSocketError(SocketHandle* socket, int error) {
 		if (!socket) return;
@@ -3477,6 +3489,10 @@ int Filesys::SendSocket(vfs_file* file, const void* payload, stduint length, con
 
 	const stdsint sent = Devsman::SendUdp(socket->local_ipv4.address, target.address,
 		socket->local_ipv4.port, target.port, payload, length);
+	if (sent < 0) {
+		SetSocketError(socket, UDPTransportError(sent));
+		return -1;
+	}
 	return sent;
 	#endif
 }
@@ -3584,44 +3600,54 @@ int Filesys::RecvSocket(vfs_file* file, void* payload, stduint capacity,
 	#else
 	Network::UDPDatagramContext context{};
 	if (file->f_mode & O_NONBLOCK) flags &= ~syscall_net_io_flag_wait;
-	if (socket->is_connected) {
-		const int error = Devsman::ConsumeUdpError(socket->local_ipv4.port,
-			socket->remote_ipv4.address, socket->remote_ipv4.port);
-		if (error) {
-			SetSocketError(socket, error);
-			return -1;
-		}
-	}
+
 	stdsint received = 0;
+	const stduint start_tick = tick;
 	for (;;) {
+		if (socket->is_connected) {
+			const int error = Devsman::ConsumeUdpError(socket->local_ipv4.port,
+				socket->remote_ipv4.address, socket->remote_ipv4.port);
+			if (error) {
+				SetSocketError(socket, error);
+				return -1;
+			}
+		}
 		received = Devsman::ReceiveUdp(socket->local_ipv4.port,
 			socket->udp_inbox_id, context, payload, capacity);
-		if (received > 0 && socket->is_connected &&
-			!(context.source.address == socket->remote_ipv4.address &&
-				context.source.port == socket->remote_ipv4.port)) {
-			continue;
+		// Zero is a successfully received empty datagram; WouldBlock means no datagram.
+		if (received >= 0) {
+			if (socket->is_connected &&
+				!(context.source.address == socket->remote_ipv4.address &&
+					context.source.port == socket->remote_ipv4.port)) continue;
+			break;
 		}
-		if (received != 0) break;
-		if (!(flags & syscall_net_io_flag_wait)) break;
+		if (received != stdsint(Network::TransportError::WouldBlock) ||
+			!(flags & syscall_net_io_flag_wait)) {
+			SetSocketError(socket, UDPTransportError(received));
+			return -1;
+		}
+		if (ThreadHasUnblockedSignal(Taskman::CurrentTB())) return -EINTR;
 		if (!socket->receive_timeout_ms) {
 			if (!Devsman::WaitUdp(socket->local_ipv4.port, socket->udp_inbox_id)) {
-				return ThreadHasUnblockedSignal(Taskman::CurrentTB()) ? -4 : 0;
+				if (ThreadHasUnblockedSignal(Taskman::CurrentTB())) return -EINTR;
+				if (socket->is_connected) {
+					const int error = Devsman::ConsumeUdpError(socket->local_ipv4.port,
+						socket->remote_ipv4.address, socket->remote_ipv4.port);
+					if (error) { SetSocketError(socket, error); return -1; }
+				}
+				SetSocketError(socket, ENOTCONN);
+				return -1;
 			}
 		}
 		else {
-			const stduint start_tick = tick;
-			while (!Devsman::HasUdp(socket->local_ipv4.port, socket->udp_inbox_id)) {
-				if (ThreadHasUnblockedSignal(Taskman::CurrentTB())) return -4;
-				if (TimeoutExpired(start_tick, socket->receive_timeout_ms)) {
-					SetSocketError(socket, EAGAIN);
-					RecordSocketTimeoutError();
-					return -1;
-				}
-				SleepSocketPollStep(start_tick, socket->receive_timeout_ms);
+			if (TimeoutExpired(start_tick, socket->receive_timeout_ms)) {
+				SetSocketError(socket, EAGAIN);
+				RecordSocketTimeoutError();
+				return -1;
 			}
+			SleepSocketPollStep(start_tick, socket->receive_timeout_ms);
 		}
 	}
-	if (received <= 0) return received;
 
 	if (address && address_length && *address_length >= sizeof(Network::SocketAddressIPv4)) {
 		auto* ipv4 = reinterpret_cast<Network::SocketAddressIPv4*>(address);

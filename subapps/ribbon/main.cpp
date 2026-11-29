@@ -20,6 +20,9 @@ static Button start_btn("Start");
 static Label time_label("");
 static char cached_time_str[32] = "";
 static Rectangle task_strip_area;
+static Rectangle network_area;
+static bool network_was_pressed = false;
+static stduint net_poll_divider = 0;
 static Rectangle speaker_area;
 static bool speaker_was_pressed = false;
 static Rectangle clock_area;
@@ -146,6 +149,7 @@ static void ApplyLango(Lango lang) {
 	ApplyStartMenuLango(lang);
 	ApplyCalendarLango(lang);
 	ApplyVolumeLango(lang);
+	ApplyNetworkLango(lang);
 }
 
 static void TryLoadConfigLango() {
@@ -235,16 +239,20 @@ static void DrawRibbon(Color* buffer, stduint width, stduint height)
 	start_btn.sheet_area = Rectangle(Point(3, button_y), Size2(kStartButtonWidth, button_h));
 	BlitButton(buffer, width, start_btn);
 
-	// Clock and optional speaker tray box on the bottom right
+	// Clock and optional network/speaker tray box on the bottom right
 	constexpr stduint kClockWidth = 96;
+	const bool show_network = HasNetworkService();
 	const bool show_speaker = HasAudioService();
+	const stduint net_tray_w = show_network ? 22 : 0;
 	const stduint spk_tray_w = show_speaker ? 22 : 0;
-	const stduint tray_w = spk_tray_w + kClockWidth;
+	const stduint tray_w = net_tray_w + spk_tray_w + kClockWidth;
 	stduint tray_x = width > (tray_w + 6) ? width - tray_w - 4 : 0;
 	stduint tray_y = button_y;
-	stduint clock_x = tray_x + spk_tray_w;
+	stduint spk_slot_x = tray_x + net_tray_w;
+	stduint clock_x = spk_slot_x + spk_tray_w;
 
-	speaker_area = show_speaker ? Rectangle(Point(tray_x, tray_y), Size2(spk_tray_w, button_h)) : Rectangle();
+	network_area = show_network ? Rectangle(Point(tray_x, tray_y), Size2(net_tray_w, button_h)) : Rectangle();
+	speaker_area = show_speaker ? Rectangle(Point(spk_slot_x, tray_y), Size2(spk_tray_w, button_h)) : Rectangle();
 	clock_area = Rectangle(Point(clock_x, tray_y), Size2(kClockWidth, button_h));
 
 	// Sunken tray box background & borders
@@ -254,9 +262,16 @@ static void DrawRibbon(Color* buffer, stduint width, stduint height)
 	FillRect(buffer, width, width, height, tray_x, tray_y + button_h - 1, tray_w, 1, RColor(0xFFFFFFFF));
 	FillRect(buffer, width, width, height, tray_x + tray_w - 1, tray_y, 1, button_h, RColor(0xFFFFFFFF));
 
+	// Draw 16x16 color dual-monitor network icon inside tray when network stack exists
+	if (show_network) {
+		stduint net_x = tray_x + (net_tray_w > 16 ? (net_tray_w - 16) / 2 : 0);
+		stduint net_y = tray_y + (button_h > 16 ? (button_h - 16) / 2 : 0);
+		DrawNetworkTrayIcon(buffer, width, width, height, net_x, net_y);
+	}
+
 	// Draw 16x16 color speaker icon inside tray only when Task_Audio_Serv exists
 	if (show_speaker) {
-		stduint spk_x = tray_x + (spk_tray_w > 16 ? (spk_tray_w - 16) / 2 : 0);
+		stduint spk_x = spk_slot_x + (spk_tray_w > 16 ? (spk_tray_w - 16) / 2 : 0);
 		stduint spk_y = tray_y + (button_h > 16 ? (button_h - 16) / 2 : 0);
 		DrawSpeakerTrayIcon(buffer, width, width, height, spk_x, spk_y);
 	}
@@ -346,6 +361,12 @@ static void FlushTaskStrip(stdsint form_id) {
 	}
 }
 
+static void FlushNetworkTray(stdsint form_id) {
+	if (network_area.width && network_area.height) {
+		sys_update_form(form_id, &network_area);
+	}
+}
+
 static void FlushSpeakerTray(stdsint form_id) {
 	if (speaker_area.width && speaker_area.height) {
 		sys_update_form(form_id, &speaker_area);
@@ -414,6 +435,7 @@ int main(int argc, char** argv)
 	TryLoadWallpaper(screen);
 	TryLoadConfigLango();
 	InitVolumeState();
+	InitNetworkState();
 
 	Color* buffer = nullptr;
 	stdsint form_id = CreateRibbonForm(screen, &buffer);
@@ -449,9 +471,18 @@ int main(int argc, char** argv)
 			bool time_changed = (StrCompare(now_str, cached_time_str) != 0);
 
 			bool win_changed = RefreshCachedWindowList();
-			if ((time_changed || win_changed) && buffer) {
+			bool net_changed = false;
+			if (HasNetworkService()) {
+				net_poll_divider++;
+				if (net_poll_divider >= 5) {
+					net_poll_divider = 0;
+					net_changed = PollNetworkTrayState();
+				}
+			}
+			if ((time_changed || win_changed || net_changed) && buffer) {
 				DrawRibbon(buffer, screen.x, kRibbonClientHeight);
 				if (win_changed) FlushTaskStrip(form_id);
+				if (net_changed) FlushNetworkTray(form_id);
 				if (time_changed) FlushClockArea(form_id);
 			}
 		}
@@ -480,6 +511,28 @@ int main(int argc, char** argv)
 					start_btn.pressed = false;
 					DrawRibbon(buffer, screen.x, kRibbonClientHeight);
 					FlushStartButton(form_id);
+					continue;
+				}
+			}
+
+			// Handle network tray icon click to open multi-interface network status popup
+			if (HasNetworkService()) {
+				bool net_in = network_area.ifContain(rel_p);
+				bool net_down = (smsg.event == SheetEvent::onClick) && ((para1 & 0x10) != 0) && net_in;
+				bool net_clicked = (network_was_pressed && smsg.event == SheetEvent::onClick && ((para1 & 0x10) == 0) && net_in);
+				if (smsg.event == SheetEvent::onClick) {
+					network_was_pressed = net_down;
+				} else if (smsg.event == SheetEvent::onLeave && para1 == 1) {
+					network_was_pressed = false;
+				}
+
+				if (net_clicked && buffer) {
+					bool net_changed = RunNetworkPopup(screen, network_area.x + network_area.width / 2);
+					DrainFormMessages(form_id);
+					if (net_changed) {
+						DrawRibbon(buffer, screen.x, kRibbonClientHeight);
+						FlushNetworkTray(form_id);
+					}
 					continue;
 				}
 			}

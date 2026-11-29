@@ -11,6 +11,7 @@ cplobjs=$(patsubst %c, %o, $(cplfile))
 
 cpppref=_cx_
 cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) $(wildcard $(ulibpath)/cpp/Datype/*.cpp) $(wildcard accmlib/*.cpp) $(ulibpath)/cpp/lango/lango-cpp.cpp
+cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 cppobjs=$(patsubst %cpp, %o, $(cppfile))
 
 dest_obj=$(uobjpath)/accm-$(arch)

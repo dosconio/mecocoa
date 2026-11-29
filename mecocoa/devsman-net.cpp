@@ -14,7 +14,36 @@
 
 #if (_MCCA & 0xFF00) == 0x8600
 
+#ifndef NET_IPV4_PENDING_CAPACITY
+#define NET_IPV4_PENDING_CAPACITY 32U
+#endif
+#define NET_MILLISECONDS_PER_SECOND 1000ULL
+
 namespace {
+	Mutex net_ipv4_mutex;
+	uni::Atomic<stduint> net_ipv4_owner = 0;
+
+	// A sleeping mutex permits driver IPC; the owner may reenter through local delivery.
+	class NetIPv4Guard {
+		bool acquired_;
+	public:
+		NetIPv4Guard() : acquired_(net_ipv4_owner.load() != Taskman::CurrentThreadId() + 1) {
+			if (acquired_) {
+				net_ipv4_mutex.Acquire();
+				net_ipv4_owner.store(Taskman::CurrentThreadId() + 1);
+			}
+		}
+		~NetIPv4Guard() {
+			if (acquired_) { net_ipv4_owner.store(0); net_ipv4_mutex.Release(); }
+		}
+	};
+
+	uni::Network::IPv4Object net_ipv4;
+	uni::Network::NetworkConfigSnapshot net_ipv4_snapshot{};
+	bool net_ipv4_ready = false;
+	bool net_ipv4_polling = false;
+	bool EnsurePublicIPv4();
+	void CancelTcpIPv4Packets(struct NetTcpConnection& connection);
 	constexpr stduint NetLinkDeviceCapacity = 8;
 	constexpr stduint NetFrameBufferSize = 2048;
 	constexpr stduint NetUdpPortCapacity = 8;
@@ -23,17 +52,6 @@ namespace {
 	constexpr stduint NetUdpInboxWaiterCapacity = 4;
 	constexpr stduint NetUdpInboxPayloadSize = 512;
 	constexpr stduint NetUdpErrorCapacity = 8;
-	constexpr stduint NetArpCacheCapacity = 8;
-	constexpr stduint NetArpReachableTicks = 30 * CONFIG_SysTickFreq;
-	constexpr stduint NetArpStaleTicks = 120 * CONFIG_SysTickFreq;
-	constexpr stduint NetArpProbeRetryTicks = CONFIG_SysTickFreq;
-	constexpr stduint NetArpProbeRetryLimit = 3;
-	constexpr stduint NetArpFailedHoldTicks = 5 * CONFIG_SysTickFreq;
-	constexpr stduint NetPendingUdpCapacity = 4;
-	constexpr stduint NetPendingUdpPayloadSize = 1472;
-	constexpr stduint NetPendingUdpTimeoutTicks = 5 * CONFIG_SysTickFreq;
-	constexpr stduint NetPendingUdpArpRetryTicks = CONFIG_SysTickFreq;
-	constexpr stduint NetPendingUdpArpRetryLimit = 3;
 	constexpr stduint NetDnsCacheCapacity = 8;
 	constexpr stduint NetDnsCacheFailureTtlSeconds = 3;
 	constexpr stduint NetTcpConnectErrorCapacity = 8;
@@ -43,12 +61,9 @@ namespace {
 	constexpr stduint NetTcpAcceptWaiterCapacity = 4;
 	constexpr stduint NetTcpConnectRetryLimit = 3;
 	constexpr stduint NetTcpControlRetryLimit = 3;
-	constexpr stduint NetTcpRxStreamSize = 2048;
-	constexpr stduint NetTcpRxOooCapacity = 4;
-	constexpr stduint NetTcpRxOooPayloadSize = 1460;
 	constexpr stduint NetTcpRxWaiterCapacity = 2;
-	constexpr stduint NetTcpTxPendingCapacity = 8;
-	constexpr stduint NetTcpTxPayloadSize = 1460;
+	constexpr stduint NetTcpTxPendingCapacity = NETWORK_TCP_TRANSMIT_CAPACITY;
+	constexpr stduint NetTcpTxPayloadSize = NETWORK_TCP_TRANSMIT_PAYLOAD;
 	constexpr stduint NetTcpTxRetryLimit = 3;
 	constexpr stduint NetTcpInitialRtoTicks = CONFIG_SysTickFreq;
 	constexpr stduint NetTcpMinimumRtoTicks = CONFIG_SysTickFreq;
@@ -59,12 +74,16 @@ namespace {
 	constexpr stduint NetTcpKeepAliveDefaultTicks = 30 * CONFIG_SysTickFreq;
 	constexpr stduint NetTcpKeepAliveRetryDefaultTicks = CONFIG_SysTickFreq;
 	constexpr stduint NetTcpKeepAliveRetryDefaultLimit = 3;
-	constexpr stduint NetDhcpRetryTicks = 5 * CONFIG_SysTickFreq;
-	constexpr stduint NetDhcpRetryLimit = 6;
-	constexpr stduint NetTcpOptionMssLength = 4;
-	constexpr uint8 NetTcpOptionEnd = 0;
-	constexpr uint8 NetTcpOptionNoop = 1;
-	constexpr uint8 NetTcpOptionMss = 2;
+// RFC 5227 probing and announcements; all deadlines below are milliseconds.
+#define NET_DHCP_LINK_POLL_MS 250ULL
+#define NET_DHCP_PROBE_WAIT_MS 1000ULL
+#define NET_DHCP_PROBE_MIN_MS 1000ULL
+#define NET_DHCP_PROBE_MAX_MS 2000ULL
+#define NET_DHCP_PROBE_COUNT 3U
+#define NET_DHCP_ANNOUNCE_WAIT_MS 2000ULL
+#define NET_DHCP_ANNOUNCE_INTERVAL_MS 2000ULL
+#define NET_DHCP_ANNOUNCE_COUNT 2U
+#define NET_DHCP_SEND_RETRY_MS 100ULL
 	constexpr uint16 NetTcpWindowSize = 4096;
 	constexpr int NetErrConnectionReset = 104;
 	constexpr int NetErrConnectionRefused = 111;
@@ -156,38 +175,6 @@ enum class NetIPv4ConfigSource : uint8 {
 		uni::Network::UDPDatagramContext context;
 	};
 
-	enum class NetArpNeighborState : uint8 {
-		Empty,
-		Incomplete,
-		Reachable,
-		Stale,
-		Probe,
-		Failed,
-	};
-
-	struct NetArpCacheEntry {
-		uni::Network::IPv4Address protocol;
-		uni::Network::MacAddress hardware;
-		stduint updated_tick;
-		stduint last_probe_tick;
-		stduint probe_count;
-		NetArpNeighborState state;
-		bool valid;
-	};
-
-	struct NetPendingUdpPacket {
-		uni::Network::IPv4Address source_ip;
-		uni::Network::IPv4Address target_ip;
-		uni::Network::IPv4Address next_hop;
-		uint16 source_port;
-		uint16 destination_port;
-		stduint payload_length;
-		stduint queued_tick;
-		stduint last_arp_request_tick;
-		stduint arp_request_count;
-		bool valid;
-	};
-
 	struct NetUdpError {
 		uni::Network::IPv4Address remote_ip;
 		uint16 local_port;
@@ -237,17 +224,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		stduint accept_waiter_count;
 	};
 
-	struct NetTcpTxPending {
-		uint32 sequence;
-		stduint length;
-		stduint first_tick;
-		stduint last_tick;
-		stduint retry_count;
-		bool transmitted;
-		bool retransmitted;
-		bool rtt_sampled;
-		bool valid;
-	};
+	using NetTcpTxPending = uni::Network::TCPTransmitRecord;
 
 	enum class NetTcpClosePhase : uint8 {
 		None,
@@ -260,19 +237,8 @@ enum class NetIPv4ConfigSource : uint8 {
 	};
 
 	struct NetTcpConnection {
+		stduint syn_request_id, synack_request_id, fin_request_id, keepalive_request_id;
 		uni::Network::TCPObject* tcp;
-		uint8* rx_stream;
-		uint8* rx_ooo_payload;
-		stduint rx_head;
-		stduint rx_tail;
-		stduint rx_count;
-		uint32 rx_ooo_sequence[NetTcpRxOooCapacity];
-		stduint rx_ooo_length[NetTcpRxOooCapacity];
-		uint8* tx_payloads;
-		NetTcpTxPending tx_pending[NetTcpTxPendingCapacity];
-		stduint tx_head;
-		stduint tx_tail;
-		stduint tx_count;
 		ThreadBlock* rx_waiters[NetTcpRxWaiterCapacity];
 		stduint rx_waiter_count;
 		stduint connect_started_tick;
@@ -299,9 +265,6 @@ enum class NetIPv4ConfigSource : uint8 {
 		uint16 local_mss;
 		uint16 peer_mss;
 		uint16 peer_window;
-		uint16 rx_duplicate;
-		uint16 rx_out_of_order;
-		uint16 rx_window_full;
 		uint16 tx_retransmit;
 		bool active_open;
 		bool local_fin_acknowledged;
@@ -312,18 +275,11 @@ enum class NetIPv4ConfigSource : uint8 {
 		bool tx_shutdown;
 		bool tx_fin_pending;
 		bool peer_fin_received;
-		uint32 rx_fin_sequence;
-		bool rx_fin_pending;
 		bool orphaned;
 		bool keepalive_enabled;
 		bool keepalive_timeout;
 		bool rtt_initialized;
-		bool rx_ooo_valid[NetTcpRxOooCapacity];
 		bool valid;
-	};
-
-	struct NetUdpInboxEntry {
-		uni::Network::UDPDatagramContext context;
 	};
 
 	struct NetUdpInbox {
@@ -331,17 +287,14 @@ enum class NetIPv4ConfigSource : uint8 {
 		uni::Network::IPv4Address local_address;
 		uint16 port;
 		bool reuse_address;
-		NetUdpInboxEntry* entries;
+		uni::Network::UDPDatagramContext* entries;
 		uint8* payloads;
-		stduint head;
-		stduint tail;
-		stduint count;
-		stduint drops;
+		uni::Network::UDPDatagramQueue queue;
 		ThreadBlock* read_waiters[NetUdpInboxWaiterCapacity];
 		stduint read_waiter_count;
 
 		bool IsReady() const {
-			return entries && payloads;
+			return queue.getCapacity() != 0;
 		}
 	};
 
@@ -350,10 +303,6 @@ enum class NetIPv4ConfigSource : uint8 {
 	NetUdpInbox net_udp_inboxes[NetUdpInboxPortCapacity]{};
 	stduint net_udp_inbox_count = 0;
 	stduint net_udp_inbox_next_id = 1;
-	NetArpCacheEntry net_arp_cache[NetArpCacheCapacity]{};
-	stduint net_arp_cache_next = 0;
-	NetPendingUdpPacket net_pending_udp[NetPendingUdpCapacity]{};
-	uint8* net_pending_udp_payloads = nullptr;
 	NetUdpError net_udp_errors[NetUdpErrorCapacity]{};
 	stduint net_udp_error_next = 0;
 	NetTcpConnectError net_tcp_connect_errors[NetTcpConnectErrorCapacity]{};
@@ -365,18 +314,43 @@ enum class NetIPv4ConfigSource : uint8 {
 	NetTcpConnection net_tcp_connections[NetTcpConnectionCapacity]{};
 	Spinlock net_socket_wait_lock;
 	uint32 net_tcp_next_sequence = 0x10000000u;
+	uint64 net_tcp_sequence_ms = 0;
+	constexpr uint32 NetTcpSequenceUnitsPerMillisecond = 250U;
 
-	struct NetDhcpRuntime {
-		uint8 payload[300];
-		uni::Network::DHCPClientObject* client;
-		stduint last_tick;
-		stduint retry_count;
-		stduint bound_tick;
-		bool renew_started;
-		bool rebind_started;
+	// DHCP keeps a zero default source while ordinary traffic can use the OS static fallback.
+	class NetDhcpNetwork : public uni::Network::NetworkInterface {
+	public:
+		uni::Network::NetworkAddress getAddress() const override {
+			return uni::Network::NetworkAddressIPv4(uni::Network::IPv4Address{});
+		}
+		stduint getPayloadMtu() const override;
+		stdsint SendPacket(const uni::Network::NetworkPacketContext& packet) override;
 	};
-
+	struct NetDhcpStorage {
+		uni::Network::DHCPClientObject client;
+		uni::Network::UDPObject transport{};
+		NetDhcpNetwork network;
+		alignas(32) uint8 packet[NETWORK_DHCP_PACKET_CAPACITY + uni::Network::UDPHeaderLength];
+		alignas(32) uint8 arp[uni::Network::EthernetHeaderLength + uni::Network::ArpEthernetIPv4Length];
+		uni::Network::IPv4Address candidate;
+		uni::Network::MacAddress hardware;
+		uint64 next_ms;
+		uint32 random;
+		unsigned phase, probes, announcements;
+	};
+	struct NetDhcpRuntime {
+		uni::Network::DHCPClientObject* client;
+		NetDhcpStorage* storage;
+		uni::Network::LinkDevice* device;
+		uint32 generation;
+		uni::Network::DHCPClientState reported;
+		bool enabled, suppress_config;
+	};
 	NetDhcpRuntime net_dhcp{};
+	void ApplyDhcpConfig(const uni::Network::DHCPClientConfig* lease);
+	bool CheckDhcpAddress(const uni::Network::IPv4Address& address);
+	void ProcessDhcpRuntime();
+	uint64 NetMilliseconds();
 
 	struct NetFaultHeldFrame {
 		uni::Network::LinkDevice* dev;
@@ -408,8 +382,6 @@ enum class NetIPv4ConfigSource : uint8 {
 	void MarkTcpPeerFinReceived(NetTcpConnection& connection);
 	void MarkTcpActiveFinReceived(NetTcpConnection& connection);
 	void MarkTcpRemoteError(NetTcpConnection& connection, int error);
-	bool SendDhcpDiscover();
-	bool SendDhcpRequest();
 	void DispatchEthernetFrame(uni::Network::LinkDevice& dev, const uni::Network::EthernetFrameView& frame);
 	void DispatchLinkFrameRaw(uni::Network::LinkDevice& dev, const void* data, stduint length);
 	stdsint SendLinkFrameWithFault(uni::Network::LinkDevice& dev,
@@ -441,7 +413,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			return uni::Network::LinkMedium::Ethernet;
 		}
 
-		virtual uni::Network::LinkState getState() const override {
+		virtual uni::Network::LinkState getLinkState() const override {
 			return net_remote_link.state;
 		}
 
@@ -649,39 +621,65 @@ enum class NetIPv4ConfigSource : uint8 {
 		return sent;
 	}
 
+	uni::Network::LinkDevice* FindDefaultLinkDevice();
 	bool EnsureDhcpClientObject() {
-		if (!net_dhcp.client) {
-			auto* storage = mempool.allocate(sizeof(uni::Network::DHCPClientObject), 4);
-			if (!storage) return false;
-			net_dhcp.client = new (storage) uni::Network::DHCPClientObject();
+		auto* device = FindDefaultLinkDevice();
+		if (!device) return false;
+		const auto hardware = device->getAddress();
+		bool same = net_dhcp.storage != nullptr;
+		if (same) for0(i, uni::Network::EthernetAddressLength)
+			if (hardware.octet[i] != net_dhcp.storage->hardware.octet[i]) same = false;
+		if (net_dhcp.client && net_dhcp.device == device && same) return true;
+		if (net_dhcp.storage) {
+			net_dhcp.client->Stop();
+			net_dhcp.storage->~NetDhcpStorage();
+			mempool.deallocate(net_dhcp.storage);
+			net_dhcp.storage = nullptr; net_dhcp.client = nullptr;
 		}
-		return true;
+		void* memory = mempool.allocate(sizeof(NetDhcpStorage), 5);
+		if (!memory) return false;
+		auto* work = new (memory) NetDhcpStorage{};
+		work->hardware = hardware;
+		work->transport.setNetwork(&work->network);
+		work->transport.setPacketBuffer(work->packet, sizeof(work->packet));
+		work->client.handler_config = ApplyDhcpConfig;
+		work->client.handler_check = CheckDhcpAddress;
+		net_dhcp.storage = work; net_dhcp.client = &work->client; net_dhcp.device = device;
+		const bool ok = work->transport.Bind({uni::Network::NetworkAddressIPv4(uni::Network::IPv4Address{}),
+			uni::Network::DHCPClientPort}) >= 0 && work->client.Initialize(work->transport, mempool, device->getAddress());
+		if (!ok) {
+			work->~NetDhcpStorage(); mempool.deallocate(work);
+			net_dhcp.storage = nullptr; net_dhcp.client = nullptr; net_dhcp.device = nullptr;
+		}
+		return ok;
 	}
 
 	void ResetDhcpClient() {
-		net_dhcp.last_tick = 0;
-		net_dhcp.retry_count = 0;
-		net_dhcp.bound_tick = 0;
-		net_dhcp.renew_started = false;
-		net_dhcp.rebind_started = false;
-		if (net_dhcp.client) net_dhcp.client->Reset();
+		net_dhcp.enabled = false;
+		net_dhcp.suppress_config = true;
+		if (net_dhcp.client) net_dhcp.client->Stop();
+		if (net_dhcp.storage) net_dhcp.storage->phase = 0;
+		net_dhcp.suppress_config = false;
 	}
 
 	bool StartDhcpDiscovery() {
+		NetIPv4Guard ipv4_guard;
+		net_dhcp.enabled = true;
 		if (!EnsureDhcpClientObject()) {
 			net_config.source = NetIPv4ConfigSource::DhcpFailed;
+			RequestNetTimerRefresh();
 			return false;
 		}
-		net_dhcp.client->Begin(0x4D434341u ^ uint32(tick));
-		net_dhcp.last_tick = 0;
-		net_dhcp.retry_count = 0;
-		net_dhcp.bound_tick = 0;
-		net_dhcp.renew_started = false;
-		net_dhcp.rebind_started = false;
-		return true;
+		uint32 xid = 0x4D434341U ^ uint32(NetMilliseconds()) ^ ++net_dhcp.generation;
+		if (!xid) xid = uni::Network::DHCPMagicCookie;
+		net_dhcp.storage->random = xid;
+		const bool started = net_dhcp.client->Start(xid, NetMilliseconds());
+		net_dhcp.storage->phase = 0;
+		RequestNetTimerRefresh();
+		return started;
 	}
 
-	void ApplyStaticIPv4Config() {
+	void ApplyStaticIPv4Config(bool reset_dhcp = true) {
 		net_config.ipv4_address = NetStaticIPv4Address;
 		net_config.ipv4_netmask = NetStaticIPv4Netmask;
 		net_config.ipv4_gateway = NetStaticIPv4Gateway;
@@ -694,7 +692,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		net_config.dns_source = NetIPv4ConfigSource::Static;
 		net_config.route_source = NetIPv4ConfigSource::Static;
 		net_config.default_route_up = true;
-		ResetDhcpClient();
+		if (reset_dhcp) ResetDhcpClient();
 	}
 
 	uni::Network::LinkDevice* FindDefaultLinkDevice() {
@@ -705,7 +703,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 		for0(i, net_link_device_count) {
 			auto* dev = net_link_devices[i];
-			if (dev && dev->getState() == uni::Network::LinkState::Up) return dev;
+			if (dev && dev->getLinkState() == uni::Network::LinkState::Up) return dev;
 		}
 		return nullptr;
 	}
@@ -772,8 +770,12 @@ enum class NetIPv4ConfigSource : uint8 {
 			return syscall_net_dhcp_state_discovering;
 		case uni::Network::DHCPClientState::Offered:
 			return syscall_net_dhcp_state_offered;
+		case uni::Network::DHCPClientState::Checking:
 		case uni::Network::DHCPClientState::Requesting:
 			return syscall_net_dhcp_state_requesting;
+		case uni::Network::DHCPClientState::Renewing:
+		case uni::Network::DHCPClientState::Rebinding:
+		case uni::Network::DHCPClientState::Releasing:
 		case uni::Network::DHCPClientState::Bound:
 			return syscall_net_dhcp_state_bound;
 		case uni::Network::DHCPClientState::Nak:
@@ -859,23 +861,23 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 		const auto mac = dev->getAddress();
 		for0(i, numsof(output.hardware)) output.hardware[i] = mac.octet[i];
-		if (dev->getState() == uni::Network::LinkState::Up) output.flags |= syscall_net_route_flag_up;
+		if (dev->getLinkState() == uni::Network::LinkState::Up) output.flags |= syscall_net_route_flag_up;
 		output.mtu = uint16(dev->getMtu());
 		output.link_index = uint16(index);
-		output.link_state = uint16(dev->getState());
+		output.link_state = uint16(dev->getLinkState());
 		output.config_source = ConfigSourceCode(net_config.source);
 		output.dns_source = ConfigSourceCode(net_config.dns_source);
 		output.route_source = ConfigSourceCode(net_config.route_source);
 		output.dhcp_lease_time = net_config.dhcp_lease_time;
-		const uint32 bound_age = (net_dhcp.client && net_dhcp.client->isBound() && net_dhcp.bound_tick) ?
-			uint32((tick - net_dhcp.bound_tick) / CONFIG_SysTickFreq) : 0;
-		output.dhcp_bound_age = bound_age;
-		output.dhcp_t1_time = net_config.dhcp_lease_time ? (net_config.dhcp_lease_time / 2) : 0;
-		output.dhcp_t2_time = net_config.dhcp_lease_time ? ((net_config.dhcp_lease_time * 7) / 8) : 0;
-		output.dhcp_renew_in = (output.dhcp_t1_time > bound_age) ? (output.dhcp_t1_time - bound_age) : 0;
+		uint32 age = 0, renewal = 0, rebinding = 0;
+		if (net_dhcp.client) net_dhcp.client->getLeaseTiming(NetMilliseconds(), age, renewal, rebinding);
+		output.dhcp_bound_age = age;
+		output.dhcp_t1_time = renewal;
+		output.dhcp_t2_time = rebinding;
+		output.dhcp_renew_in = renewal > age ? renewal - age : 0;
 		output.dhcp_xid = net_dhcp.client ? net_dhcp.client->getTransactionId() : 0;
 		output.dhcp_state = DhcpStateCode();
-		output.dhcp_retry_count = uint16(net_dhcp.retry_count);
+		output.dhcp_retry_count = uint16(net_dhcp.client ? net_dhcp.client->getRetryCount() : 0);
 		const char* name = dev->getName();
 		if (name) {
 			for0(i, numsof(output.name) - 1) {
@@ -890,12 +892,15 @@ enum class NetIPv4ConfigSource : uint8 {
 		const uni::Network::IPv4Address& netmask,
 		const uni::Network::IPv4Address& gateway,
 		NetIPv4ConfigSource source) {
+		NetIPv4Guard ipv4_guard;
 		if (!address.isZero()) net_config.ipv4_address = address;
 		if (!netmask.isZero()) net_config.ipv4_netmask = netmask;
 		net_config.ipv4_gateway = gateway;
 		net_config.source = source;
 		net_config.route_source = source;
 		net_config.default_route_up = !gateway.isZero();
+		if (EnsurePublicIPv4()) net_ipv4.ApplyConfig(net_ipv4_snapshot);
+		RequestNetTimerRefresh();
 	}
 
 	void ApplyDhcpMetadata(const uni::Network::DHCPClientConfig& config) {
@@ -966,6 +971,99 @@ enum class NetIPv4ConfigSource : uint8 {
 		return mac;
 	}
 
+	class NetIPv4LinkDevice : public uni::Network::LinkDevice {
+	public:
+		uni::Network::LinkDevice* device = nullptr;
+		const char* getName() const override { return device->getName(); }
+		uni::Network::LinkMedium getMedium() const override { return device->getMedium(); }
+		uni::Network::LinkState getLinkState() const override { return device->getLinkState(); }
+		uni::Network::MacAddress getAddress() const override { return device->getAddress(); }
+		stduint getMtu() const override { return device->getMtu(); }
+		stdsint Send(const uni::Network::LinkFrameView& frame) override {
+			const stdsint sent = SendLinkFrameWithFault(*device, frame);
+			if (sent == stdsint(frame.length)) {
+				uni::Network::EthernetFrameView view{};
+				if (uni::Network::ParseEthernetFrame(frame, view) &&
+					view.type == uint16(uni::Network::EthernetType::ARP)) ++net_stats.tx_arp;
+			}
+			return sent;
+		}
+		stdsint Receive(uni::Network::LinkMutableFrameView& frame) override { return device->Receive(frame); }
+		stdsint Control(stduint command, void* args) override { return device->Control(command, args); }
+		void getStatistics(uni::Network::LinkStatistics& stats) const override { device->getStatistics(stats); }
+	};
+
+	NetIPv4LinkDevice net_ipv4_link;
+	void NetIPv4Transmitted(const uni::Network::NetworkPacketContext&, uint64);
+	void NetIPv4Failed(const uni::Network::NetworkPacketContext&, uni::Network::NetworkError);
+
+	bool NetIPv4Input(const uni::Network::EthernetFrameView& frame) {
+		if (!net_ipv4_link.device) return false;
+		++net_stats.tx_frames;
+		DispatchEthernetFrame(*net_ipv4_link.device, frame);
+		return true;
+	}
+
+	uni::Network::NetworkConfigSource PublicConfigSource(NetIPv4ConfigSource source) {
+		using uni::Network::NetworkConfigSource;
+		switch (source) {
+		case NetIPv4ConfigSource::Static: return NetworkConfigSource::Static;
+		case NetIPv4ConfigSource::DhcpOffered:
+		case NetIPv4ConfigSource::DhcpBound: return NetworkConfigSource::DHCP;
+		case NetIPv4ConfigSource::Temporary: return NetworkConfigSource::Temporary;
+		default: return NetworkConfigSource::Failed;
+		}
+	}
+
+	bool EnsurePublicIPv4() {
+		auto* device = FindDefaultLinkDevice();
+		if (!device || !Systime::GetTickFrequency()) return false;
+		const stduint index = FindLinkDeviceIndex(device);
+		if (index == stduint(-1)) return false;
+		auto& config = net_ipv4_snapshot;
+		config.ipv4.address = net_config.ipv4_address;
+		config.ipv4.netmask = net_config.ipv4_netmask;
+		config.ipv4.gateway = net_config.ipv4_gateway;
+		config.ipv4.dns = net_config.dns_server;
+		config.ipv4.source = PublicConfigSource(net_config.source);
+		config.ipv4.dns_source = PublicConfigSource(net_config.dns_source);
+		config.ipv4.dns_count = net_config.dns_server_count;
+		if (config.ipv4.dns_count > uni::Network::NetworkConfigDNSServerCapacity)
+			config.ipv4.dns_count = uni::Network::NetworkConfigDNSServerCapacity;
+		for0(i, config.ipv4.dns_count) config.ipv4.dns_servers[i] = net_config.dns_servers[i];
+		config.ipv4.lease_seconds = net_config.dhcp_lease_time;
+		config.interface_index = uint16(index);
+		config.default_route.interface_index = uint16(index);
+		config.default_route.gateway = net_config.ipv4_gateway;
+		config.default_route.source = PublicConfigSource(net_config.route_source);
+		config.default_route.up = net_config.default_route_up;
+		if (net_ipv4_ready && net_ipv4_link.device == device) {
+			if (net_ipv4_polling || net_ipv4.ApplyConfig(config) >= 0) return true;
+			net_ipv4.Reset();
+			net_ipv4_ready = false;
+			return false;
+		}
+		net_ipv4.Reset();
+		net_ipv4_ready = false;
+		net_ipv4_link.device = device;
+		net_ipv4.handler_milliseconds = NetMilliseconds;
+		net_ipv4.handler_transmit = NetIPv4Transmitted;
+		net_ipv4.handler_error = NetIPv4Failed;
+		net_ipv4.handler_input = NetIPv4Input;
+		net_ipv4_ready = net_ipv4.Initialize(net_ipv4_link, config, mempool,
+			NETWORK_ARP_NEIGHBOR_CAPACITY, NET_IPV4_PENDING_CAPACITY);
+		return net_ipv4_ready;
+	}
+
+	void PollPublicIPv4() {
+		if (net_ipv4_polling) return;
+		// Poll the previous binding after detach too, so link loss completes its queued packets.
+		if (!EnsurePublicIPv4() && !net_ipv4_ready) return;
+		net_ipv4_polling = true;
+		net_ipv4.Poll();
+		net_ipv4_polling = false;
+	}
+
 	struct NetIPv4Route {
 		uni::Network::LinkDevice* dev;
 		uni::Network::IPv4Address source;
@@ -977,251 +1075,70 @@ enum class NetIPv4ConfigSource : uint8 {
 	};
 
 	bool ResolveIPv4Route(const uni::Network::IPv4Address& target_ip, NetIPv4Route& route) {
-		if (target_ip.isZero()) return false;
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev) return false;
-		const stduint index = FindLinkDeviceIndex(dev);
-		if (index == stduint(-1)) return false;
+		NetIPv4Guard ipv4_guard;
+		if (!EnsurePublicIPv4()) return false;
+		uni::Network::IPv4Route resolved{};
+		if (!net_ipv4.ResolveRoute(target_ip, resolved)) return false;
 		route = {};
-		route.dev = dev;
-		route.link_index = index;
-		route.source = IsIPv4Loopback(target_ip) ? IPv4LoopbackAddress() : net_config.ipv4_address;
-		if (IsIPv4LocalAddress(target_ip)) {
-			route.next_hop = target_ip;
-			route.local = true;
-			return true;
-		}
-		if (IsIPv4Broadcast(target_ip)) {
-			route.next_hop = target_ip;
-			route.broadcast = true;
-			return true;
-		}
-		if (IsSameIPv4Subnet(net_config.ipv4_address, target_ip, net_config.ipv4_netmask)) {
-			route.next_hop = target_ip;
-			return true;
-		}
-		if (!net_config.default_route_up || net_config.ipv4_gateway.isZero()) return false;
-		route.next_hop = net_config.ipv4_gateway;
-		route.gateway = true;
+		route.dev = FindDefaultLinkDevice();
+		route.link_index = FindLinkDeviceIndex(route.dev);
+		route.source = resolved.source;
+		route.next_hop = resolved.next_hop;
+		route.local = resolved.local;
+		route.broadcast = resolved.broadcast;
+		route.gateway = resolved.gateway;
 		return true;
 	}
 
-	bool IsArpNeighborUsable(const NetArpCacheEntry& entry) {
-		return entry.valid && !entry.hardware.isZero() &&
-			(entry.state == NetArpNeighborState::Reachable ||
-				entry.state == NetArpNeighborState::Stale ||
-				entry.state == NetArpNeighborState::Probe);
+	bool IsArpNeighborUsable(const uni::Network::ArpNeighborEntry& entry) {
+		using uni::Network::ArpNeighborState;
+		return entry.valid && !entry.hardware.isZero() && (entry.state == ArpNeighborState::Reachable ||
+			entry.state == ArpNeighborState::Stale || entry.state == ArpNeighborState::Probe);
 	}
 
-	NetArpCacheEntry* FindArpNeighbor(const uni::Network::IPv4Address& protocol) {
-		for0(i, NetArpCacheCapacity) {
-			auto& entry = net_arp_cache[i];
-			if (entry.valid && entry.protocol == protocol) return &entry;
-		}
-		return nullptr;
+	uint64 NetMilliseconds() {
+		static stduint previous = 0;
+		static uint64 milliseconds = 0, remainder = 0;
+		const stduint current = Systime::GetTick();
+		const stduint frequency = Systime::GetTickFrequency();
+		const stduint delta = current - previous;
+		previous = current;
+		if (!frequency) return milliseconds;
+		milliseconds += uint64(delta / frequency) * NET_MILLISECONDS_PER_SECOND;
+		remainder += uint64(delta % frequency) * NET_MILLISECONDS_PER_SECOND;
+		milliseconds += remainder / frequency;
+		remainder %= frequency;
+		return milliseconds;
 	}
+	// RFC 9293 3.4.1: advance the sequence clock in 4-us units; caller holds NetIPv4Guard.
+	uint32 AllocateTcpInitialSequence() {
+		const uint64 now_ms = NetMilliseconds();
+		net_tcp_next_sequence += uint32((now_ms - net_tcp_sequence_ms) * NetTcpSequenceUnitsPerMillisecond);
+		net_tcp_sequence_ms = now_ms;
+		return net_tcp_next_sequence++;
+	}
+
 
 	void ExpireArpCache() {
-		for0(i, NetArpCacheCapacity) {
-			auto& entry = net_arp_cache[i];
-			if (!entry.valid) continue;
-			const stduint age = tick - entry.updated_tick;
-			if (entry.state == NetArpNeighborState::Reachable && age >= NetArpReachableTicks) {
-				entry.state = NetArpNeighborState::Stale;
-			}
-			else if (entry.state == NetArpNeighborState::Stale && age >= NetArpStaleTicks) {
-				entry = {};
-			}
-			else if (entry.state == NetArpNeighborState::Failed && age >= NetArpFailedHoldTicks) {
-				entry = {};
-			}
-		}
-	}
-
-	NetArpCacheEntry* AllocateArpNeighbor(const uni::Network::IPv4Address& protocol) {
-		if (protocol.isZero()) return nullptr;
-		if (auto* existing = FindArpNeighbor(protocol)) return existing;
-		ExpireArpCache();
-		for0(i, NetArpCacheCapacity) {
-			auto& entry = net_arp_cache[i];
-			if (entry.valid) continue;
-			entry = {};
-			entry.protocol = protocol;
-			entry.updated_tick = tick;
-			entry.state = NetArpNeighborState::Incomplete;
-			entry.valid = true;
-			return &entry;
-		}
-		auto& entry = net_arp_cache[net_arp_cache_next];
-		entry = {};
-		entry.protocol = protocol;
-		entry.updated_tick = tick;
-		entry.state = NetArpNeighborState::Incomplete;
-		entry.valid = true;
-		net_arp_cache_next = (net_arp_cache_next + 1) % NetArpCacheCapacity;
-		return &entry;
-	}
-
-	void MarkArpProbeSent(const uni::Network::IPv4Address& protocol) {
-		auto* entry = AllocateArpNeighbor(protocol);
-		if (!entry) return;
-		if (entry->state != NetArpNeighborState::Probe) {
-			entry->state = NetArpNeighborState::Incomplete;
-		}
-		entry->last_probe_tick = tick;
-		if (entry->probe_count < NetArpProbeRetryLimit) entry->probe_count++;
+		NetIPv4Guard ipv4_guard;
+		if (EnsurePublicIPv4()) net_ipv4.getNeighborCache().Poll(NetMilliseconds());
 	}
 
 	bool LookupArpCache(const uni::Network::IPv4Address& protocol, uni::Network::MacAddress& hardware) {
-		ExpireArpCache();
-		auto* entry = FindArpNeighbor(protocol);
-		if (!entry || !IsArpNeighborUsable(*entry)) return false;
-		if (entry->state == NetArpNeighborState::Stale) {
-			entry->state = NetArpNeighborState::Probe;
-			entry->last_probe_tick = 0;
-			entry->probe_count = 0;
-		}
-		hardware = entry->hardware;
-		return true;
+		NetIPv4Guard ipv4_guard;
+		return EnsurePublicIPv4() && net_ipv4.getNeighborCache().Lookup(protocol, hardware, NetMilliseconds());
 	}
 
 	void LearnArpCache(const uni::Network::IPv4Address& protocol, const uni::Network::MacAddress& hardware) {
-		if (protocol.isZero() || hardware.isZero() || hardware.isBroadcast()) return;
+		NetIPv4Guard ipv4_guard;
 		if (protocol == net_config.ipv4_address ||
 			!IsSameIPv4Subnet(net_config.ipv4_address, protocol, net_config.ipv4_netmask)) return;
-		auto* entry = AllocateArpNeighbor(protocol);
-		if (!entry) return;
-		entry->hardware = hardware;
-		entry->updated_tick = tick;
-		entry->last_probe_tick = 0;
-		entry->probe_count = 0;
-		entry->state = NetArpNeighborState::Reachable;
+		if (EnsurePublicIPv4()) net_ipv4.getNeighborCache().Learn(protocol, hardware, NetMilliseconds());
 	}
 
 	void InvalidateArpCache(const uni::Network::IPv4Address& protocol) {
-		if (protocol.isZero()) return;
-		if (auto* entry = FindArpNeighbor(protocol)) *entry = {};
-	}
-
-	uint8* GetPendingUdpPayloadSlot(stduint index) {
-		return net_pending_udp_payloads + index * NetPendingUdpPayloadSize;
-	}
-
-	bool EnsurePendingUdpStorage() {
-		if (!net_pending_udp_payloads) {
-			net_pending_udp_payloads = (uint8*)mempool.allocate(NetPendingUdpPayloadSize * NetPendingUdpCapacity, 12);
-		}
-		return net_pending_udp_payloads != nullptr;
-	}
-
-	void ClearPendingUdp(stduint index) {
-		if (index < NetPendingUdpCapacity) net_pending_udp[index].valid = false;
-	}
-
-	bool IsPendingUdpExpired(const NetPendingUdpPacket& packet) {
-		return packet.valid && tick - packet.queued_tick >= NetPendingUdpTimeoutTicks;
-	}
-
-	void ExpirePendingUdp() {
-		for0(i, NetPendingUdpCapacity) {
-			if (IsPendingUdpExpired(net_pending_udp[i])) ClearPendingUdp(i);
-		}
-	}
-
-	bool IsSamePendingUdp(const NetPendingUdpPacket& packet,
-		const uni::Network::IPv4Address& source_ip, const uni::Network::IPv4Address& target_ip,
-		const uni::Network::IPv4Address& next_hop,
-		uint16 source_port, uint16 destination_port) {
-		return packet.valid &&
-			packet.source_ip == source_ip &&
-			packet.target_ip == target_ip &&
-			packet.next_hop == next_hop &&
-			packet.source_port == source_port &&
-			packet.destination_port == destination_port;
-	}
-
-	bool ShouldSendPendingArpRequest(const uni::Network::IPv4Address& next_hop) {
-		ExpirePendingUdp();
-		for0(i, NetPendingUdpCapacity) {
-			const auto& packet = net_pending_udp[i];
-			if (!packet.valid || !(packet.next_hop == next_hop)) continue;
-			if (!packet.arp_request_count) return true;
-			if (packet.arp_request_count < NetPendingUdpArpRetryLimit &&
-				tick - packet.last_arp_request_tick >= NetPendingUdpArpRetryTicks) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	void MarkPendingArpRequest(const uni::Network::IPv4Address& next_hop) {
-		for0(i, NetPendingUdpCapacity) {
-			auto& packet = net_pending_udp[i];
-			if (!packet.valid || !(packet.next_hop == next_hop)) continue;
-			packet.last_arp_request_tick = tick;
-			if (packet.arp_request_count < NetPendingUdpArpRetryLimit) packet.arp_request_count++;
-		}
-	}
-
-	stdsint EnqueuePendingUdp(const uni::Network::IPv4Address& source_ip,
-		const uni::Network::IPv4Address& target_ip, const uni::Network::IPv4Address& next_hop,
-		uint16 source_port, uint16 destination_port, const void* payload, stduint length) {
-		if ((!payload && length) || length > NetPendingUdpPayloadSize) return -1;
-		if (!EnsurePendingUdpStorage()) return -1;
-		ExpirePendingUdp();
-		for0(i, NetPendingUdpCapacity) {
-			auto& packet = net_pending_udp[i];
-			if (!IsSamePendingUdp(packet, source_ip, target_ip, next_hop,
-				source_port, destination_port)) continue;
-			packet.payload_length = length;
-			auto* slot = GetPendingUdpPayloadSlot(i);
-			const auto* payload_bytes = reinterpret_cast<const uint8*>(payload);
-			for0(j, length) slot[j] = payload_bytes[j];
-			return stdsint(i);
-		}
-		for0(i, NetPendingUdpCapacity) {
-			auto& packet = net_pending_udp[i];
-			if (packet.valid) continue;
-			packet.source_ip = source_ip;
-			packet.target_ip = target_ip;
-			packet.next_hop = next_hop;
-			packet.source_port = source_port;
-			packet.destination_port = destination_port;
-			packet.payload_length = length;
-			packet.queued_tick = tick;
-			packet.last_arp_request_tick = 0;
-			packet.arp_request_count = 0;
-			packet.valid = true;
-			auto* slot = GetPendingUdpPayloadSlot(i);
-			const auto* payload_bytes = reinterpret_cast<const uint8*>(payload);
-			for0(j, length) slot[j] = payload_bytes[j];
-			return stdsint(i);
-		}
-		return -1;
-	}
-
-	bool SendArpRequest(uni::Network::LinkDevice& dev, uint8* buffer, const uni::Network::IPv4Address& target_ip) {
-		if (!buffer) return false;
-		ExpireArpCache();
-		if (const auto* entry = FindArpNeighbor(target_ip)) {
-			if (entry->state == NetArpNeighborState::Failed) return false;
-			if ((entry->state == NetArpNeighborState::Incomplete ||
-				entry->state == NetArpNeighborState::Probe) &&
-				entry->probe_count >= NetArpProbeRetryLimit) return false;
-		}
-		const stduint request_len = uni::Network::BuildArpEthernetIPv4Request(buffer, NetFrameBufferSize,
-			dev.getAddress(), net_config.ipv4_address, target_ip);
-		if (!request_len) return false;
-		uni::Network::LinkFrameView request{
-			buffer,
-			request_len,
-		};
-		const bool sent = SendLinkFrameWithFault(dev, request) > 0;
-		if (sent) {
-			net_stats.tx_arp++;
-			MarkArpProbeSent(target_ip);
-		}
-		return sent;
+		NetIPv4Guard ipv4_guard;
+		if (EnsurePublicIPv4()) net_ipv4.getNeighborCache().Invalidate(protocol);
 	}
 
 	bool RegisterUdpPortHandler(uint16 port, NetUdpPortHandler handler) {
@@ -1325,6 +1242,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			connection.tcp = new (storage) uni::Network::TCPObject();
 		}
 		connection.tcp->Reset();
+		if (!connection.tcp->InitializeReceive(mempool) || !connection.tcp->InitializeTransmit(mempool)) return false;
 		connection.tcp->setWindow(TcpReceiveWindow(connection));
 		return true;
 	}
@@ -1335,20 +1253,13 @@ enum class NetIPv4ConfigSource : uint8 {
 			auto& connection = net_tcp_connections[i];
 			if (connection.valid) continue;
 			auto* tcp = connection.tcp;
-			uint8* rx_stream = connection.rx_stream;
-			uint8* rx_ooo_payload = connection.rx_ooo_payload;
-			uint8* tx_payloads = connection.tx_payloads;
+
 			connection = {};
 			connection.tcp = tcp;
-			connection.rx_stream = rx_stream;
-			connection.rx_ooo_payload = rx_ooo_payload;
-			connection.tx_payloads = tx_payloads;
+
 			if (!EnsureTcpObject(connection)) return nullptr;
 			connection.tcp->Bind({ uni::Network::NetworkAddressIPv4(local_ip), local_port });
 			connection.tcp->Connect({ uni::Network::NetworkAddressIPv4(remote_ip), remote_port });
-			connection.rx_head = 0;
-			connection.rx_tail = 0;
-			connection.rx_count = 0;
 			connection.rx_waiter_count = 0;
 			connection.connect_started_tick = 0;
 			connection.last_syn_tick = 0;
@@ -1378,8 +1289,6 @@ enum class NetIPv4ConfigSource : uint8 {
 			connection.tx_shutdown = false;
 			connection.tx_fin_pending = false;
 			connection.peer_fin_received = false;
-			connection.rx_fin_sequence = 0;
-			connection.rx_fin_pending = false;
 			connection.orphaned = false;
 			connection.keepalive_enabled = false;
 			connection.keepalive_timeout = false;
@@ -1483,60 +1392,45 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void ReleaseTcpConnectionsByLocalPort(const uni::Network::IPv4Address& local_address, uint16 port) {
+		NetIPv4Guard ipv4_guard;
 		for0(i, NetTcpConnectionCapacity) {
 			if (!net_tcp_connections[i].valid || !net_tcp_connections[i].tcp) continue;
 			const auto& local = net_tcp_connections[i].tcp->getControl().context.local;
 			if (local.port == port && IPv4BindAddressMatches(local_address, local.address)) {
 				WakeTcpRxReaders(net_tcp_connections[i]);
 				auto* tcp = net_tcp_connections[i].tcp;
-				uint8* rx_stream = net_tcp_connections[i].rx_stream;
-				uint8* rx_ooo_payload = net_tcp_connections[i].rx_ooo_payload;
-				uint8* tx_payloads = net_tcp_connections[i].tx_payloads;
+
+				CancelTcpIPv4Packets(net_tcp_connections[i]);
 				net_tcp_connections[i] = {};
 				net_tcp_connections[i].tcp = tcp;
 				net_tcp_connections[i].tcp->Reset();
-				net_tcp_connections[i].rx_stream = rx_stream;
-				net_tcp_connections[i].rx_ooo_payload = rx_ooo_payload;
-				net_tcp_connections[i].tx_payloads = tx_payloads;
+
 			}
 		}
 	}
 
 	bool ReleaseTcpConnection(const uni::Network::TCPConnectionContext& context) {
+		NetIPv4Guard ipv4_guard;
 		auto* connection = FindTcpConnection(context.local.address, context.local.port,
 			context.remote.address, context.remote.port);
 		if (!connection) return false;
 		WakeTcpRxReaders(*connection);
 		auto* tcp = connection->tcp;
-		uint8* rx_stream = connection->rx_stream;
-		uint8* rx_ooo_payload = connection->rx_ooo_payload;
-		uint8* tx_payloads = connection->tx_payloads;
+
+		CancelTcpIPv4Packets(*connection);
+		// A reused tuple must start beyond data and FIN sequence space consumed by its previous incarnation.
+		const uint32 next_sequence = tcp->getControl().local_next_sequence + 1;
+		if (uni::Network::TCPSequenceAfter(next_sequence, net_tcp_next_sequence))
+			net_tcp_next_sequence = next_sequence;
 		*connection = {};
 		connection->tcp = tcp;
 		connection->tcp->Reset();
-		connection->rx_stream = rx_stream;
-		connection->rx_ooo_payload = rx_ooo_payload;
-		connection->tx_payloads = tx_payloads;
+
 		return true;
 	}
 
-	bool EnsureTcpRxStorage(NetTcpConnection& connection) {
-		if (!connection.rx_stream) {
-			connection.rx_stream = (uint8*)mempool.allocate(NetTcpRxStreamSize, 12);
-		}
-		return connection.rx_stream != nullptr;
-	}
 
-	bool EnsureTcpOooStorage(NetTcpConnection& connection) {
-		if (!connection.rx_ooo_payload) {
-			connection.rx_ooo_payload = (uint8*)mempool.allocate(NetTcpRxOooPayloadSize * NetTcpRxOooCapacity, 12);
-		}
-		return connection.rx_ooo_payload != nullptr;
-	}
 
-	uint8* GetTcpOooPayloadSlot(NetTcpConnection& connection, stduint index) {
-		return connection.rx_ooo_payload + index * NetTcpRxOooPayloadSize;
-	}
 
 	void WakeTcpRxReaders(NetTcpConnection& connection) {
 		ThreadBlock* wake_list[NetTcpRxWaiterCapacity]{};
@@ -1582,8 +1476,8 @@ enum class NetIPv4ConfigSource : uint8 {
 		if (connection.reset_received || connection.close_phase == NetTcpClosePhase::Reset) return 5;
 		if (connection.keepalive_timeout) return 8;
 		if (connection.tx_fin_pending) return 9;
-		if (connection.tx_count) {
-			const auto& pending = connection.tx_pending[connection.tx_head];
+		if (connection.tcp->getTransmitCount()) {
+			const auto& pending = (*connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead()));
 			if (pending.valid && pending.length && pending.retry_count >= NetTcpTxRetryLimit) return 6;
 		}
 		if (connection.connect_error) return 7;
@@ -1628,76 +1522,40 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool TcpSequenceBefore(uint32 lhs, uint32 rhs) {
-		return int32_t(lhs - rhs) < 0;
+		return uni::Network::TCPSequenceBefore(lhs, rhs);
 	}
 
 	bool TcpSequenceAfter(uint32 lhs, uint32 rhs) {
-		return TcpSequenceBefore(rhs, lhs);
+		return uni::Network::TCPSequenceAfter(lhs, rhs);
 	}
 
 	bool TcpSequenceInWindow(uint32 sequence, uint32 first, uint16 window) {
-		if (!window) return sequence == first;
-		return !TcpSequenceBefore(sequence, first) &&
-			TcpSequenceBefore(sequence, first + uint32(window));
+		return uni::Network::TCPSequenceInWindow(sequence, first, window);
 	}
 
 	bool IsTcpSegmentSequenceAcceptable(const NetTcpConnection& connection,
 		const uni::Network::TCPSegmentView& tcp) {
-		if (!connection.tcp) return false;
-		const uint32 expected = connection.tcp->getControl().remote_next_sequence;
-		const uint16 window = TcpReceiveWindow(connection);
-		const uint32 length = uni::Network::TCPSequenceLength(tcp);
-		if (!length) return TcpSequenceInWindow(tcp.sequence, expected, window);
-		if (!window) return false;
-		const uint32 last = tcp.sequence + length - 1;
-		const uint32 window_last = expected + uint32(window) - 1;
-		return !TcpSequenceBefore(last, expected) &&
-			!TcpSequenceAfter(tcp.sequence, window_last);
+		return connection.tcp && uni::Network::TCPSequenceAcceptable(
+			connection.tcp->getControl().remote_next_sequence, TcpReceiveWindow(connection), tcp);
 	}
 
 	bool ConsumePendingTcpFin(NetTcpConnection& connection) {
-		if (!connection.rx_fin_pending || !connection.tcp) return false;
-		auto& control = connection.tcp->getControl();
-		if (TcpSequenceBefore(connection.rx_fin_sequence, control.remote_next_sequence)) {
-			connection.rx_fin_pending = false;
-			return false;
-		}
-		if (connection.rx_fin_sequence != control.remote_next_sequence) return false;
-		control.remote_next_sequence++;
-		if (control.state != uni::Network::TCPConnectionState::LastAck) {
-			control.state = uni::Network::TCPConnectionState::CloseWait;
-		}
-		connection.rx_fin_pending = false;
+		if (!connection.tcp || !connection.tcp->isReceiveClosed() || connection.peer_fin_received) return false;
 		MarkTcpPeerFinReceived(connection);
-		if (connection.active_open && connection.close_phase != NetTcpClosePhase::None) {
+		if (connection.active_open && connection.close_phase != NetTcpClosePhase::None)
 			MarkTcpActiveFinReceived(connection);
-		}
 		return true;
 	}
 
 	bool ConsumeOrQueueTcpFin(NetTcpConnection& connection,
 		const uni::Network::TCPSegmentView& tcp) {
-		if (!(tcp.flags & uni::Network::TCPFlagFIN) || !connection.tcp) return false;
-		auto& control = connection.tcp->getControl();
-		const uint32 fin_sequence = tcp.sequence + uint32(tcp.payload_length);
-		if (TcpSequenceBefore(fin_sequence, control.remote_next_sequence)) return false;
-		if (fin_sequence == control.remote_next_sequence) {
-			connection.rx_fin_sequence = fin_sequence;
-			connection.rx_fin_pending = true;
-			return ConsumePendingTcpFin(connection);
-		}
-		if (!TcpSequenceInWindow(fin_sequence, control.remote_next_sequence,
-			TcpReceiveWindow(connection))) return false;
-		if (!connection.rx_fin_pending ||
-			TcpSequenceBefore(fin_sequence, connection.rx_fin_sequence)) {
-			connection.rx_fin_sequence = fin_sequence;
-			connection.rx_fin_pending = true;
-		}
-		return false;
+		if (!connection.tcp) return false;
+		(void)connection.tcp->ConsumeReceiveFin(tcp);
+		return ConsumePendingTcpFin(connection);
 	}
 
 	bool IsTcpReceiveReady(const NetTcpConnection& connection) {
-		if (connection.rx_count) return true;
+		if ((connection.tcp ? connection.tcp->getReceiveSize() : 0)) return true;
 		if (!connection.tcp) return false;
 		if (connection.reset_received) return true;
 		if (connection.keepalive_timeout) return true;
@@ -1705,145 +1563,37 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	uint16 TcpReceiveWindow(const NetTcpConnection& connection) {
-		if (connection.rx_count >= NetTcpRxStreamSize) return 0;
-		stduint window = NetTcpRxStreamSize - connection.rx_count;
-		if (window > NetTcpWindowSize) window = NetTcpWindowSize;
-		return uint16(window);
+		if (!connection.tcp) return 0;
+		const uint16 available = connection.tcp->getReceiveWindow();
+		return available < NetTcpWindowSize ? available : NetTcpWindowSize;
 	}
 
-	bool EnqueueTcpRxBytes(NetTcpConnection& connection, const uint8* payload, stduint length) {
-		if (!length) return true;
-		if (!payload) return false;
-		if (connection.rx_shutdown) return true;
-		if (length > NetTcpRxStreamSize - connection.rx_count) {
-			connection.rx_window_full++;
-			return false;
-		}
-		if (!EnsureTcpRxStorage(connection)) return false;
-		for0(i, length) {
-			connection.rx_stream[connection.rx_tail] = payload[i];
-			connection.rx_tail = (connection.rx_tail + 1) % NetTcpRxStreamSize;
-		}
-		connection.rx_count += length;
-		WakeTcpRxReaders(connection);
-		return true;
-	}
 
 	void ClearTcpReceiveBuffers(NetTcpConnection& connection) {
-		connection.rx_head = 0;
-		connection.rx_tail = 0;
-		connection.rx_count = 0;
-		for0(i, NetTcpRxOooCapacity) {
-			connection.rx_ooo_valid[i] = false;
-			connection.rx_ooo_length[i] = 0;
-			connection.rx_ooo_sequence[i] = 0;
-		}
+		if (connection.tcp) connection.tcp->ShutdownReceive();
 		WakeTcpRxReaders(connection);
 	}
 
-	bool EnqueueTcpRx(NetTcpConnection& connection, const uni::Network::TCPSegmentView& tcp) {
-		return EnqueueTcpRxBytes(connection, tcp.payload, tcp.payload_length);
-	}
 
-	bool DrainTcpOutOfOrder(NetTcpConnection& connection) {
-		if (!connection.tcp) return false;
-		for (;;) {
-			auto& control = connection.tcp->getControl();
-			const uint32 expected = control.remote_next_sequence;
-			stduint slot = NetTcpRxOooCapacity;
-			for0(i, NetTcpRxOooCapacity) {
-				if (!connection.rx_ooo_valid[i]) continue;
-				const uint32 segment_end = connection.rx_ooo_sequence[i] + uint32(connection.rx_ooo_length[i]);
-				if (!TcpSequenceAfter(segment_end, expected)) {
-					connection.rx_ooo_valid[i] = false;
-					connection.rx_ooo_length[i] = 0;
-					continue;
-				}
-				if (!TcpSequenceAfter(connection.rx_ooo_sequence[i], expected) &&
-					(slot == NetTcpRxOooCapacity ||
-						connection.rx_ooo_sequence[i] < connection.rx_ooo_sequence[slot])) {
-					slot = i;
-				}
-			}
-			if (slot == NetTcpRxOooCapacity) {
-				(void)ConsumePendingTcpFin(connection);
-				return true;
-			}
-			const uint32 segment_end = connection.rx_ooo_sequence[slot] + uint32(connection.rx_ooo_length[slot]);
-			if (!TcpSequenceAfter(segment_end, expected)) {
-				connection.rx_ooo_valid[slot] = false;
-				connection.rx_ooo_length[slot] = 0;
-				continue;
-			}
-			const stduint offset = stduint(expected - connection.rx_ooo_sequence[slot]);
-			const stduint length = connection.rx_ooo_length[slot] - offset;
-			if (!EnqueueTcpRxBytes(connection, GetTcpOooPayloadSlot(connection, slot) + offset, length)) return false;
-			control.remote_next_sequence += uint32(length);
-			connection.rx_ooo_valid[slot] = false;
-			connection.rx_ooo_length[slot] = 0;
-		}
-		return true;
-	}
 
-	bool StoreTcpOutOfOrder(NetTcpConnection& connection, const uni::Network::TCPSegmentView& tcp) {
-		if (!tcp.payload || !tcp.payload_length) return true;
-		if (connection.rx_shutdown) return true;
-		if (tcp.payload_length > NetTcpRxOooPayloadSize) return true;
-		if (!EnsureTcpOooStorage(connection)) return true;
-		stduint slot = NetTcpRxOooCapacity;
-		for0(i, NetTcpRxOooCapacity) {
-			if (connection.rx_ooo_valid[i] && connection.rx_ooo_sequence[i] == tcp.sequence) {
-				if (connection.rx_ooo_length[i] >= tcp.payload_length) return true;
-				slot = i;
-				break;
-			}
-			if (!connection.rx_ooo_valid[i] && slot == NetTcpRxOooCapacity) slot = i;
-		}
-		if (slot == NetTcpRxOooCapacity) return true;
-		uint8* target = GetTcpOooPayloadSlot(connection, slot);
-		for0(i, tcp.payload_length) target[i] = tcp.payload[i];
-		connection.rx_ooo_sequence[slot] = tcp.sequence;
-		connection.rx_ooo_length[slot] = tcp.payload_length;
-		connection.rx_ooo_valid[slot] = true;
-		return true;
-	}
 
 	bool ConsumeTcpPayload(NetTcpConnection& connection, const uni::Network::TCPSegmentView& tcp) {
-		if (!connection.tcp || !tcp.payload_length) return true;
-		auto& control = connection.tcp->getControl();
-		const uint32 expected = control.remote_next_sequence;
-		const uint32 segment_end = tcp.sequence + uint32(tcp.payload_length);
-		if (tcp.sequence == expected) {
-			if (!EnqueueTcpRx(connection, tcp)) return false;
-			auto payload_segment = tcp;
-			payload_segment.flags &= uint8(~(uni::Network::TCPFlagSYN | uni::Network::TCPFlagFIN));
-			if (!connection.tcp->ConsumeExpectedSegment(payload_segment)) return false;
-			return DrainTcpOutOfOrder(connection);
-		}
-		if (!TcpSequenceAfter(segment_end, expected)) {
-			connection.rx_duplicate++;
-			return true;
-		}
-		if (TcpSequenceBefore(tcp.sequence, expected)) {
-			connection.rx_duplicate++;
-			const stduint offset = stduint(expected - tcp.sequence);
-			const stduint length = tcp.payload_length - offset;
-			if (!EnqueueTcpRxBytes(connection, tcp.payload + offset, length)) return false;
-			control.remote_next_sequence += uint32(length);
-			return DrainTcpOutOfOrder(connection);
-		}
-		connection.rx_out_of_order++;
-		(void)StoreTcpOutOfOrder(connection, tcp);
-		return true;
+		if (!connection.tcp) return false;
+		const bool accepted = connection.tcp->ConsumePayload(tcp);
+		(void)ConsumePendingTcpFin(connection);
+		if (connection.tcp->getReceiveSize() || connection.peer_fin_received) WakeTcpRxReaders(connection);
+		return accepted;
 	}
 
-	void NotifyTcpReceiveWindow(NetTcpConnection& connection, uint16 previous_window) {
-		if (!DrainTcpOutOfOrder(connection)) return;
+	void NotifyTcpReceiveWindow(NetTcpConnection& connection, uint16 previous_window, uint32 previous_sequence) {
+		if (!connection.tcp || !connection.tcp->DrainReceive()) return;
+		(void)ConsumePendingTcpFin(connection);
 		if (!connection.tcp) return;
 		const uint16 current_window = TcpReceiveWindow(connection);
-		if (previous_window && current_window <= previous_window) return;
-		if (!current_window) return;
 		auto& control = connection.tcp->getControl();
+		const bool advanced = previous_sequence != control.remote_next_sequence;
+		if (!advanced && previous_window && current_window <= previous_window) return;
+		if (!advanced && !current_window) return;
 		if (control.state != uni::Network::TCPConnectionState::Established &&
 			control.state != uni::Network::TCPConnectionState::CloseWait) return;
 		(void)SendTcpControl(connection, uni::Network::TCPFlagACK,
@@ -1851,43 +1601,22 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	stdsint DequeueTcpRx(NetTcpConnection& connection, void* payload, stduint capacity) {
-		if (!connection.rx_count) return 0;
-		if (!capacity) return 0;
-		if (!payload) return -1;
+		if (!connection.tcp) return -1;
 		const uint16 previous_window = TcpReceiveWindow(connection);
-		const stduint copied = capacity < connection.rx_count ? capacity : connection.rx_count;
-		uint8* output = reinterpret_cast<uint8*>(payload);
-		for0(i, copied) {
-			output[i] = connection.rx_stream[connection.rx_head];
-			connection.rx_head = (connection.rx_head + 1) % NetTcpRxStreamSize;
-		}
-		connection.rx_count -= copied;
-		NotifyTcpReceiveWindow(connection, previous_window);
-		return stdsint(copied);
-	}
-
-	uint8* GetUdpInboxPayloadSlot(NetUdpInbox& inbox, stduint index) {
-		return inbox.payloads + index * NetUdpInboxPayloadSize;
-	}
-
-	bool EnsureUdpInboxStorage(NetUdpInbox& inbox) {
-		if (!inbox.entries) inbox.entries = (NetUdpInboxEntry*)mempool.allocate(sizeof(NetUdpInboxEntry) * NetUdpInboxDepth, 4);
-		if (!inbox.payloads) inbox.payloads = (uint8*)mempool.allocate(NetUdpInboxPayloadSize * NetUdpInboxDepth, 12);
-		return inbox.IsReady();
+		const uint32 previous_sequence = connection.tcp->getControl().remote_next_sequence;
+		uni::Network::TransportMutablePayloadContext output{};
+		output.payload = payload;
+		output.capacity = capacity;
+		const stdsint received = connection.tcp->Receive(output);
+		(void)ConsumePendingTcpFin(connection);
+		if (received > 0) NotifyTcpReceiveWindow(connection, previous_window, previous_sequence);
+		// The syscall layer historically uses zero for a nonblocking empty stream.
+		return received == stdsint(uni::Network::TransportError::WouldBlock) ? 0 : received;
 	}
 
 	NetUdpInbox* FindUdpInbox(uint16 port) {
 		for0(i, net_udp_inbox_count) {
 			if (net_udp_inboxes[i].port == port) return &net_udp_inboxes[i];
-		}
-		return nullptr;
-	}
-
-	NetUdpInbox* FindUdpInbox(const uni::Network::IPv4Address& local_address, uint16 port) {
-		for0(i, net_udp_inbox_count) {
-			auto& inbox = net_udp_inboxes[i];
-			if (inbox.port != port) continue;
-			if (inbox.local_address == local_address) return &inbox;
 		}
 		return nullptr;
 	}
@@ -1915,60 +1644,47 @@ enum class NetIPv4ConfigSource : uint8 {
 		return IsUdpPortAvailable(any, port);
 	}
 
-	bool UdpPortAllowsReuse(const uni::Network::IPv4Address& local_address, uint16 port) {
-		if (!port) return false;
-		for0(i, net_udp_inbox_count) {
-			const auto& inbox = net_udp_inboxes[i];
-			if (inbox.port != port) continue;
-			if (!IPv4BindAddressOverlaps(inbox.local_address, local_address)) continue;
-			if (!inbox.reuse_address) return false;
-		}
-		return true;
-	}
-
+	// The caller supplies allocated storage and holds net_socket_wait_lock while publishing.
 	NetUdpInbox* AllocateUdpInbox(const uni::Network::IPv4Address& local_address,
-		uint16 port, bool reuse_address) {
-		if (!port) return nullptr;
-		if (net_udp_inbox_count >= NetUdpInboxPortCapacity) return nullptr;
+		uint16 port, bool reuse_address, uni::Network::UDPDatagramContext* entries, uint8* payloads) {
+		if (!port || net_udp_inbox_count >= NetUdpInboxPortCapacity) return nullptr;
 		auto* inbox = &net_udp_inboxes[net_udp_inbox_count++];
+		inbox->read_waiter_count = 0;
 		inbox->id = net_udp_inbox_next_id++;
 		if (!net_udp_inbox_next_id) net_udp_inbox_next_id = 1;
 		inbox->local_address = local_address;
 		inbox->port = port;
 		inbox->reuse_address = reuse_address;
-		inbox->entries = nullptr;
-		inbox->payloads = nullptr;
-		inbox->head = 0;
-		inbox->tail = 0;
-		inbox->count = 0;
-		inbox->drops = 0;
-		inbox->read_waiter_count = 0;
+		inbox->entries = entries;
+		inbox->payloads = payloads;
+		inbox->queue.setBuffer(entries, NetUdpInboxDepth, payloads,
+			NetUdpInboxPayloadSize * NetUdpInboxDepth);
 		return inbox;
 	}
 
-	NetUdpInbox* AllocateUdpInbox(uint16 port, bool reuse_address) {
-		uni::Network::IPv4Address any{};
-		return AllocateUdpInbox(any, port, reuse_address);
-	}
-
-	void WakeUdpInboxReaders(NetUdpInbox& inbox) {
-		ThreadBlock* wake_list[NetUdpInboxWaiterCapacity]{};
-		stduint wake_count = 0;
-		bool old_if = net_socket_wait_lock.Acquire();
-		for0(i, inbox.read_waiter_count) {
-			if (inbox.read_waiters[i]) {
-				wake_list[wake_count++] = inbox.read_waiters[i];
-				inbox.read_waiters[i] = nullptr;
+	void WakeUdpInboxReaders(uint16 port) {
+		for (stduint index = 0; index < NetUdpInboxPortCapacity; ++index) {
+			ThreadBlock* wake_list[NetUdpInboxWaiterCapacity]{};
+			stduint wake_count = 0;
+			bool old_if = net_socket_wait_lock.Acquire();
+			if (index >= net_udp_inbox_count) { net_socket_wait_lock.Release(old_if); break; }
+			auto& inbox = net_udp_inboxes[index];
+			if (inbox.port == port) {
+				for0(i, inbox.read_waiter_count)
+					if (inbox.read_waiters[i]) wake_list[wake_count++] = inbox.read_waiters[i];
+				inbox.read_waiter_count = 0;
 			}
+			net_socket_wait_lock.Release(old_if);
+			for0(i, wake_count) wake_list[i]->Unblock(ThreadBlock::BlockReason::BR_RecvSock);
 		}
-		inbox.read_waiter_count = 0;
-		net_socket_wait_lock.Release(old_if);
-		for0(i, wake_count) wake_list[i]->Unblock(ThreadBlock::BlockReason::BR_RecvSock);
 	}
 
-	bool AddUdpInboxReader(NetUdpInbox& inbox, ThreadBlock* th) {
+	bool AddUdpInboxReader(uint16 port, stduint inbox_id, ThreadBlock* th) {
 		if (!th) return false;
 		bool old_if = net_socket_wait_lock.Acquire();
+		auto* found = FindUdpInbox(port, inbox_id);
+		if (!found) { net_socket_wait_lock.Release(old_if); return false; }
+		auto& inbox = *found;
 		for0(i, inbox.read_waiter_count) if (inbox.read_waiters[i] == th) {
 			net_socket_wait_lock.Release(old_if);
 			return true;
@@ -1998,13 +1714,16 @@ enum class NetIPv4ConfigSource : uint8 {
 
 	bool RecordUdpError(const uni::Network::IPv4Address& remote_ip,
 		uint16 local_port, uint16 remote_port, int error) {
-		if (!local_port || !remote_port || remote_ip.isZero() || !FindUdpInbox(local_port)) return false;
+		if (!local_port || !remote_port || remote_ip.isZero()) return false;
+		bool old_if = net_socket_wait_lock.Acquire();
+		if (!FindUdpInbox(local_port)) { net_socket_wait_lock.Release(old_if); return false; }
 		for0(i, NetUdpErrorCapacity) {
 			auto& entry = net_udp_errors[i];
 			if (!entry.valid) continue;
 			if (entry.local_port == local_port && entry.remote_port == remote_port &&
 				entry.remote_ip == remote_ip) {
 				entry.error = error;
+				net_socket_wait_lock.Release(old_if);
 				return true;
 			}
 		}
@@ -2015,6 +1734,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		entry.error = error;
 		entry.valid = true;
 		net_udp_error_next = (net_udp_error_next + 1) % NetUdpErrorCapacity;
+		net_socket_wait_lock.Release(old_if);
 		return true;
 	}
 
@@ -2112,43 +1832,38 @@ enum class NetIPv4ConfigSource : uint8 {
 		return 0;
 	}
 
-	bool ReleaseUdpInbox(uint16 port, stduint inbox_id) {
-		for0(i, net_udp_inbox_count) {
-			if (net_udp_inboxes[i].port != port || net_udp_inboxes[i].id != inbox_id) continue;
-			WakeUdpInboxReaders(net_udp_inboxes[i]);
-			net_udp_inboxes[i].count = 0;
-			net_udp_inboxes[i].head = 0;
-			net_udp_inboxes[i].tail = 0;
-			net_udp_inboxes[i].drops = 0;
-			net_udp_inboxes[i].port = 0;
-			net_udp_inboxes[i] = net_udp_inboxes[net_udp_inbox_count - 1];
-			net_udp_inboxes[net_udp_inbox_count - 1] = {};
-			--net_udp_inbox_count;
-			return true;
-		}
-		return false;
-	}
+	bool HandleUdpInboxDatagram(uni::Network::LinkDevice& dev, const NetUdpPacket& packet);
 
-	bool EnqueueUdpInbox(NetUdpInbox& inbox, const NetUdpPacket& packet) {
-		if (!EnsureUdpInboxStorage(inbox)) return false;
-		if (packet.context.payload_length > NetUdpInboxPayloadSize) {
-			++inbox.drops;
-			net_stats.udp_drop++;
-			return false;
+	bool ReleaseUdpInbox(uint16 port, stduint inbox_id) {
+		ThreadBlock* wake_list[NetUdpInboxWaiterCapacity]{};
+		stduint wake_count = 0;
+		uni::Network::UDPDatagramContext* entries = nullptr;
+		uint8* payloads = nullptr;
+		bool old_if = net_socket_wait_lock.Acquire();
+		for0(i, net_udp_inbox_count) {
+			auto& inbox = net_udp_inboxes[i];
+			if (inbox.port != port || inbox.id != inbox_id) continue;
+			entries = inbox.entries;
+			payloads = inbox.payloads;
+			for0(j, inbox.read_waiter_count)
+				if (inbox.read_waiters[j]) wake_list[wake_count++] = inbox.read_waiters[j];
+			// Queue storage is external: moving the last inbox does not invalidate its data.
+			if (i + 1 != net_udp_inbox_count) inbox = net_udp_inboxes[net_udp_inbox_count - 1];
+			auto& last = net_udp_inboxes[--net_udp_inbox_count];
+			last.queue.setBuffer(nullptr, 0, nullptr, 0);
+			last.entries = nullptr;
+			last.payloads = nullptr;
+			last.id = 0;
+			last.port = 0;
+			last.read_waiter_count = 0;
+			if (!FindUdpInbox(port)) (void)UnregisterUdpPortHandler(port, HandleUdpInboxDatagram);
+			break;
 		}
-		if (inbox.count >= NetUdpInboxDepth) {
-			++inbox.drops;
-			net_stats.udp_drop++;
-			return false;
-		}
-		const stduint slot = inbox.tail;
-		auto* payload = GetUdpInboxPayloadSlot(inbox, slot);
-		for0(i, packet.context.payload_length) payload[i] = packet.context.payload[i];
-		inbox.entries[slot].context = packet.context;
-		inbox.entries[slot].context.payload = payload;
-		inbox.tail = (inbox.tail + 1) % NetUdpInboxDepth;
-		++inbox.count;
-		WakeUdpInboxReaders(inbox);
+		net_socket_wait_lock.Release(old_if);
+		if (!entries) return false;
+		mempool.deallocate(entries);
+		mempool.deallocate(payloads);
+		for0(i, wake_count) wake_list[i]->Unblock(ThreadBlock::BlockReason::BR_RecvSock);
 		return true;
 	}
 
@@ -2185,56 +1900,47 @@ enum class NetIPv4ConfigSource : uint8 {
 			(unsigned)address.octet[2], (unsigned)address.octet[3]);
 	}
 
-	stdsint SendIPv4PacketFrame(uni::Network::LinkDevice& dev, const uni::Network::MacAddress& target_mac,
-		const uni::Network::NetworkPacketContext& packet) {
-		if (!net_buffers.tx || !packet.payload || target_mac.isZero()) return -1;
-		uni::Network::IPv4Address source{};
-		uni::Network::IPv4Address destination{};
-		if (!uni::Network::NetworkReadIPv4Address(packet.source, source)) return -1;
-		if (!uni::Network::NetworkReadIPv4Address(packet.destination, destination)) return -1;
-		const stduint ipv4_length = uni::Network::IPv4MinHeaderLength + packet.payload_length;
-		const stduint frame_length = uni::Network::EthernetHeaderLength + ipv4_length;
-		if (frame_length > NetFrameBufferSize || ipv4_length > dev.getMtu()) return -1;
 
-		const auto local_mac = dev.getAddress();
-		auto* ethernet = reinterpret_cast<uni::Network::EthernetHeader*>(net_buffers.tx);
-		uni::Network::EthernetWriteAddress(ethernet->destination, target_mac);
-		uni::Network::EthernetWriteAddress(ethernet->source, local_mac);
-		uni::Network::EthernetWrite16(ethernet->type, uint16(uni::Network::EthernetType::IPv4));
-
-		auto* ipv4 = reinterpret_cast<uni::Network::IPv4Header*>(
-			net_buffers.tx + uni::Network::EthernetHeaderLength);
-		uni::Network::BuildIPv4Header(*ipv4, source, destination,
-			uint8(packet.protocol), uint16(ipv4_length), packet.identification, packet.ttl ? packet.ttl : 64);
-
-		auto* payload = net_buffers.tx + uni::Network::EthernetHeaderLength + uni::Network::IPv4MinHeaderLength;
-		const auto* bytes = reinterpret_cast<const uint8*>(packet.payload);
-		for0(i, packet.payload_length) payload[i] = bytes[i];
-
-		uni::Network::LinkFrameView frame{
-			net_buffers.tx,
-			frame_length,
-		};
-		if (IsIPv4LocalAddress(destination)) {
-			uni::Network::EthernetFrameView local_frame{};
-			if (!uni::Network::ParseEthernetFrame(frame, local_frame)) return -1;
-			net_stats.tx_frames++;
-			DispatchEthernetFrame(dev, local_frame);
-			return stdsint(packet.payload_length);
-		}
-		return SendLinkFrameWithFault(dev, frame);
-	}
+	stdsint SubmitPreparedIPv4(const uni::Network::LinkFrameView& frame);
 
 	stdsint SendLinkFrameOrLoopback(uni::Network::LinkDevice& dev,
 		const uni::Network::LinkFrameView& frame, const uni::Network::IPv4Address& destination) {
-		if (IsIPv4LocalAddress(destination)) {
-			uni::Network::EthernetFrameView local_frame{};
-			if (!uni::Network::ParseEthernetFrame(frame, local_frame)) return -1;
-			net_stats.tx_frames++;
-			DispatchEthernetFrame(dev, local_frame);
-			return stdsint(frame.length);
+		(void)dev;
+		(void)destination;
+		return SubmitPreparedIPv4(frame);
+	}
+
+	enum class NetIPv4RequestKind : uint8 { Control, Syn, SynAck, Fin, KeepAlive, Data };
+	struct NetIPv4Request {
+		stduint id;
+		NetTcpConnection* connection;
+		NetTcpTxPending* pending;
+		NetIPv4RequestKind kind;
+	};
+	NetIPv4Request* net_ipv4_requests = nullptr;
+
+	void ClearIPv4Request(NetIPv4Request& request) {
+		if (request.connection) {
+			auto& connection = *request.connection;
+			if (connection.syn_request_id == request.id) connection.syn_request_id = 0;
+			if (connection.synack_request_id == request.id) connection.synack_request_id = 0;
+			if (connection.fin_request_id == request.id) connection.fin_request_id = 0;
+			if (connection.keepalive_request_id == request.id) connection.keepalive_request_id = 0;
+			if (request.pending && request.pending->request_id == request.id) request.pending->request_id = 0;
 		}
-		return SendLinkFrameWithFault(dev, frame);
+		request = {};
+	}
+
+	void CancelTcpIPv4Packets(NetTcpConnection& connection) {
+		NetIPv4Guard ipv4_guard;
+		if (!net_ipv4_requests) return;
+		for0(i, NET_IPV4_PENDING_CAPACITY) {
+			auto& request = net_ipv4_requests[i];
+			if (!request.id || request.connection != &connection) continue;
+			const stduint id = request.id;
+			ClearIPv4Request(request);
+			net_ipv4.CancelPacket(id);
+		}
 	}
 
 	class NetIPv4Interface : public uni::Network::NetworkInterface {
@@ -2242,33 +1948,273 @@ enum class NetIPv4ConfigSource : uint8 {
 		uni::Network::NetworkAddress getAddress() const override {
 			return uni::Network::NetworkAddressIPv4(net_config.ipv4_address);
 		}
-
 		stduint getPayloadMtu() const override {
 			auto* dev = FindDefaultLinkDevice();
-			if (!dev || dev->getMtu() <= uni::Network::IPv4MinHeaderLength) return 0;
-			return dev->getMtu() - uni::Network::IPv4MinHeaderLength;
+			return dev && dev->getMtu() > uni::Network::IPv4MinHeaderLength ?
+				dev->getMtu() - uni::Network::IPv4MinHeaderLength : 0;
+		}
+		stdsint SendPacket(const uni::Network::NetworkPacketContext& input) override {
+			NetIPv4Guard ipv4_guard;
+			if (!EnsurePublicIPv4()) return stdsint(uni::Network::NetworkError::NotReady);
+			auto packet = input;
+			NetIPv4Request* request = nullptr;
+			stduint* request_id = nullptr;
+			if (packet.protocol == uint8(uni::Network::IPv4Protocol::TCP)) {
+				if (!packet.payload || packet.payload_length < uni::Network::TCPMinHeaderLength)
+					return stdsint(uni::Network::NetworkError::InvalidArgument);
+				const auto* header = (const uni::Network::TCPHeader*)packet.payload;
+				uni::Network::IPv4Address source{}, destination{};
+				uni::Network::NetworkReadIPv4Address(packet.source, source);
+				uni::Network::NetworkReadIPv4Address(packet.destination, destination);
+				auto* connection = FindTcpConnection(source, uni::Network::EthernetRead16(header->source_port),
+					destination, uni::Network::EthernetRead16(header->destination_port));
+				if (connection) {
+					if (!net_ipv4_requests) {
+						net_ipv4_requests = (NetIPv4Request*)mempool.allocate(
+							NET_IPV4_PENDING_CAPACITY * sizeof(NetIPv4Request), NETWORK_IPV4_BUFFER_ALIGNMENT_SHIFT);
+						if (!net_ipv4_requests) return 0;
+						for0(i, NET_IPV4_PENDING_CAPACITY) net_ipv4_requests[i] = {};
+					}
+					for0(i, NET_IPV4_PENDING_CAPACITY) if (!net_ipv4_requests[i].id) { request = &net_ipv4_requests[i]; break; }
+					if (!request) return 0;
+					request->connection = connection;
+					request->kind = NetIPv4RequestKind::Control;
+					const uint32 sequence = uni::Network::TCPRead32(header->sequence);
+					if (header->flags & uni::Network::TCPFlagSYN) {
+						const bool ack = (header->flags & uni::Network::TCPFlagACK) != 0;
+						request->kind = ack ? NetIPv4RequestKind::SynAck : NetIPv4RequestKind::Syn;
+						request_id = ack ? &connection->synack_request_id : &connection->syn_request_id;
+					} else if (header->flags & uni::Network::TCPFlagFIN) {
+						request->kind = NetIPv4RequestKind::Fin;
+						request_id = &connection->fin_request_id;
+					} else if (packet.payload_length > stduint(header->data_offset_reserved >> 4) * 4) {
+						for0(i, NetTcpTxPendingCapacity) {
+							auto& pending = (*connection->tcp->getTransmitRecord(i));
+							if (!pending.valid || pending.sequence != sequence) continue;
+							request->kind = NetIPv4RequestKind::Data;
+							pending.submitted_length = packet.payload_length - stduint(header->data_offset_reserved >> 4) * 4;
+							request->pending = &pending;
+							request_id = &pending.request_id;
+							break;
+						}
+					} else if (connection->keepalive_enabled && connection->tcp &&
+						sequence == connection->tcp->getControl().local_next_sequence - 1) {
+						request->kind = NetIPv4RequestKind::KeepAlive;
+						request_id = &connection->keepalive_request_id;
+					}
+					if (request_id && *request_id) { *request = {}; return 0; }
+					request->id = net_ipv4.AllocateRequestID();
+					if (!request->id) { *request = {}; return 0; }
+					packet.request_id = request->id;
+					if (request_id) *request_id = request->id;
+				}
+			}
+			const stdsint result = net_ipv4.SendPacket(packet);
+			if (result <= 0 && request) ClearIPv4Request(*request);
+			if (result > 0) RequestNetTimerRefresh();
+			return result;
 		}
 
-		stdsint SendPacket(const uni::Network::NetworkPacketContext& packet) override {
-			uni::Network::IPv4Address target{};
-			if (!uni::Network::NetworkReadIPv4Address(packet.destination, target)) return -1;
-			NetIPv4Route route{};
-			if (!ResolveIPv4Route(target, route)) return -1;
-			uni::Network::MacAddress target_mac{};
-			if (route.local) {
-				target_mac = route.dev->getAddress();
-				return SendIPv4PacketFrame(*route.dev, target_mac, packet);
-			}
-			if (route.broadcast) {
-				target_mac = EthernetBroadcastAddress();
-				return SendIPv4PacketFrame(*route.dev, target_mac, packet);
-			}
-			if (!LookupArpCache(route.next_hop, target_mac)) return 0;
-			return SendIPv4PacketFrame(*route.dev, target_mac, packet);
-		}
 	};
 
+	void NetIPv4Transmitted(const uni::Network::NetworkPacketContext& packet, uint64 accepted_ms) {
+		(void)accepted_ms;
+		if (packet.protocol == uint8(uni::Network::IPv4Protocol::UDP)) { ++net_stats.tx_udp; return; }
+		if (packet.protocol != uint8(uni::Network::IPv4Protocol::TCP)) return;
+		++net_stats.tx_tcp;
+		if (!packet.request_id || !net_ipv4_requests) return;
+		for0(i, NET_IPV4_PENDING_CAPACITY) {
+			auto& request = net_ipv4_requests[i];
+			if (request.id != packet.request_id) continue;
+			auto* connection = request.connection;
+			if (connection && connection->valid && connection->tcp) {
+				const stduint accepted_tick = Systime::GetTick();
+				connection->last_tx_tick = accepted_tick;
+				switch (request.kind) {
+				case NetIPv4RequestKind::Syn:
+					connection->last_syn_tick = accepted_tick;
+					++connection->syn_retry_count;
+					connection->syn_sent = connection->arp_resolved = true;
+					break;
+				case NetIPv4RequestKind::SynAck:
+					connection->last_synack_tick = accepted_tick; ++connection->synack_retry_count;
+					break;
+				case NetIPv4RequestKind::Fin:
+					connection->last_fin_tick = accepted_tick; ++connection->fin_retry_count;
+					break;
+				case NetIPv4RequestKind::KeepAlive:
+					connection->last_keepalive_tick = accepted_tick; ++connection->keepalive_probe_count;
+					break;
+				case NetIPv4RequestKind::Data:
+					if (request.pending && request.pending->valid && request.pending->request_id == request.id) {
+						const bool retransmission = request.pending->transmitted;
+						if (connection->tcp->NotifyTransmit(request.id, accepted_ms) && retransmission) {
+							++connection->tx_retransmit; ++net_stats.tcp_retransmit;
+						}
+					}
+					break;
+				default: break;
+				}
+			}
+			ClearIPv4Request(request);
+			return;
+		}
+	}
+
+	void NetIPv4Failed(const uni::Network::NetworkPacketContext& packet, uni::Network::NetworkError error) {
+		uni::Network::IPv4Address remote{};
+		uni::Network::NetworkReadIPv4Address(packet.destination, remote);
+		const int socket_error = error == uni::Network::NetworkError::ResolutionTimeout ?
+			NetErrHostUnreachable : NetErrNetworkUnreachable;
+		if (packet.protocol == uint8(uni::Network::IPv4Protocol::UDP) && packet.payload_length >= uni::Network::UDPHeaderLength) {
+			const auto* udp = (const uni::Network::UDPHeader*)packet.payload;
+			const uint16 source = uni::Network::EthernetRead16(udp->source_port);
+			if (RecordUdpError(remote, source, uni::Network::EthernetRead16(udp->destination_port), socket_error))
+				WakeUdpInboxReaders(source);
+		}
+		if (!packet.request_id || !net_ipv4_requests) return;
+		for0(i, NET_IPV4_PENDING_CAPACITY) {
+			auto& request = net_ipv4_requests[i];
+			if (request.id != packet.request_id) continue;
+			auto* connection = request.connection;
+			ClearIPv4Request(request);
+			if (connection && connection->valid)
+				MarkTcpRemoteError(*connection, socket_error);
+			return;
+		}
+	}
+
 	NetIPv4Interface net_ipv4_interface;
+
+	stduint NetDhcpNetwork::getPayloadMtu() const { return net_ipv4_interface.getPayloadMtu(); }
+	stdsint NetDhcpNetwork::SendPacket(const uni::Network::NetworkPacketContext& packet) {
+		const stdsint result = net_ipv4_interface.SendPacket(packet);
+		if (result > 0 && packet.payload_length >= uni::Network::UDPHeaderLength + uni::Network::DHCPMinMessageLength) {
+			uni::Network::DHCPMessageView message{};
+			uni::Network::DHCPMessageType type{};
+			if (uni::Network::ParseDHCPMessage((const uint8*)packet.payload + uni::Network::UDPHeaderLength,
+				packet.payload_length - uni::Network::UDPHeaderLength, message) &&
+				uni::Network::DHCPReadMessageType(message, type)) {
+				if (type == uni::Network::DHCPMessageType::Discover) ++net_stats.dhcp_discover_tx;
+				if (type == uni::Network::DHCPMessageType::Request) ++net_stats.dhcp_request_tx;
+			}
+		}
+		return result;
+	}
+
+	bool DhcpSameMAC(const uni::Network::MacAddress& a, const uni::Network::MacAddress& b) {
+		for0(i, uni::Network::EthernetAddressLength) if (a.octet[i] != b.octet[i]) return false;
+		return true;
+	}
+
+	void ApplyDhcpConfig(const uni::Network::DHCPClientConfig* lease) {
+		if (net_dhcp.suppress_config) return;
+		if (!lease) {
+			ApplyStaticIPv4Config(false);
+			net_dhcp.storage->phase = 0;
+			if (EnsurePublicIPv4()) net_ipv4.ApplyConfig(net_ipv4_snapshot);
+			ploginfo("[Net] dhcp lease withdrawn; static fallback restored");
+		} else {
+			ApplyDhcpMetadata(*lease);
+			ApplyIPv4Config(lease->address, lease->netmask, lease->router, NetIPv4ConfigSource::DhcpBound);
+			auto& work = *net_dhcp.storage;
+			if (work.phase == 1) {
+				work.phase = 2; work.announcements = 0; work.next_ms = NetMilliseconds();
+			}
+			ploginfo("[Net] dhcp bound %u.%u.%u.%u lease=%u",
+				(unsigned)lease->address.octet[0], (unsigned)lease->address.octet[1],
+				(unsigned)lease->address.octet[2], (unsigned)lease->address.octet[3], (unsigned)lease->lease_time);
+		}
+		RequestNetTimerRefresh();
+	}
+
+	uint32 DhcpRandom() {
+		auto& value = net_dhcp.storage->random;
+		value ^= value << 13; value ^= value >> 17; value ^= value << 5;
+		if (!value) value = uni::Network::DHCPMagicCookie;
+		return value;
+	}
+	bool CheckDhcpAddress(const uni::Network::IPv4Address& address) {
+		auto& work = *net_dhcp.storage;
+		work.candidate = address; work.phase = 1; work.probes = 0;
+		work.next_ms = NetMilliseconds() + DhcpRandom() % (NET_DHCP_PROBE_WAIT_MS + 1);
+		return true;
+	}
+
+	// The network service owns protocol execution; timers and RX use the same reentrant IPv4 mutex.
+	void ProcessDhcpRuntime() {
+		using namespace uni::Network;
+		const bool releasing = net_dhcp.client && net_dhcp.client->getState() == DHCPClientState::Releasing;
+		if (!net_dhcp.enabled && !releasing) return;
+		auto* device = FindDefaultLinkDevice();
+		if (!device) {
+			if (net_dhcp.client) net_dhcp.client->Stop();
+			if (net_dhcp.storage) net_dhcp.storage->phase = 0;
+			return;
+		}
+		if (releasing && net_dhcp.device != device) { net_dhcp.client->Stop(); return; }
+		if (!net_dhcp.client || net_dhcp.device != device ||
+			(net_dhcp.enabled && net_dhcp.client->getState() == DHCPClientState::Init)) {
+			if (!StartDhcpDiscovery()) return;
+		}
+		const uint64 now = NetMilliseconds();
+		net_dhcp.client->Poll(now);
+		const auto state = net_dhcp.client->getState();
+		if (state != net_dhcp.reported) {
+			net_dhcp.reported = state;
+			const char* name = "waiting";
+			switch (state) {
+			case DHCPClientState::Discovering: name = "discovering"; break;
+			case DHCPClientState::Requesting: name = "requesting"; break;
+			case DHCPClientState::Checking: name = "checking"; break;
+			case DHCPClientState::Bound: name = "bound"; break;
+			case DHCPClientState::Renewing: name = "renewing"; break;
+			case DHCPClientState::Rebinding: name = "rebinding"; break;
+			case DHCPClientState::Releasing: name = "releasing"; break;
+			case DHCPClientState::Nak: name = "nak"; break;
+			case DHCPClientState::Declining: name = "declining"; break;
+			default: break;
+			}
+			ploginfo("[Net] dhcp %s error=%d", name, (int)net_dhcp.client->getError());
+		}
+		auto& work = *net_dhcp.storage;
+		if (!work.phase || now < work.next_ms) return;
+		if (work.phase == 1) {
+			if (state != DHCPClientState::Checking) { work.phase = 0; return; }
+			if (work.probes == NET_DHCP_PROBE_COUNT) net_dhcp.client->ConfirmAddress(true);
+			else {
+				const stduint length = BuildArpEthernetIPv4Request(work.arp, sizeof(work.arp),
+					device->getAddress(), IPv4Address{}, work.candidate);
+				if (SendLinkFrameWithFault(*device, {work.arp, length}) != stdsint(length)) {
+					work.next_ms = now + NET_DHCP_SEND_RETRY_MS; return;
+				}
+				++work.probes;
+				work.next_ms = now + (work.probes == NET_DHCP_PROBE_COUNT ? NET_DHCP_ANNOUNCE_WAIT_MS :
+					NET_DHCP_PROBE_MIN_MS + DhcpRandom() % (NET_DHCP_PROBE_MAX_MS - NET_DHCP_PROBE_MIN_MS + 1));
+				return;
+			}
+		}
+		if (work.phase == 2) {
+			const stduint length = BuildArpEthernetIPv4Request(work.arp, sizeof(work.arp),
+				device->getAddress(), net_config.ipv4_address, net_config.ipv4_address);
+			if (SendLinkFrameWithFault(*device, {work.arp, length}) == stdsint(length)) {
+				if (++work.announcements >= NET_DHCP_ANNOUNCE_COUNT) work.phase = 0;
+				work.next_ms = now + NET_DHCP_ANNOUNCE_INTERVAL_MS;
+			} else work.next_ms = now + NET_DHCP_SEND_RETRY_MS;
+		}
+	}
+
+	stdsint SubmitPreparedIPv4(const uni::Network::LinkFrameView& frame) {
+		uni::Network::EthernetFrameView ethernet{};
+		uni::Network::IPv4PacketView ipv4{};
+		if (!uni::Network::ParseEthernetFrame(frame, ethernet) || !uni::Network::ParseIPv4Packet(ethernet, ipv4)) return -1;
+		uni::Network::NetworkPacketContext packet{
+			uni::Network::NetworkAddressIPv4(ipv4.source), uni::Network::NetworkAddressIPv4(ipv4.destination),
+			ipv4.protocol, ipv4.payload, ipv4.payload_length,
+			uni::Network::EthernetRead16(ipv4.header->identification), ipv4.header->ttl, 0
+		};
+		return net_ipv4_interface.SendPacket(packet);
+	}
 
 	uint16 NetTcpLocalMss() {
 		const stduint payload_mtu = net_ipv4_interface.getPayloadMtu();
@@ -2322,9 +2268,9 @@ enum class NetIPv4ConfigSource : uint8 {
 
 	stduint TcpOutstandingBytes(const NetTcpConnection& connection) {
 		stduint outstanding = 0;
-		for0(i, connection.tx_count) {
-			const stduint index = (connection.tx_head + i) % NetTcpTxPendingCapacity;
-			if (connection.tx_pending[index].valid) outstanding += connection.tx_pending[index].length;
+		for0(i, connection.tcp->getTransmitCount()) {
+			const stduint index = (connection.tcp->getTransmitHead() + i) % NetTcpTxPendingCapacity;
+			if ((*connection.tcp->getTransmitRecord(index)).valid) outstanding += (*connection.tcp->getTransmitRecord(index)).length;
 		}
 		return outstanding;
 	}
@@ -2336,13 +2282,13 @@ enum class NetIPv4ConfigSource : uint8 {
 
 	stduint TcpPendingWindowLimit(const NetTcpConnection& connection, stduint index) {
 		if (index >= NetTcpTxPendingCapacity) return 0;
-		const auto& pending = connection.tx_pending[index];
+		const auto& pending = (*connection.tcp->getTransmitRecord(index));
 		if (!pending.valid || !pending.length) return 0;
 		stduint preceding = 0;
-		for0(i, connection.tx_count) {
-			const stduint current = (connection.tx_head + i) % NetTcpTxPendingCapacity;
+		for0(i, connection.tcp->getTransmitCount()) {
+			const stduint current = (connection.tcp->getTransmitHead() + i) % NetTcpTxPendingCapacity;
 			if (current == index) break;
-			if (connection.tx_pending[current].valid) preceding += connection.tx_pending[current].length;
+			if ((*connection.tcp->getTransmitRecord(current)).valid) preceding += (*connection.tcp->getTransmitRecord(current)).length;
 		}
 		if (connection.peer_window <= preceding) return 0;
 		stduint limit = connection.peer_window - preceding;
@@ -2354,185 +2300,58 @@ enum class NetIPv4ConfigSource : uint8 {
 		connection.peer_window = tcp.window;
 	}
 
-	uint16 ParseTcpMssOption(const uni::Network::TCPSegmentView& tcp) {
-		if (!tcp.header || tcp.header_length <= uni::Network::TCPMinHeaderLength) return 0;
-		const auto* option = reinterpret_cast<const uint8*>(tcp.header) + uni::Network::TCPMinHeaderLength;
-		stduint remaining = tcp.header_length - uni::Network::TCPMinHeaderLength;
-		while (remaining) {
-			const uint8 kind = option[0];
-			if (kind == NetTcpOptionEnd) return 0;
-			if (kind == NetTcpOptionNoop) {
-				option++;
-				remaining--;
-				continue;
-			}
-			if (remaining < 2) return 0;
-			const uint8 length = option[1];
-			if (length < 2 || length > remaining) return 0;
-			if (kind == NetTcpOptionMss && length == NetTcpOptionMssLength) {
-				return uint16((uint16(option[2]) << 8) | uint16(option[3]));
-			}
-			option += length;
-			remaining -= length;
-		}
-		return 0;
-	}
-
-	void WriteTcpMssOption(uni::Network::TCPHeader& tcp, uint16 mss) {
-		auto* option = reinterpret_cast<uint8*>(&tcp) + uni::Network::TCPMinHeaderLength;
-		option[0] = NetTcpOptionMss;
-		option[1] = NetTcpOptionMssLength;
-		option[2] = uint8(mss >> 8);
-		option[3] = uint8(mss);
-	}
-
-	stduint BuildTcpControlHeader(NetTcpConnection& connection,
-		uint8 flags, uint32 sequence, uint32 acknowledgment) {
-		if (!connection.tcp) return 0;
-		auto& control = connection.tcp->getControl();
-		const auto& local = control.context.local;
-		const auto& remote = control.context.remote;
-		auto* tcp = reinterpret_cast<uni::Network::TCPHeader*>(net_buffers.tcp_tx);
-		const uint16 local_mss = connection.local_mss ? connection.local_mss : NetTcpLocalMss();
-		const bool use_mss = (flags & uni::Network::TCPFlagSYN) && local_mss;
-		const uint8 header_length = uint8(uni::Network::TCPMinHeaderLength +
-			(use_mss ? NetTcpOptionMssLength : 0));
-		uni::Network::BuildTCPHeader(*tcp, local.port, remote.port,
-			sequence, acknowledgment, flags, TcpReceiveWindow(connection), 0, 0, header_length);
-		if (use_mss) WriteTcpMssOption(*tcp, local_mss);
-		const uint16 checksum = uni::Network::TCPIPv4Checksum(local.address, remote.address,
-			tcp, header_length);
-		uni::Network::EthernetWrite16(tcp->checksum, checksum);
-		return header_length;
-	}
-
+	// RFC 9293: share wire construction while retaining native request completion and retry accounting.
 	bool SendTcpSyn(NetTcpConnection& connection) {
-		if (!connection.tcp || !EnsureTcpTxBuffer()) return false;
-		auto& control = connection.tcp->getControl();
-		const auto& local = control.context.local;
-		const auto& remote = control.context.remote;
-		if (!local.port || !remote.port || local.address.isZero() || remote.address.isZero()) return false;
-		if (!control.local_next_sequence) return false;
-
-		NetIPv4Route route{};
-		if (!ResolveIPv4Route(remote.address, route)) {
-			connection.connect_error = NetErrNetworkUnreachable;
-			return false;
-		}
-		uni::Network::MacAddress target_mac{};
-		if (!LookupArpCache(route.next_hop, target_mac)) {
-			if (!SendArpRequest(*route.dev, net_buffers.tcp_tx, route.next_hop)) {
-				connection.connect_error = NetErrHostUnreachable;
-				return false;
-			}
-			connection.last_syn_tick = tick;
-			return true;
-		}
-		connection.arp_resolved = true;
-
-		const stduint tcp_length = BuildTcpControlHeader(connection,
-			uni::Network::TCPFlagSYN, control.local_next_sequence - 1, 0);
-		if (!tcp_length) return false;
-
-		uni::Network::NetworkPacketContext packet{
-			uni::Network::NetworkAddressIPv4(local.address),
-			uni::Network::NetworkAddressIPv4(remote.address),
-			uint8(uni::Network::IPv4Protocol::TCP),
-			net_buffers.tcp_tx,
-			tcp_length,
-			net_ipv4_identification++,
-			64,
-		};
-		const stdsint sent = SendIPv4PacketFrame(*route.dev, target_mac, packet);
-		if (sent > 0) {
-			connection.last_syn_tick = tick;
-			connection.syn_retry_count++;
-			connection.syn_sent = true;
-			connection.last_tx_tick = tick;
-			net_stats.tx_tcp++;
-		}
-		return sent > 0;
+		NetIPv4Guard ipv4_guard;
+		if (!connection.tcp) return false;
+		const auto& control = connection.tcp->getControl();
+		if (!control.context.local.port || !control.context.remote.port ||
+			control.context.local.address.isZero() || control.context.remote.address.isZero() ||
+			!control.local_next_sequence) return false;
+		if (connection.syn_request_id) return true;
+		if (!PrepareTcpTransmit(connection)) return false;
+		const uint16 local_mss = connection.local_mss ? connection.local_mss : NetTcpLocalMss();
+		const stdsint sent = connection.tcp->SendSegment(uni::Network::TCPFlagSYN,
+			control.local_next_sequence - 1, 0, TcpReceiveWindow(connection), local_mss);
+		if (sent < 0) connection.connect_error = NetErrNetworkUnreachable;
+		return sent >= 0;
 	}
 
+	// Submission does not advance sequences; SYN/FIN, keepalive, and their timers remain owned by the caller.
 	bool SendTcpControl(NetTcpConnection& connection, uint8 flags, uint32 sequence, uint32 acknowledgment) {
-		if (!connection.tcp || !EnsureTcpTxBuffer()) return false;
-		auto& control = connection.tcp->getControl();
-		const auto& local = control.context.local;
-		const auto& remote = control.context.remote;
-		if (!local.port || !remote.port || local.address.isZero() || remote.address.isZero()) return false;
-
-		NetIPv4Route route{};
-		if (!ResolveIPv4Route(remote.address, route)) return false;
-		uni::Network::MacAddress target_mac{};
-		if (!LookupArpCache(route.next_hop, target_mac)) {
-			return SendArpRequest(*route.dev, net_buffers.tcp_tx, route.next_hop);
-		}
-
-		const stduint tcp_length = BuildTcpControlHeader(connection,
-			flags, sequence, acknowledgment);
-		if (!tcp_length) return false;
-
-		uni::Network::NetworkPacketContext packet{
-			uni::Network::NetworkAddressIPv4(local.address),
-			uni::Network::NetworkAddressIPv4(remote.address),
-			uint8(uni::Network::IPv4Protocol::TCP),
-			net_buffers.tcp_tx,
-			tcp_length,
-			net_ipv4_identification++,
-			64,
-		};
-		const stdsint sent = SendIPv4PacketFrame(*route.dev, target_mac, packet);
-		if (sent > 0) {
-			connection.last_tx_tick = tick;
-			net_stats.tx_tcp++;
-		}
-		return sent > 0;
+		NetIPv4Guard ipv4_guard;
+		if (!PrepareTcpTransmit(connection)) return false;
+		const uint16 local_mss = connection.local_mss ? connection.local_mss : NetTcpLocalMss();
+		return connection.tcp->SendSegment(flags, sequence, acknowledgment,
+			TcpReceiveWindow(connection), local_mss) > 0;
 	}
 
 	bool SendTcpSynAck(NetTcpConnection& connection) {
+		if (connection.synack_request_id) return true;
 		if (!connection.tcp) return false;
 		const auto& control = connection.tcp->getControl();
 		if (!control.local_next_sequence) return false;
 		if (!SendTcpControl(connection, uni::Network::TCPFlagSYN | uni::Network::TCPFlagACK,
 			control.local_next_sequence - 1, control.remote_next_sequence)) return false;
-		connection.last_synack_tick = tick;
-		connection.synack_retry_count++;
 		return true;
 	}
 
 	bool SendTcpFin(NetTcpConnection& connection) {
+		if (connection.fin_request_id) return true;
 		if (!connection.tcp) return false;
 		const auto& control = connection.tcp->getControl();
 		if (!control.local_next_sequence) return false;
 		if (!SendTcpControl(connection, uni::Network::TCPFlagFIN | uni::Network::TCPFlagACK,
 			control.local_next_sequence - 1, control.remote_next_sequence)) return false;
-		connection.last_fin_tick = tick;
-		connection.fin_retry_count++;
 		return true;
 	}
 
 	bool StartTcpWriteFin(NetTcpConnection& connection) {
+		NetIPv4Guard ipv4_guard;
 		if (!connection.tcp) return false;
-		if (connection.tx_count) {
+		if (connection.tcp->getTransmitCount()) {
 			connection.tx_fin_pending = true;
 			return true;
-		}
-		const auto& remote = connection.tcp->getControl().context.remote;
-		NetIPv4Route route{};
-		if (!ResolveIPv4Route(remote.address, route)) {
-			MarkTcpRemoteError(connection, NetErrNetworkUnreachable);
-			return false;
-		}
-		if (!route.local && !route.broadcast) {
-			uni::Network::MacAddress target_mac{};
-			if (!LookupArpCache(route.next_hop, target_mac)) {
-				if (!EnsureTcpTxBuffer() || !SendArpRequest(*route.dev, net_buffers.tcp_tx, route.next_hop)) {
-					MarkTcpRemoteError(connection, NetErrHostUnreachable);
-					return false;
-				}
-				connection.tx_fin_pending = true;
-				return true;
-			}
 		}
 		if (!PrepareTcpTransmit(connection)) {
 			plogwarn("[Net] close tcp tx buffer unavailable");
@@ -2542,8 +2361,6 @@ enum class NetIPv4ConfigSource : uint8 {
 		const stdsint sent = connection.tcp->Close();
 		if (sent <= 0) return false;
 		connection.tx_fin_pending = false;
-		connection.last_fin_tick = tick;
-		connection.fin_retry_count++;
 		connection.close_phase_tick = tick;
 		if (connection.active_open && !connection.peer_fin_received &&
 			connection.tcp->getControl().state != uni::Network::TCPConnectionState::CloseWait) {
@@ -2553,7 +2370,7 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool FlushTcpPendingFin(NetTcpConnection& connection) {
-		if (!connection.tx_fin_pending || connection.tx_count) return true;
+		if (!connection.tx_fin_pending || connection.tcp->getTransmitCount()) return true;
 		if (!StartTcpWriteFin(connection) && connection.tcp) {
 			if (connection.orphaned) {
 				const auto context = connection.tcp->getControl().context;
@@ -2565,39 +2382,38 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool SendTcpKeepAliveProbe(NetTcpConnection& connection) {
+		if (connection.keepalive_request_id) return true;
 		if (!connection.tcp) return false;
 		const auto& control = connection.tcp->getControl();
 		if (!control.local_next_sequence) return false;
 		if (!SendTcpControl(connection, uni::Network::TCPFlagACK,
 			control.local_next_sequence - 1, control.remote_next_sequence)) return false;
-		connection.last_keepalive_tick = tick;
-		connection.keepalive_probe_count++;
 		return true;
 	}
 
 	uint8* GetTcpTxPayloadSlot(NetTcpConnection& connection, stduint index) {
-		return connection.tx_payloads + index * NetTcpTxPayloadSize;
+		return connection.tcp ? connection.tcp->getTransmitPayload(index) : nullptr;
 	}
 
 	bool EnsureTcpTxStorage(NetTcpConnection& connection) {
-		if (!connection.tx_payloads) {
-			connection.tx_payloads = (uint8*)mempool.allocate(NetTcpTxPayloadSize * NetTcpTxPendingCapacity, 12);
-		}
-		return connection.tx_payloads != nullptr;
+		return connection.tcp && connection.tcp->InitializeTransmit(mempool);
 	}
 
 	bool HasTcpTxPendingSpace(NetTcpConnection& connection) {
-		return connection.tx_count < NetTcpTxPendingCapacity && EnsureTcpTxStorage(connection);
+		return connection.tcp->getTransmitCount() < NetTcpTxPendingCapacity && EnsureTcpTxStorage(connection);
 	}
 
 	void MarkTcpReset(NetTcpConnection& connection) {
+		NetIPv4Guard ipv4_guard;
+		if (connection.tcp) connection.tcp->NotifyReceiveError(uni::Network::TransportError::ConnectionReset);
 		if (!connection.reset_received) {
 			Devsman::RecordSocketError(Devsman::NetSocketErrorSource::Reset);
 		}
+		CancelTcpIPv4Packets(connection);
 		connection.reset_received = true;
 		connection.tx_shutdown = true;
 		connection.tx_fin_pending = false;
-		connection.rx_fin_pending = false;
+
 		if (connection.active_open) {
 			connection.connect_error = IsTcpConnectReady(connection) ?
 				NetErrConnectionReset : NetErrConnectionRefused;
@@ -2607,26 +2423,23 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 		connection.close_phase = NetTcpClosePhase::Reset;
 		connection.close_phase_tick = tick;
-		for0(i, NetTcpTxPendingCapacity) connection.tx_pending[i] = {};
-		connection.tx_head = 0;
-		connection.tx_tail = 0;
-		connection.tx_count = 0;
+		if (connection.tcp) connection.tcp->ResetTransmit();
 		WakeTcpRxReaders(connection);
 	}
 
 	void MarkTcpTxTimeout(NetTcpConnection& connection) {
+		NetIPv4Guard ipv4_guard;
+		if (connection.tcp) connection.tcp->NotifyReceiveError(uni::Network::TransportError::TimedOut);
 		if (connection.connect_error == NetErrTimedOut) return;
 		Devsman::RecordSocketError(Devsman::NetSocketErrorSource::Timeout);
+		CancelTcpIPv4Packets(connection);
 		connection.connect_error = NetErrTimedOut;
 		connection.tx_shutdown = true;
 		connection.tx_fin_pending = false;
-		connection.rx_fin_pending = false;
+
 		connection.close_phase = NetTcpClosePhase::Reset;
 		connection.close_phase_tick = tick;
-		for0(i, NetTcpTxPendingCapacity) connection.tx_pending[i] = {};
-		connection.tx_head = 0;
-		connection.tx_tail = 0;
-		connection.tx_count = 0;
+		if (connection.tcp) connection.tcp->ResetTransmit();
 		if (connection.tcp && connection.active_open && !IsTcpConnectReady(connection)) {
 			RecordTcpConnectError(connection.tcp->getControl().context, NetErrTimedOut);
 		}
@@ -2634,9 +2447,13 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void MarkTcpKeepAliveTimeout(NetTcpConnection& connection) {
+		NetIPv4Guard ipv4_guard;
+		if (connection.tcp) connection.tcp->NotifyReceiveError(uni::Network::TransportError::TimedOut);
+
 		if (connection.keepalive_timeout) return;
 		Devsman::RecordSocketError(Devsman::NetSocketErrorSource::Timeout);
 		connection.keepalive_timeout = true;
+		CancelTcpIPv4Packets(connection);
 		connection.connect_error = NetErrTimedOut;
 		connection.tx_shutdown = true;
 		connection.tx_fin_pending = false;
@@ -2646,83 +2463,42 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void MarkTcpRemoteError(NetTcpConnection& connection, int error) {
+		NetIPv4Guard ipv4_guard;
+		CancelTcpIPv4Packets(connection);
 		if (!error) return;
+		if (connection.tcp) connection.tcp->NotifyReceiveError(uni::Network::TransportError::Failure);
 		connection.connect_error = error;
 		connection.tx_shutdown = true;
 		connection.tx_fin_pending = false;
-		connection.rx_fin_pending = false;
+
 		connection.close_phase = NetTcpClosePhase::Reset;
 		connection.close_phase_tick = tick;
-		for0(i, NetTcpTxPendingCapacity) connection.tx_pending[i] = {};
-		connection.tx_head = 0;
-		connection.tx_tail = 0;
-		connection.tx_count = 0;
+		if (connection.tcp) connection.tcp->ResetTransmit();
 		if (connection.active_open && connection.tcp) {
 			RecordTcpConnectError(connection.tcp->getControl().context, error);
 		}
 		WakeTcpRxReaders(connection);
 	}
 
-	void FailArpNeighbor(NetArpCacheEntry& entry) {
-		if (!entry.valid || entry.state == NetArpNeighborState::Failed) return;
-		entry.state = NetArpNeighborState::Failed;
-		entry.updated_tick = tick;
-		for0(i, NetPendingUdpCapacity) {
-			auto& packet = net_pending_udp[i];
-			if (!packet.valid || !(packet.next_hop == entry.protocol)) continue;
-			if (RecordUdpError(packet.target_ip, packet.source_port,
-				packet.destination_port, NetErrHostUnreachable)) {
-				for0(j, net_udp_inbox_count) {
-					if (net_udp_inboxes[j].port == packet.source_port) {
-						WakeUdpInboxReaders(net_udp_inboxes[j]);
-					}
-				}
-			}
-			ClearPendingUdp(i);
-		}
-		for0(i, NetTcpConnectionCapacity) {
-			auto& connection = net_tcp_connections[i];
-			if (!connection.valid || !connection.tcp || connection.connect_error) continue;
-			NetIPv4Route route{};
-			if (!ResolveIPv4Route(connection.tcp->getControl().context.remote.address, route)) continue;
-			if (!(route.next_hop == entry.protocol)) continue;
-			const bool connecting = connection.active_open && !IsTcpConnectReady(connection);
-			const auto context = connection.tcp->getControl().context;
-			MarkTcpRemoteError(connection, NetErrHostUnreachable);
-			if (connecting) ReleaseTcpConnection(context);
-		}
-	}
 
-	void ProcessArpTimers() {
-		ExpireArpCache();
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev || !net_buffers.tx) return;
-		for0(i, NetArpCacheCapacity) {
-			auto& entry = net_arp_cache[i];
-			if (!entry.valid ||
-				(entry.state != NetArpNeighborState::Incomplete &&
-					entry.state != NetArpNeighborState::Probe)) continue;
-			if (entry.probe_count >= NetArpProbeRetryLimit) {
-				if (entry.last_probe_tick &&
-					tick - entry.last_probe_tick >= NetArpProbeRetryTicks) {
-					FailArpNeighbor(entry);
-				}
-				continue;
-			}
-			if (!entry.probe_count || !entry.last_probe_tick ||
-				tick - entry.last_probe_tick >= NetArpProbeRetryTicks) {
-				(void)SendArpRequest(*dev, net_buffers.tx, entry.protocol);
-			}
-		}
-	}
 
 	bool IsTcpTxRetryExhausted(const NetTcpConnection& connection) {
-		if (!connection.tx_count) return false;
-		const auto& pending = connection.tx_pending[connection.tx_head];
+		if (!connection.tcp->getTransmitCount()) return false;
+		const auto& pending = (*connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead()));
 		return pending.valid && pending.length && pending.retry_count >= NetTcpTxRetryLimit;
 	}
 
 	void MarkTcpFinAcknowledged(NetTcpConnection& connection) {
+		if (connection.fin_request_id && net_ipv4_requests) {
+			for0(i, NET_IPV4_PENDING_CAPACITY) {
+				auto& request = net_ipv4_requests[i];
+				if (request.id != connection.fin_request_id) continue;
+				const stduint id = request.id;
+				ClearIPv4Request(request);
+				net_ipv4.CancelPacket(id);
+				break;
+			}
+		}
 		connection.local_fin_acknowledged = true;
 		connection.tx_fin_pending = false;
 		if (connection.close_phase == NetTcpClosePhase::FinWait1) {
@@ -2769,173 +2545,59 @@ enum class NetIPv4ConfigSource : uint8 {
 	bool EnqueueTcpTxPending(NetTcpConnection& connection,
 		uint32 sequence, const void* payload, stduint length) {
 		if (!length) return true;
-		if (length > NetTcpTxPayloadSize) return false;
-		if (!HasTcpTxPendingSpace(connection)) return false;
-		auto& pending = connection.tx_pending[connection.tx_tail];
-		uint8* slot = GetTcpTxPayloadSlot(connection, connection.tx_tail);
-		const auto* input = reinterpret_cast<const uint8*>(payload);
-		for0(i, length) slot[i] = input[i];
-		pending.sequence = sequence;
-		pending.length = length;
-		pending.first_tick = 0;
-		pending.last_tick = tick;
-		pending.retry_count = 0;
-		pending.transmitted = false;
-		pending.retransmitted = false;
-		pending.rtt_sampled = false;
-		pending.valid = true;
-		connection.tx_tail = (connection.tx_tail + 1) % NetTcpTxPendingCapacity;
-		connection.tx_count++;
-		return true;
+		return EnsureTcpTxStorage(connection) && connection.tcp->QueueTransmit(sequence, payload, length, NetMilliseconds());
 	}
 
 	void CancelTcpNewestTxPending(NetTcpConnection& connection) {
-		if (!connection.tx_count) return;
-		connection.tx_tail = (connection.tx_tail + NetTcpTxPendingCapacity - 1) % NetTcpTxPendingCapacity;
-		connection.tx_pending[connection.tx_tail] = {};
-		connection.tx_count--;
-		if (!connection.tx_count) connection.tx_head = connection.tx_tail;
+		NetIPv4Guard ipv4_guard;
+		if (connection.tcp) connection.tcp->CancelNewestTransmit();
 	}
 
 	void AcknowledgeTcpTxPending(NetTcpConnection& connection, uint32 acknowledgment) {
-		while (connection.tx_count) {
-			auto& pending = connection.tx_pending[connection.tx_head];
-			if (!pending.valid || !pending.length) {
-				pending = {};
-				connection.tx_head = (connection.tx_head + 1) % NetTcpTxPendingCapacity;
-				connection.tx_count--;
-				continue;
-			}
-			const uint32 end_sequence = pending.sequence + uint32(pending.length);
-			if (!TcpSequenceAfter(acknowledgment, pending.sequence)) return;
-			if (pending.transmitted && !pending.retransmitted && !pending.rtt_sampled && pending.first_tick) {
-				UpdateTcpRtt(connection, tick - pending.first_tick);
-				pending.rtt_sampled = true;
-			}
-			if (!TcpSequenceBefore(acknowledgment, end_sequence)) {
-				pending = {};
-				connection.tx_head = (connection.tx_head + 1) % NetTcpTxPendingCapacity;
-				connection.tx_count--;
-				continue;
-			}
-			const stduint consumed = stduint(acknowledgment - pending.sequence);
-			uint8* slot = GetTcpTxPayloadSlot(connection, connection.tx_head);
-			const stduint remaining = pending.length - consumed;
-			for0(i, remaining) slot[i] = slot[consumed + i];
-			pending.sequence = acknowledgment;
-			pending.length = remaining;
-			return;
+		NetIPv4Guard ipv4_guard;
+		if (!connection.tcp || !connection.tcp->isTransmitAcknowledgmentValid(acknowledgment)) return;
+		if (net_ipv4_requests) for0(i, NET_IPV4_PENDING_CAPACITY) {
+			auto& request = net_ipv4_requests[i];
+			if (!request.id || request.connection != &connection || !request.pending ||
+				!TcpSequenceAfter(acknowledgment, request.pending->sequence)) continue;
+			const stduint id = request.id;
+			ClearIPv4Request(request);
+			net_ipv4.CancelPacket(id);
+		}
+		uint64 sample_ms = 0;
+		connection.tcp->AcknowledgeTransmit(acknowledgment, NetMilliseconds(), &sample_ms);
+		if (sample_ms) {
+			const uint64 sample_ticks = (sample_ms * Systime::GetTickFrequency() + NET_MILLISECONDS_PER_SECOND - 1) /
+				NET_MILLISECONDS_PER_SECOND;
+			UpdateTcpRtt(connection, stduint(sample_ticks > (~stduint(0) >> 1) ? (~stduint(0) >> 1) : sample_ticks));
 		}
 	}
 
 	bool SendTcpPendingData(NetTcpConnection& connection, stduint index) {
-		if (index >= NetTcpTxPendingCapacity) return false;
-		auto& pending = connection.tx_pending[index];
-		if (!connection.tcp || !pending.valid || !pending.length) return false;
-		if (!EnsureTcpTxBuffer()) return false;
-		auto& control = connection.tcp->getControl();
-		const auto& local = control.context.local;
-		const auto& remote = control.context.remote;
-		if (!local.port || !remote.port || local.address.isZero() || remote.address.isZero()) return false;
-
-		NetIPv4Route route{};
-		if (!ResolveIPv4Route(remote.address, route)) return false;
-		uni::Network::MacAddress target_mac{};
-		if (!LookupArpCache(route.next_hop, target_mac)) {
-			return SendArpRequest(*route.dev, net_buffers.tcp_tx, route.next_hop);
-		}
-
-		auto* tcp = reinterpret_cast<uni::Network::TCPHeader*>(net_buffers.tcp_tx);
-		uni::Network::BuildTCPHeader(*tcp, local.port, remote.port,
-			pending.sequence, control.remote_next_sequence,
-			uint8(uni::Network::TCPFlagACK | uni::Network::TCPFlagPSH), TcpReceiveWindow(connection));
+		NetIPv4Guard ipv4_guard;
+		if (!connection.tcp || index >= NetTcpTxPendingCapacity) return false;
+		auto& pending = *connection.tcp->getTransmitRecord(index);
+		if (!pending.valid || !pending.length) return false;
+		if (pending.request_id) return true;
 		const stduint send_length = TcpPendingWindowLimit(connection, index);
-		if (!send_length) return false;
-		uint8* target = net_buffers.tcp_tx + uni::Network::TCPMinHeaderLength;
-		uint8* source = GetTcpTxPayloadSlot(connection, index);
-		for0(i, send_length) target[i] = source[i];
-		const stduint tcp_length = uni::Network::TCPMinHeaderLength + send_length;
-		const uint16 checksum = uni::Network::TCPIPv4Checksum(local.address, remote.address, tcp, tcp_length);
-		uni::Network::EthernetWrite16(tcp->checksum, checksum);
-
-		uni::Network::NetworkPacketContext packet{
-			uni::Network::NetworkAddressIPv4(local.address),
-			uni::Network::NetworkAddressIPv4(remote.address),
-			uint8(uni::Network::IPv4Protocol::TCP),
-			net_buffers.tcp_tx,
-			tcp_length,
-			net_ipv4_identification++,
-			64,
-		};
-		const stdsint sent = SendIPv4PacketFrame(*route.dev, target_mac, packet);
-		if (sent <= 0) return false;
-		const bool retransmission = pending.transmitted;
-		if (!retransmission) pending.first_tick = tick;
-		else pending.retransmitted = true;
-		pending.transmitted = true;
-		pending.last_tick = tick;
-		connection.last_tx_tick = tick;
-		net_stats.tx_tcp++;
-		if (retransmission) {
-			pending.retry_count++;
-			connection.tx_retransmit++;
-			net_stats.tcp_retransmit++;
-		}
-		return true;
+		if (!send_length || !PrepareTcpTransmit(connection)) return false;
+		const auto& control = connection.tcp->getControl();
+		return connection.tcp->SendSegment(uint8(uni::Network::TCPFlagACK | uni::Network::TCPFlagPSH),
+			pending.sequence, control.remote_next_sequence, TcpReceiveWindow(connection), 0,
+			GetTcpTxPayloadSlot(connection, index), send_length) > 0;
 	}
 
 	bool SendTcpWindowProbe(NetTcpConnection& connection) {
-		if (!connection.tx_count) return false;
-		auto& pending = connection.tx_pending[connection.tx_head];
-		if (!connection.tcp || !pending.valid || !pending.length) return false;
-		if (!EnsureTcpTxBuffer()) return false;
-		auto& control = connection.tcp->getControl();
-		const auto& local = control.context.local;
-		const auto& remote = control.context.remote;
-		if (!local.port || !remote.port || local.address.isZero() || remote.address.isZero()) return false;
-
-		NetIPv4Route route{};
-		if (!ResolveIPv4Route(remote.address, route)) return false;
-		uni::Network::MacAddress target_mac{};
-		if (!LookupArpCache(route.next_hop, target_mac)) {
-			return SendArpRequest(*route.dev, net_buffers.tcp_tx, route.next_hop);
-		}
-
-		auto* tcp = reinterpret_cast<uni::Network::TCPHeader*>(net_buffers.tcp_tx);
-		uni::Network::BuildTCPHeader(*tcp, local.port, remote.port,
-			pending.sequence, control.remote_next_sequence,
-			uint8(uni::Network::TCPFlagACK), TcpReceiveWindow(connection));
-		uint8* target = net_buffers.tcp_tx + uni::Network::TCPMinHeaderLength;
-		uint8* source = GetTcpTxPayloadSlot(connection, connection.tx_head);
-		target[0] = source[0];
-		const stduint tcp_length = uni::Network::TCPMinHeaderLength + 1;
-		const uint16 checksum = uni::Network::TCPIPv4Checksum(local.address, remote.address, tcp, tcp_length);
-		uni::Network::EthernetWrite16(tcp->checksum, checksum);
-
-		uni::Network::NetworkPacketContext packet{
-			uni::Network::NetworkAddressIPv4(local.address),
-			uni::Network::NetworkAddressIPv4(remote.address),
-			uint8(uni::Network::IPv4Protocol::TCP),
-			net_buffers.tcp_tx,
-			tcp_length,
-			net_ipv4_identification++,
-			64,
-		};
-		const stdsint sent = SendIPv4PacketFrame(*route.dev, target_mac, packet);
-		if (sent <= 0) return false;
-		const bool retransmission = pending.transmitted;
-		if (!retransmission) pending.first_tick = tick;
-		else pending.retransmitted = true;
-		pending.transmitted = true;
-		pending.last_tick = tick;
-		connection.last_tx_tick = tick;
-		net_stats.tx_tcp++;
-		if (retransmission) {
-			pending.retry_count++;
-			connection.tx_retransmit++;
-			net_stats.tcp_retransmit++;
-		}
-		return true;
+		NetIPv4Guard ipv4_guard;
+		if (!connection.tcp || !connection.tcp->getTransmitCount()) return false;
+		auto& pending = *connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead());
+		if (!pending.valid || !pending.length) return false;
+		if (pending.request_id) return true;
+		if (!PrepareTcpTransmit(connection)) return false;
+		const auto& control = connection.tcp->getControl();
+		return connection.tcp->SendSegment(uni::Network::TCPFlagACK, pending.sequence,
+			control.remote_next_sequence, TcpReceiveWindow(connection), 0,
+			GetTcpTxPayloadSlot(connection, connection.tcp->getTransmitHead()), 1) > 0;
 	}
 
 	bool IsTcpConnectExpired(const NetTcpConnection& connection) {
@@ -2945,13 +2607,14 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool ShouldRetryTcpConnect(const NetTcpConnection& connection) {
-		if (connection.syn_retry_count >= NetTcpConnectRetryLimit) return false;
+		if (connection.syn_request_id || connection.syn_retry_count >= NetTcpConnectRetryLimit) return false;
 		if (!connection.last_syn_tick) return true;
 		const stduint backoff = connection.syn_retry_count ? connection.syn_retry_count - 1 : 0;
 		return tick - connection.last_syn_tick >= TcpBackoffRto(connection, backoff);
 	}
 
 	void ProcessTcpConnectTimers() {
+		NetIPv4Guard ipv4_guard;
 		for0(i, NetTcpConnectionCapacity) {
 			auto& connection = net_tcp_connections[i];
 			if (!connection.valid || !connection.active_open || !connection.tcp) continue;
@@ -2990,6 +2653,7 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void ProcessTcpControlTimers() {
+		NetIPv4Guard ipv4_guard;
 		for0(i, NetTcpConnectionCapacity) {
 			auto& connection = net_tcp_connections[i];
 			if (!connection.valid || !connection.tcp) continue;
@@ -3021,24 +2685,24 @@ enum class NetIPv4ConfigSource : uint8 {
 				ReleaseTcpConnection(context);
 				continue;
 			}
-			if (connection.tx_count) {
-				auto& pending = connection.tx_pending[connection.tx_head];
+			if (connection.tcp->getTransmitCount()) {
+				auto& pending = (*connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead()));
 				const stduint retry_ticks = TcpBackoffRto(connection, pending.retry_count);
-				if (pending.valid && pending.length &&
+				if (pending.valid && pending.length && !pending.request_id &&
 					pending.retry_count < NetTcpTxRetryLimit &&
-					tick - pending.last_tick >= retry_ticks) {
-					if (connection.peer_window) (void)SendTcpPendingData(connection, connection.tx_head);
+					(!pending.transmitted || NetMilliseconds() - pending.last_ms >= Systime::TicksToMilliseconds(retry_ticks))) {
+					if (connection.peer_window) (void)SendTcpPendingData(connection, connection.tcp->getTransmitHead());
 					else (void)SendTcpWindowProbe(connection);
 					continue;
 				}
-				if (pending.valid && pending.length &&
+				if (pending.valid && pending.length && !pending.request_id &&
 					pending.retry_count >= NetTcpTxRetryLimit &&
-					tick - pending.last_tick >= retry_ticks) {
+					NetMilliseconds() - pending.last_ms >= Systime::TicksToMilliseconds(retry_ticks)) {
 					MarkTcpTxTimeout(connection);
 					continue;
 				}
 			}
-			if (connection.tx_fin_pending && !connection.tx_count) {
+			if (connection.tx_fin_pending && !connection.tcp->getTransmitCount()) {
 				if (!StartTcpWriteFin(connection)) {
 					if (connection.orphaned) {
 						const auto context = control.context;
@@ -3047,8 +2711,8 @@ enum class NetIPv4ConfigSource : uint8 {
 				}
 				continue;
 			}
-			if (connection.keepalive_enabled &&
-				!connection.tx_count &&
+			if (connection.keepalive_enabled && !connection.keepalive_request_id &&
+				!connection.tcp->getTransmitCount() &&
 				!connection.tx_shutdown &&
 				connection.close_phase == NetTcpClosePhase::None &&
 				(control.state == uni::Network::TCPConnectionState::Established ||
@@ -3132,87 +2796,17 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 	}
 
-	bool HasDhcpRetryPending() {
-		if (!net_dhcp.client) return false;
-		if (net_dhcp.retry_count >= NetDhcpRetryLimit) return false;
-		switch (net_dhcp.client->getState()) {
-		case uni::Network::DHCPClientState::Discovering:
-		case uni::Network::DHCPClientState::Offered:
-		case uni::Network::DHCPClientState::Requesting:
-			return true;
-		default:
-			return false;
-		}
-	}
 
-	void ProcessDhcpRetryTimer() {
-		if (!HasDhcpRetryPending()) return;
-		if (net_dhcp.last_tick && tick - net_dhcp.last_tick < NetDhcpRetryTicks) return;
-		switch (net_dhcp.client->getState()) {
-		case uni::Network::DHCPClientState::Discovering:
-			(void)SendDhcpDiscover();
-			break;
-		case uni::Network::DHCPClientState::Offered:
-		case uni::Network::DHCPClientState::Requesting:
-			(void)SendDhcpRequest();
-			break;
-		default:
-			break;
-		}
-		if (net_dhcp.retry_count >= NetDhcpRetryLimit &&
-			net_dhcp.client && !net_dhcp.client->isBound()) {
-			net_config.source = NetIPv4ConfigSource::DhcpFailed;
-		}
-	}
 
-	stduint DhcpLeaseAgeTicks() {
-		if (!net_dhcp.bound_tick || !net_config.dhcp_lease_time) return 0;
-		return tick - net_dhcp.bound_tick;
-	}
 
-	stduint DhcpLeaseTicks() {
-		return stduint(net_config.dhcp_lease_time) * CONFIG_SysTickFreq;
-	}
 
-	stduint DhcpT1Ticks() {
-		return DhcpLeaseTicks() / 2;
-	}
 
-	stduint DhcpT2Ticks() {
-		return (DhcpLeaseTicks() * 7) / 8;
-	}
 
-	void ProcessDhcpLeaseTimer() {
-		if (!net_dhcp.client || !net_dhcp.bound_tick || !net_config.dhcp_lease_time) return;
-		const stduint lease_ticks = DhcpLeaseTicks();
-		const stduint age_ticks = DhcpLeaseAgeTicks();
-		if (lease_ticks && age_ticks >= lease_ticks) {
-			ApplyStaticIPv4Config();
-			(void)StartDhcpDiscovery();
-			(void)SendDhcpDiscover();
-			return;
-		}
-		if (!net_dhcp.rebind_started && DhcpT2Ticks() && age_ticks >= DhcpT2Ticks()) {
-			net_dhcp.rebind_started = true;
-			net_dhcp.renew_started = true;
-			(void)StartDhcpDiscovery();
-			(void)SendDhcpDiscover();
-			return;
-		}
-		if (!net_dhcp.renew_started && DhcpT1Ticks() && age_ticks >= DhcpT1Ticks()) {
-			net_dhcp.renew_started = true;
-			net_dhcp.last_tick = 0;
-			net_dhcp.retry_count = 0;
-			if (!SendDhcpRequest()) {
-				net_dhcp.rebind_started = true;
-				(void)StartDhcpDiscovery();
-				(void)SendDhcpDiscover();
-			}
-		}
-	}
 
 	void ConsiderNetDeadline(bool& valid, stduint& deadline, stduint candidate) {
-		if (!valid || candidate < deadline) {
+		const stduint now = Systime::GetTick();
+		if (stdsint(candidate - now) <= 0) candidate = now;
+		if (!valid || candidate - now < deadline - now) {
 			valid = true;
 			deadline = candidate;
 		}
@@ -3229,34 +2823,39 @@ enum class NetIPv4ConfigSource : uint8 {
 		}
 		if (connection.close_phase == NetTcpClosePhase::Closed) return;
 		if (connection.active_open && connection.close_phase == NetTcpClosePhase::None &&
-			!IsTcpConnectReady(connection)) {
+			!IsTcpConnectReady(connection) && !connection.syn_request_id) {
 			const stduint backoff = connection.syn_retry_count ? connection.syn_retry_count - 1 : 0;
 			ConsiderNetDeadline(valid, deadline, connection.last_syn_tick ?
 				connection.last_syn_tick + TcpBackoffRto(connection, backoff) : tick.load());
 		}
-		if (!connection.active_open && control.state == uni::Network::TCPConnectionState::SynReceived) {
+		if (!connection.active_open && control.state == uni::Network::TCPConnectionState::SynReceived && !connection.synack_request_id) {
 			const stduint backoff = connection.synack_retry_count ? connection.synack_retry_count - 1 : 0;
 			ConsiderNetDeadline(valid, deadline, connection.last_synack_tick ?
 				connection.last_synack_tick + TcpBackoffRto(connection, backoff) : tick.load());
 		}
-		if (connection.tx_count) {
-			const auto& pending = connection.tx_pending[connection.tx_head];
-			if (pending.valid && pending.length) {
-				ConsiderNetDeadline(valid, deadline,
-					pending.last_tick + TcpBackoffRto(connection, pending.retry_count));
+		if (connection.tcp->getTransmitCount()) {
+			const auto& pending = (*connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead()));
+			if (pending.valid && pending.length && !pending.request_id) {
+				const uint64 now_ms = NetMilliseconds();
+				const uint64 due_ms = pending.last_ms + Systime::TicksToMilliseconds(TcpBackoffRto(connection, pending.retry_count));
+				const uint64 wait_ms = pending.transmitted && due_ms > now_ms ? due_ms - now_ms : 0;
+				const uint64 wait_ticks = (wait_ms * Systime::GetTickFrequency() + NET_MILLISECONDS_PER_SECOND - 1) /
+					NET_MILLISECONDS_PER_SECOND;
+				ConsiderNetDeadline(valid, deadline, tick.load() +
+					stduint(wait_ticks > (~stduint(0) >> 1) ? (~stduint(0) >> 1) : wait_ticks));
 			}
 		}
-		if (connection.tx_fin_pending && !connection.tx_count) {
+		if (connection.tx_fin_pending && !connection.tcp->getTransmitCount()) {
 			ConsiderNetDeadline(valid, deadline, tick);
 		}
 		if (connection.active_open &&
 			(connection.close_phase == NetTcpClosePhase::FinWait1 ||
-				connection.close_phase == NetTcpClosePhase::Closing)) {
+				connection.close_phase == NetTcpClosePhase::Closing) && !connection.fin_request_id) {
 			const stduint backoff = connection.fin_retry_count ? connection.fin_retry_count - 1 : 0;
 			ConsiderNetDeadline(valid, deadline, connection.last_fin_tick ?
 				connection.last_fin_tick + TcpBackoffRto(connection, backoff) : tick.load());
 		}
-		if (control.state == uni::Network::TCPConnectionState::LastAck) {
+		if (control.state == uni::Network::TCPConnectionState::LastAck && !connection.fin_request_id) {
 			const stduint backoff = connection.fin_retry_count ? connection.fin_retry_count - 1 : 0;
 			ConsiderNetDeadline(valid, deadline, connection.last_fin_tick ?
 				connection.last_fin_tick + TcpBackoffRto(connection, backoff) : tick.load());
@@ -3267,7 +2866,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		if (connection.close_phase == NetTcpClosePhase::TimeWait) {
 			ConsiderNetDeadline(valid, deadline, connection.time_wait_tick + NetTcpTimeWaitTicks);
 		}
-		if (connection.keepalive_enabled && !connection.tx_count && !connection.tx_shutdown &&
+		if (connection.keepalive_enabled && !connection.keepalive_request_id && !connection.tcp->getTransmitCount() && !connection.tx_shutdown &&
 			connection.close_phase == NetTcpClosePhase::None && connection.last_rx_tick &&
 			(control.state == uni::Network::TCPConnectionState::Established ||
 				control.state == uni::Network::TCPConnectionState::CloseWait)) {
@@ -3283,49 +2882,33 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool NextNetTimerDeadline(stduint& deadline) {
+		NetIPv4Guard ipv4_guard;
 		bool valid = false;
 		deadline = 0;
 		for0(i, NetTcpConnectionCapacity) ConsiderTcpDeadline(net_tcp_connections[i], valid, deadline);
-		for0(i, NetArpCacheCapacity) {
-			const auto& entry = net_arp_cache[i];
-			if (!entry.valid) continue;
-			switch (entry.state) {
-			case NetArpNeighborState::Incomplete:
-			case NetArpNeighborState::Probe:
-				ConsiderNetDeadline(valid, deadline, entry.last_probe_tick ?
-					entry.last_probe_tick + NetArpProbeRetryTicks : tick.load());
-				break;
-			case NetArpNeighborState::Reachable:
-				ConsiderNetDeadline(valid, deadline, entry.updated_tick + NetArpReachableTicks);
-				break;
-			case NetArpNeighborState::Stale:
-				ConsiderNetDeadline(valid, deadline, entry.updated_tick + NetArpStaleTicks);
-				break;
-			case NetArpNeighborState::Failed:
-				ConsiderNetDeadline(valid, deadline, entry.updated_tick + NetArpFailedHoldTicks);
-				break;
-			default:
-				break;
-			}
+		uint64 deadline_ms = 0;
+		if (net_ipv4_ready && net_ipv4.getNextDeadline(deadline_ms)) {
+			const uint64 now_ms = NetMilliseconds();
+			const uint64 wait_ms = deadline_ms > now_ms ? deadline_ms - now_ms : 0;
+			const uint64 frequency = Systime::GetTickFrequency();
+			uint64 wait_ticks = wait_ms / NET_MILLISECONDS_PER_SECOND * frequency +
+				(wait_ms % NET_MILLISECONDS_PER_SECOND * frequency + NET_MILLISECONDS_PER_SECOND - 1) /
+				NET_MILLISECONDS_PER_SECOND;
+			if (wait_ticks > (~stduint(0) >> 1)) wait_ticks = ~stduint(0) >> 1;
+			ConsiderNetDeadline(valid, deadline, tick.load() + stduint(wait_ticks));
 		}
-		for0(i, NetPendingUdpCapacity) {
-			const auto& packet = net_pending_udp[i];
-			if (packet.valid) {
-				ConsiderNetDeadline(valid, deadline, packet.queued_tick + NetPendingUdpTimeoutTicks);
-			}
-		}
-		if (HasDhcpRetryPending()) {
-			ConsiderNetDeadline(valid, deadline,
-				net_dhcp.last_tick ? net_dhcp.last_tick + NetDhcpRetryTicks : tick.load());
-		}
-		if (net_dhcp.client && net_dhcp.bound_tick && net_config.dhcp_lease_time) {
-			if (!net_dhcp.renew_started && DhcpT1Ticks()) {
-				ConsiderNetDeadline(valid, deadline, net_dhcp.bound_tick + DhcpT1Ticks());
-			}
-			if (!net_dhcp.rebind_started && DhcpT2Ticks()) {
-				ConsiderNetDeadline(valid, deadline, net_dhcp.bound_tick + DhcpT2Ticks());
-			}
-			ConsiderNetDeadline(valid, deadline, net_dhcp.bound_tick + DhcpLeaseTicks());
+		if (net_dhcp.enabled || (net_dhcp.client &&
+			net_dhcp.client->getState() == uni::Network::DHCPClientState::Releasing)) {
+			const uint64 now_ms = NetMilliseconds();
+			uint64 wake_ms = now_ms + NET_DHCP_LINK_POLL_MS, protocol_ms = 0;
+			if (net_dhcp.client && net_dhcp.client->getNextDeadline(protocol_ms) && protocol_ms < wake_ms) wake_ms = protocol_ms;
+			if (net_dhcp.storage && net_dhcp.storage->phase && net_dhcp.storage->next_ms < wake_ms)
+				wake_ms = net_dhcp.storage->next_ms;
+			const uint64 wait_ms = wake_ms > now_ms ? wake_ms - now_ms : 0;
+			const uint64 frequency = Systime::GetTickFrequency();
+			const uint64 ticks = wait_ms / NET_MILLISECONDS_PER_SECOND * frequency +
+				(wait_ms % NET_MILLISECONDS_PER_SECOND * frequency + NET_MILLISECONDS_PER_SECOND - 1) / NET_MILLISECONDS_PER_SECOND;
+			ConsiderNetDeadline(valid, deadline, tick.load() + stduint(ticks));
 		}
 		if (net_fault.rx_held.valid && net_fault.rx_held.release_tick) {
 			ConsiderNetDeadline(valid, deadline, net_fault.rx_held.release_tick);
@@ -3337,12 +2920,12 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void ProcessNetTimers() {
+		NetIPv4Guard ipv4_guard;
+		PollPublicIPv4();
 		ProcessTcpConnectTimers();
 		ProcessTcpControlTimers();
-		ProcessArpTimers();
-		ExpirePendingUdp();
-		ProcessDhcpRetryTimer();
-		ProcessDhcpLeaseTimer();
+
+		ProcessDhcpRuntime();
 		ProcessFaultTimers();
 	}
 
@@ -3354,8 +2937,9 @@ enum class NetIPv4ConfigSource : uint8 {
 			net_timer_deadline = 0;
 			return;
 		}
-		if (net_timer_armed && net_timer_deadline <= deadline) return;
-		const stduint delay = deadline > tick ? deadline - tick : 1;
+		const stduint now = Systime::GetTick();
+		if (net_timer_armed && stdsint(net_timer_deadline - deadline) <= 0) return;
+		const stduint delay = stdsint(deadline - now) > 0 ? deadline - now : 1;
 		const stduint generation = ++net_timer_generation;
 		if (!Systime::AppendDriverMessage(delay, Task_Net_Serv,
 			_IMM(NetworkMsg::TIMER_EXPIRED), generation)) {
@@ -3376,17 +2960,6 @@ enum class NetIPv4ConfigSource : uint8 {
 			_IMM(NetworkMsg::TIMER_REFRESH), 0);
 	}
 
-	void FlushPendingTcpConnectsFor(const uni::Network::IPv4Address& target_ip) {
-		for0(i, NetTcpConnectionCapacity) {
-			auto& connection = net_tcp_connections[i];
-			if (!connection.valid || !connection.active_open || !connection.tcp) continue;
-			if (IsTcpConnectReady(connection)) continue;
-			NetIPv4Route route{};
-			if (!ResolveIPv4Route(connection.tcp->getControl().context.remote.address, route)) continue;
-			if (!(route.next_hop == target_ip)) continue;
-			(void)SendTcpSyn(connection);
-		}
-	}
 
 	bool SendTcpAckForSegment(uni::Network::LinkDevice& dev,
 		const uni::Network::EthernetFrameView& frame, const uni::Network::IPv4PacketView& ipv4,
@@ -3409,7 +2982,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			plogwarn("%s send failed", warning);
 			return false;
 		}
-		net_stats.tx_tcp++;
+
 		return true;
 	}
 
@@ -3432,7 +3005,7 @@ enum class NetIPv4ConfigSource : uint8 {
 			plogwarn("[Net] tcp reset send failed");
 			return false;
 		}
-		net_stats.tx_tcp++;
+
 		net_stats.tcp_rst_tx++;
 		return true;
 	}
@@ -3482,6 +3055,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		const uni::Network::IPv4Address& source_ip, const uni::Network::IPv4Address& target_ip,
 		uint16 source_port, uint16 destination_port,
 		const void* payload, stduint length, uint16 identification) {
+	NetIPv4Guard ipv4_guard;
 		uni::Network::UDPObject udp(&network, buffer, NetFrameBufferSize);
 		udp.setIdentification(identification);
 		udp.Bind({ uni::Network::NetworkAddressIPv4(source_ip), source_port });
@@ -3495,148 +3069,63 @@ enum class NetIPv4ConfigSource : uint8 {
 			length,
 		};
 		const stdsint sent = udp.Send(context);
-		if (sent > 0) net_stats.tx_udp++;
-		return sent > 0 ? stdsint(length) : sent;
+		return sent >= 0 ? stdsint(length) : sent;
 	}
 
-	bool SendDhcpPacket(stduint payload_length) {
-		if (!payload_length || payload_length > sizeof(net_dhcp.payload)) return false;
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev || !EnsureUdpTxBuffer()) return false;
-		auto* udp = reinterpret_cast<uni::Network::UDPHeader*>(net_buffers.udp_tx);
-		const uint16 udp_length = uint16(uni::Network::UDPHeaderLength + payload_length);
-		uni::Network::BuildUDPHeader(*udp, uni::Network::DHCPClientPort, uni::Network::DHCPServerPort, udp_length);
-		auto* payload = net_buffers.udp_tx + uni::Network::UDPHeaderLength;
-		for0(i, payload_length) payload[i] = net_dhcp.payload[i];
-		uni::Network::IPv4Address source{};
-		uni::Network::IPv4Address destination = IPv4LimitedBroadcastAddress();
-		uni::Network::EthernetWrite16(udp->checksum,
-			uni::Network::UDPIPv4Checksum(source, destination, udp, udp_length));
-		uni::Network::NetworkPacketContext packet{
-			uni::Network::NetworkAddressIPv4(source),
-			uni::Network::NetworkAddressIPv4(destination),
-			uint8(uni::Network::IPv4Protocol::UDP),
-			net_buffers.udp_tx,
-			udp_length,
-			net_ipv4_identification++,
-			64,
-		};
-		const stdsint sent = SendIPv4PacketFrame(*dev, EthernetBroadcastAddress(), packet);
-		if (sent > 0) net_stats.tx_udp++;
-		return sent > 0;
-	}
 
-	bool SendDhcpDiscover() {
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev) return false;
-		const auto mac = dev->getAddress();
-		if (mac.isZero()) return false;
-		if (!EnsureDhcpClientObject()) {
-			net_config.source = NetIPv4ConfigSource::DhcpFailed;
-			return false;
-		}
-		if (!net_dhcp.client->getTransactionId()) {
-			net_dhcp.client->Begin(0x4D434341u ^ uint32(tick));
-		}
-		const stduint length = net_dhcp.client->BuildDiscover(net_dhcp.payload,
-			sizeof(net_dhcp.payload), mac);
-		if (!length || !SendDhcpPacket(length)) {
-			net_config.source = NetIPv4ConfigSource::DhcpFailed;
-			return false;
-		}
-		net_dhcp.last_tick = tick;
-		net_dhcp.retry_count++;
-		net_stats.dhcp_discover_tx++;
-		return true;
-	}
 
-	bool SendDhcpRequest() {
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev || !net_dhcp.client) return false;
-		const auto mac = dev->getAddress();
-		if (mac.isZero()) return false;
-		const stduint length = net_dhcp.client->BuildRequest(net_dhcp.payload,
-			sizeof(net_dhcp.payload), mac);
-		if (!length) return false;
-		if (!SendDhcpPacket(length)) return false;
-		net_dhcp.last_tick = tick;
-		net_dhcp.retry_count++;
-		net_stats.dhcp_request_tx++;
-		return true;
-	}
 
-	bool SendDhcpRelease() {
-		auto* dev = FindDefaultLinkDevice();
-		if (!dev || !net_dhcp.client || !net_dhcp.client->isBound()) return false;
-		const auto mac = dev->getAddress();
-		if (mac.isZero()) return false;
-		const stduint length = net_dhcp.client->BuildRelease(net_dhcp.payload,
-			sizeof(net_dhcp.payload), mac);
-		if (!length) return false;
-		const auto config = net_dhcp.client->getBoundConfig();
-		if (!config.has_address || !config.has_server) return false;
-		return Devsman::SendUdp(config.address, config.server,
-			uni::Network::DHCPClientPort, uni::Network::DHCPServerPort,
-			net_dhcp.payload, length) > 0;
-	}
 
-	void FlushPendingUdpFor(const uni::Network::IPv4Address& target_ip, const uni::Network::MacAddress& target_mac) {
-		LearnArpCache(target_ip, target_mac);
-		ExpirePendingUdp();
-		for0(i, NetPendingUdpCapacity) {
-			auto& packet = net_pending_udp[i];
-			if (!packet.valid || !(packet.next_hop == target_ip)) continue;
-			const stdsint sent = SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
-				packet.source_ip, packet.target_ip, packet.source_port, packet.destination_port,
-				GetPendingUdpPayloadSlot(i), packet.payload_length, net_ipv4_identification++);
-			if (sent > 0) packet.valid = false;
-		}
-	}
 
 	bool HandleUdpInboxDatagram(uni::Network::LinkDevice& dev, const NetUdpPacket& packet) {
 		(void)dev;
-		bool accepted = false;
-		for0(i, net_udp_inbox_count) {
+		bool matched = false;
+		for (stduint i = 0; i < NetUdpInboxPortCapacity; ++i) {
+			ThreadBlock* wake_list[NetUdpInboxWaiterCapacity]{};
+			stduint wake_count = 0;
+			bool old_if = net_socket_wait_lock.Acquire();
+			if (i >= net_udp_inbox_count) { net_socket_wait_lock.Release(old_if); break; }
 			auto& inbox = net_udp_inboxes[i];
-			if (inbox.port != packet.context.destination.port) continue;
-			if (!IPv4BindAddressMatches(inbox.local_address, packet.context.destination.address)) continue;
-			accepted = EnqueueUdpInbox(inbox, packet) || accepted;
+			if (inbox.port == packet.context.destination.port &&
+				IPv4BindAddressMatches(inbox.local_address, packet.context.destination.address)) {
+				matched = true;
+				const stdsint result = inbox.queue.Enqueue(packet.context);
+				if (result < 0) ++net_stats.udp_drop;
+				else {
+					for0(j, inbox.read_waiter_count)
+						if (inbox.read_waiters[j]) wake_list[wake_count++] = inbox.read_waiters[j];
+					inbox.read_waiter_count = 0;
+				}
+			}
+			net_socket_wait_lock.Release(old_if);
+			for0(j, wake_count) wake_list[j]->Unblock(ThreadBlock::BlockReason::BR_RecvSock);
 		}
-		return accepted;
+		// A full inbox is still a bound port; do not send Port Unreachable for overload.
+		return matched;
 	}
 
 	void HandleArpFrame(uni::Network::LinkDevice& dev, const uni::Network::EthernetFrameView& frame) {
+		NetIPv4Guard ipv4_guard;
+		if (FindDefaultLinkDevice() != &dev || !EnsurePublicIPv4()) return;
 		uni::Network::ArpEthernetIPv4View arp{};
-		if (!uni::Network::ParseArpEthernetIPv4(frame, arp)) {
-			net_stats.rx_malformed++;
-			plogwarn("[Net] arp malformed");
-			return;
+		if (!uni::Network::ParseArpEthernetIPv4(frame, arp)) { ++net_stats.rx_malformed; return; }
+		++net_stats.rx_arp;
+		if (net_dhcp.client && net_dhcp.device == &dev && net_dhcp.enabled &&
+			!arp.sender_hardware.isZero() && !(arp.sender_hardware.octet[0] & 1U) &&
+			DhcpSameMAC(arp.sender_hardware, frame.source) && !DhcpSameMAC(arp.sender_hardware, dev.getAddress()) &&
+			(arp.operation == uint16(uni::Network::ArpOperation::Request) ||
+			 arp.operation == uint16(uni::Network::ArpOperation::Reply))) {
+			const bool probing = net_dhcp.client->getState() == uni::Network::DHCPClientState::Checking;
+			const auto& candidate = probing ? net_dhcp.storage->candidate : net_config.ipv4_address;
+			if ((probing || net_dhcp.client->isBound()) && (arp.sender_protocol == candidate ||
+				(probing && arp.sender_protocol.isZero() && arp.target_protocol == candidate))) {
+				net_dhcp.client->ConfirmAddress(false);
+				net_dhcp.storage->phase = 0;
+				RequestNetTimerRefresh();
+				return;
+			}
 		}
-		net_stats.rx_arp++;
-		LearnArpCache(arp.sender_protocol, arp.sender_hardware);
-		FlushPendingUdpFor(arp.sender_protocol, arp.sender_hardware);
-		FlushPendingTcpConnectsFor(arp.sender_protocol);
-		if (arp.operation != uint16(uni::Network::ArpOperation::Request)) return;
-		if (!(arp.target_protocol == net_config.ipv4_address)) return;
-		const auto local_mac = dev.getAddress();
-		const stduint reply_len = uni::Network::BuildArpEthernetIPv4Reply(net_buffers.tx, NetFrameBufferSize,
-			local_mac, net_config.ipv4_address, arp.sender_hardware, arp.sender_protocol);
-		if (!reply_len) {
-			plogwarn("[Net] arp reply build failed");
-			return;
-		}
-		uni::Network::LinkFrameView reply{
-			net_buffers.tx,
-			reply_len,
-		};
-		const stdsint sent = SendLinkFrameWithFault(dev, reply);
-		if (sent <= 0) {
-			plogwarn("[Net] arp reply send failed");
-		}
-		else {
-			net_stats.tx_arp++;
-		}
-		// if (sent > 0) LogIPv4Address("[Net] arp reply ", arp.sender_protocol);
+		(void)net_ipv4.Input(frame);
 	}
 
 	int IcmpUnreachableError(uint8 code) {
@@ -3779,7 +3268,7 @@ enum class NetIPv4ConfigSource : uint8 {
 		const stdsint sent = SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
 			ipv4.destination, ipv4.source, NetUdpEchoPort, udp.source_port,
 			packet.context.payload, packet.context.payload_length, identification);
-		if (sent <= 0) {
+		if (sent < 0) {
 			plogwarn("[Net] udp echo reply send failed");
 			return false;
 		}
@@ -3788,54 +3277,9 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	bool HandleDhcpClientDatagram(uni::Network::LinkDevice& dev, const NetUdpPacket& packet) {
-		(void)dev;
-		const auto* payload = packet.context.payload;
-		const stduint length = packet.context.payload_length;
-		if (!net_dhcp.client) return false;
-		uni::Network::DHCPClientConfig config{};
-		if (!net_dhcp.client->AcceptMessage(payload, length, config)) return false;
-		switch (config.message_type) {
-		case uni::Network::DHCPMessageType::Offer:
-			net_stats.dhcp_offer_rx++;
-			ApplyDhcpMetadata(config);
-			ApplyIPv4Config(net_config.ipv4_address, net_config.ipv4_netmask,
-				net_config.ipv4_gateway, NetIPv4ConfigSource::DhcpOffered);
-			ploginfo("[Net] dhcp offer yiaddr=%u.%u.%u.%u",
-				(unsigned)config.address.octet[0], (unsigned)config.address.octet[1],
-				(unsigned)config.address.octet[2], (unsigned)config.address.octet[3]);
-			(void)SendDhcpRequest();
-			return true;
-		case uni::Network::DHCPMessageType::Ack:
-			net_stats.dhcp_ack_rx++;
-			ApplyDhcpMetadata(config);
-			if (config.has_address && config.has_netmask) {
-				const auto old_gateway = net_config.ipv4_gateway;
-				const auto gateway = config.has_router ? config.router : uni::Network::IPv4Address{};
-				ApplyIPv4Config(config.address, config.netmask, gateway,
-					NetIPv4ConfigSource::DhcpBound);
-				net_dhcp.last_tick = 0;
-				net_dhcp.retry_count = 0;
-				net_dhcp.bound_tick = tick;
-				net_dhcp.renew_started = false;
-				net_dhcp.rebind_started = false;
-				if (!(old_gateway == gateway)) {
-					InvalidateArpCache(old_gateway);
-					InvalidateArpCache(gateway);
-				}
-			}
-			ploginfo("[Net] dhcp ack yiaddr=%u.%u.%u.%u",
-				(unsigned)config.address.octet[0], (unsigned)config.address.octet[1],
-				(unsigned)config.address.octet[2], (unsigned)config.address.octet[3]);
-			return true;
-		case uni::Network::DHCPMessageType::Nak:
-			net_stats.dhcp_nak_rx++;
-			ApplyIPv4Config(net_config.ipv4_address, net_config.ipv4_netmask,
-				net_config.ipv4_gateway, NetIPv4ConfigSource::DhcpNak);
-			plogwarn("[Net] dhcp nak");
-			return true;
-		default:
-			return true;
-		}
+		// Reserve port 68; DHCP input is handled before ordinary UDP dispatch.
+		(void)dev; (void)packet;
+		return true;
 	}
 
 	void DispatchUDPFrame(uni::Network::LinkDevice& dev,
@@ -3877,6 +3321,7 @@ enum class NetIPv4ConfigSource : uint8 {
 
 	void HandleTCPv4Frame(uni::Network::LinkDevice& dev,
 		const uni::Network::EthernetFrameView& frame, const uni::Network::IPv4PacketView& ipv4) {
+		NetIPv4Guard ipv4_guard;
 		uni::Network::TCPSegmentView tcp{};
 		if (!uni::Network::ParseTCPSegment(ipv4, tcp)) {
 			net_stats.rx_malformed++;
@@ -3984,7 +3429,7 @@ enum class NetIPv4ConfigSource : uint8 {
 				plogwarn("[Net] tcp syn-ack invalid ack");
 				return;
 			}
-			const uint16 peer_mss = ParseTcpMssOption(tcp);
+			const uint16 peer_mss = uni::Network::TCPReadMSS(tcp);
 			if (peer_mss) connection->peer_mss = peer_mss;
 			if (connection->syn_retry_count == 1 && connection->last_syn_tick) {
 				UpdateTcpRtt(*connection, tick - connection->last_syn_tick);
@@ -4039,18 +3484,17 @@ enum class NetIPv4ConfigSource : uint8 {
 					};
 					const stdsint sent = SendLinkFrameOrLoopback(dev, ack, ipv4.source);
 					if (sent <= 0) plogwarn("[Net] tcp duplicate syn ack send failed");
-					else net_stats.tx_tcp++;
 					return;
 				}
 				if (control.state != uni::Network::TCPConnectionState::SynReceived) return;
 				uint32 initial_sequence = control.local_next_sequence ?
-					control.local_next_sequence - 1 : net_tcp_next_sequence++;
+					control.local_next_sequence - 1 : AllocateTcpInitialSequence();
 				if (new_connection) {
 					connection->tcp->BeginPassiveConnection(
 						ipv4.destination, tcp.destination_port, ipv4.source, tcp.source_port,
 						tcp, initial_sequence);
 				}
-				const uint16 peer_mss = ParseTcpMssOption(tcp);
+				const uint16 peer_mss = uni::Network::TCPReadMSS(tcp);
 				if (peer_mss) connection->peer_mss = peer_mss;
 				UpdateTcpPeerWindow(*connection, tcp);
 				if (!SendTcpSynAck(*connection)) {
@@ -4083,7 +3527,6 @@ enum class NetIPv4ConfigSource : uint8 {
 				};
 				const stdsint sent = SendLinkFrameOrLoopback(dev, ack, ipv4.source);
 				if (sent <= 0) plogwarn("[Net] tcp data ack send failed");
-				else net_stats.tx_tcp++;
 				return;
 			}
 			if (tcp.flags & uni::Network::TCPFlagFIN) {
@@ -4108,7 +3551,6 @@ enum class NetIPv4ConfigSource : uint8 {
 				};
 				const stdsint sent = SendLinkFrameOrLoopback(dev, ack, ipv4.source);
 				if (sent <= 0) plogwarn("[Net] tcp ack send failed");
-				else net_stats.tx_tcp++;
 				if (ShouldReleaseTcpLastAck(*connection, tcp)) {
 					const auto context = connection->tcp->getControl().context;
 					ReleaseTcpConnection(context);
@@ -4201,6 +3643,22 @@ enum class NetIPv4ConfigSource : uint8 {
 			return;
 		}
 		net_stats.rx_ipv4++;
+		if (IsDhcpClientIPv4Packet(ipv4)) {
+			if (!frame.source.isZero() && !(frame.source.octet[0] & 1U) &&
+				net_dhcp.enabled && net_dhcp.client && net_dhcp.device == &dev &&
+				(frame.destination.isBroadcast() || DhcpSameMAC(frame.destination, dev.getAddress()))) {
+				net_dhcp.client->Poll(NetMilliseconds());
+				if (net_dhcp.client->Input(ipv4)) {
+					const auto accepted = net_dhcp.client->getState();
+					if (accepted == uni::Network::DHCPClientState::Requesting) ++net_stats.dhcp_offer_rx;
+					if (accepted == uni::Network::DHCPClientState::Checking ||
+						accepted == uni::Network::DHCPClientState::Bound) ++net_stats.dhcp_ack_rx;
+					if (accepted == uni::Network::DHCPClientState::Nak) ++net_stats.dhcp_nak_rx;
+					RequestNetTimerRefresh();
+				}
+			}
+			return;
+		}
 		if (!IsIPv4LocalAddress(ipv4.destination) && !IsIPv4Broadcast(ipv4.destination) &&
 			!IsDhcpClientIPv4Packet(ipv4)) return;
 		switch (uni::Network::IPv4Protocol(ipv4.protocol)) {
@@ -4219,6 +3677,7 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void DispatchEthernetFrame(uni::Network::LinkDevice& dev, const uni::Network::EthernetFrameView& frame) {
+		NetIPv4Guard ipv4_guard;
 		// LogEthernetFrame(dev, frame);
 		switch (uni::Network::EthernetType(frame.type)) {
 		case uni::Network::EthernetType::ARP:
@@ -4329,8 +3788,9 @@ enum class NetIPv4ConfigSource : uint8 {
 	}
 
 	void NetServiceHandleDetach(stduint sig_src) {
+		NetIPv4Guard ipv4_guard;
 		if (net_remote_link.owner_tid != sig_src) return;
-		ResetDhcpClient();
+		ApplyStaticIPv4Config();
 		net_remote_link.owner_tid = 0;
 		net_remote_link.dev_handle = 0;
 		net_remote_link.caps = 0;
@@ -4399,6 +3859,7 @@ enum class NetIPv4ConfigSource : uint8 {
 }
 
 bool Devsman::RegisterLinkDevice(uni::Network::LinkDevice* device) {
+		NetIPv4Guard ipv4_guard;
 	if (!device) return false;
 	for0(i, net_link_device_count) {
 		if (net_link_devices[i] == device) return true;
@@ -4439,16 +3900,12 @@ uni::Network::LinkDevice* Devsman::GetLinkDevice(stduint index) {
 
 bool Devsman::OpenUdpPort(uint16 port) {
 	if (!port) return false;
-	if (auto handler = FindUdpPortHandler(port)) {
-		return handler == HandleUdpInboxDatagram && FindUdpInbox(port) != nullptr;
-	}
-	auto* inbox = AllocateUdpInbox(port, false);
-	if (!inbox) return false;
-	if (!EnsureUdpInboxStorage(*inbox)) {
-		(void)ReleaseUdpInbox(port, inbox->id);
-		return false;
-	}
-	return RegisterUdpPortHandler(port, HandleUdpInboxDatagram);
+	bool old_if = net_socket_wait_lock.Acquire();
+	auto handler = FindUdpPortHandler(port);
+	const bool opened = handler == HandleUdpInboxDatagram && FindUdpInbox(port) != nullptr;
+	net_socket_wait_lock.Release(old_if);
+	if (handler) return opened;
+	return BindUdpPort(port);
 }
 
 bool Devsman::BindUdpPort(uint16 port) {
@@ -4465,30 +3922,46 @@ bool Devsman::BindUdpPort(const uni::Network::IPv4Address& local_address,
 	uint16 port, bool reuse_address, stduint& inbox_id) {
 	inbox_id = stduint(-1);
 	if (!port) return false;
-	auto handler = FindUdpPortHandler(port);
-	if (handler && handler != HandleUdpInboxDatagram) return false;
-	if (FindUdpInbox(local_address, port)) {
-		if (!reuse_address || !UdpPortAllowsReuse(local_address, port)) return false;
-	}
-	for0(i, net_udp_inbox_count) {
-		const auto& existing = net_udp_inboxes[i];
-		if (existing.port != port) continue;
-		if (!IPv4BindAddressOverlaps(existing.local_address, local_address)) continue;
-		if (!reuse_address || !UdpPortAllowsReuse(local_address, port)) return false;
-		break;
-	}
-	auto* inbox = AllocateUdpInbox(local_address, port, reuse_address);
-	if (!inbox) return false;
-	if (!EnsureUdpInboxStorage(*inbox)) {
-		(void)ReleaseUdpInbox(port, inbox->id);
+	auto* entries = (uni::Network::UDPDatagramContext*)mempool.allocate(
+		sizeof(uni::Network::UDPDatagramContext) * NetUdpInboxDepth, 4);
+	auto* payloads = (uint8*)mempool.allocate(NetUdpInboxPayloadSize * NetUdpInboxDepth, 12);
+	if (!entries || !payloads) {
+		if (entries) mempool.deallocate(entries);
+		if (payloads) mempool.deallocate(payloads);
 		return false;
 	}
-	if (!handler && !RegisterUdpPortHandler(port, HandleUdpInboxDatagram)) {
-		(void)ReleaseUdpInbox(port, inbox->id);
-		return false;
+	bool success = false;
+	bool old_if = net_socket_wait_lock.Acquire();
+	do {
+		auto handler = FindUdpPortHandler(port);
+		if (handler && handler != HandleUdpInboxDatagram) break;
+		bool overlap = false;
+		for0(i, net_udp_inbox_count) {
+			const auto& existing = net_udp_inboxes[i];
+			if (existing.port == port && IPv4BindAddressOverlaps(existing.local_address, local_address)) {
+				if (!reuse_address || !existing.reuse_address) { overlap = true; break; }
+			}
+		}
+		if (overlap) break;
+		auto* inbox = AllocateUdpInbox(local_address, port, reuse_address, entries, payloads);
+		if (!inbox) break;
+		if (!handler && !RegisterUdpPortHandler(port, HandleUdpInboxDatagram)) {
+			inbox->queue.setBuffer(nullptr, 0, nullptr, 0);
+			inbox->entries = nullptr;
+			inbox->payloads = nullptr;
+			inbox->port = 0;
+			--net_udp_inbox_count;
+			break;
+		}
+		inbox_id = inbox->id;
+		success = true;
+	} while (false);
+	net_socket_wait_lock.Release(old_if);
+	if (!success) {
+		mempool.deallocate(entries);
+		mempool.deallocate(payloads);
 	}
-	inbox_id = inbox->id;
-	return true;
+	return success;
 }
 
 bool Devsman::AllocateUdpPort(uint16& port) {
@@ -4517,27 +3990,26 @@ bool Devsman::AllocateUdpPort(const uni::Network::IPv4Address& local_address,
 }
 
 bool Devsman::CloseUdpPort(uint16 port) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port);
-	if (!inbox) return false;
-	return CloseUdpPort(port, inbox->id);
+	const stduint id = inbox ? inbox->id : 0;
+	net_socket_wait_lock.Release(old_if);
+	return id && ReleaseUdpInbox(port, id);
 }
 
 bool Devsman::CloseUdpPort(uint16 port, stduint inbox_id) {
-	if (!port) return false;
-	auto handler = FindUdpPortHandler(port);
-	if (handler != HandleUdpInboxDatagram) return false;
-	if (!ReleaseUdpInbox(port, inbox_id)) return false;
-	if (!FindUdpInbox(port)) (void)UnregisterUdpPortHandler(port, HandleUdpInboxDatagram);
-	return true;
+	return port && ReleaseUdpInbox(port, inbox_id);
 }
 
 bool Devsman::ListenTcpPort(uint16 port, stduint backlog) {
+	NetIPv4Guard ipv4_guard;
 	uni::Network::IPv4Address any{};
 	return ListenTcpPort(any, port, backlog);
 }
 
 bool Devsman::ListenTcpPort(const uni::Network::IPv4Address& local_address,
 	uint16 port, stduint backlog) {
+	NetIPv4Guard ipv4_guard;
 	if (!port) return false;
 	if (!IsTcpLocalPortAvailable(local_address, port)) return false;
 	for0(i, NetTcpListenCapacity) {
@@ -4556,11 +4028,13 @@ bool Devsman::ListenTcpPort(const uni::Network::IPv4Address& local_address,
 }
 
 bool Devsman::CloseTcpPort(uint16 port) {
+	NetIPv4Guard ipv4_guard;
 	uni::Network::IPv4Address any{};
 	return CloseTcpPort(any, port);
 }
 
 bool Devsman::CloseTcpPort(const uni::Network::IPv4Address& local_address, uint16 port) {
+	NetIPv4Guard ipv4_guard;
 	for0(i, NetTcpListenCapacity) {
 		if (net_tcp_listeners[i].port != port) continue;
 		if (!(net_tcp_listeners[i].local_address == local_address)) continue;
@@ -4652,12 +4126,14 @@ stdsint Devsman::AcceptTcpConnection(const uni::Network::IPv4Address& local_addr
 
 stdsint Devsman::StartTcpConnect(const uni::Network::IPv4Address& target_ip,
 	uint16 destination_port, uint16& source_port, uni::Network::TCPConnectionContext& context) {
+	NetIPv4Guard ipv4_guard;
 	return StartTcpConnect(net_config.ipv4_address, target_ip, destination_port, source_port, context);
 }
 
 stdsint Devsman::StartTcpConnect(const uni::Network::IPv4Address& local_ip,
 	const uni::Network::IPv4Address& target_ip,
 	uint16 destination_port, uint16& source_port, uni::Network::TCPConnectionContext& context) {
+	NetIPv4Guard ipv4_guard;
 	if (target_ip.isZero() || !destination_port) {
 		NoteTcpConnectFailure(NetErrDestinationRequired);
 		return -NetErrDestinationRequired;
@@ -4679,7 +4155,7 @@ stdsint Devsman::StartTcpConnect(const uni::Network::IPv4Address& local_ip,
 	}
 	connection->active_open = true;
 	auto& control = connection->tcp->getControl();
-	const uint32 initial_sequence = net_tcp_next_sequence++;
+	const uint32 initial_sequence = AllocateTcpInitialSequence();
 	control.local_next_sequence = initial_sequence + 1;
 	control.remote_next_sequence = 0;
 	control.state = uni::Network::TCPConnectionState::SynReceived;
@@ -4696,6 +4172,7 @@ stdsint Devsman::StartTcpConnect(const uni::Network::IPv4Address& local_ip,
 }
 
 stdsint Devsman::CheckTcpConnect(const uni::Network::TCPConnectionContext& context) {
+	NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) {
@@ -4736,6 +4213,7 @@ stdsint Devsman::CheckTcpConnect(const uni::Network::TCPConnectionContext& conte
 }
 
 bool Devsman::CancelTcpConnect(const uni::Network::TCPConnectionContext& context, int error) {
+	NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp || IsTcpConnectReady(*connection)) return false;
@@ -4767,6 +4245,7 @@ stdsint Devsman::ConnectTcp(const uni::Network::IPv4Address& local_ip,
 }
 
 bool Devsman::ShutdownTcpWrite(const uni::Network::TCPConnectionContext& context) {
+	NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) return false;
@@ -4788,6 +4267,7 @@ bool Devsman::ShutdownTcpWrite(const uni::Network::TCPConnectionContext& context
 }
 
 bool Devsman::CloseTcpConnection(const uni::Network::TCPConnectionContext& context) {
+	NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) return false;
@@ -4845,11 +4325,12 @@ bool Devsman::HasTcpReceive(const uni::Network::TCPConnectionContext& context) {
 }
 
 bool Devsman::IsTcpReceiveClosed(const uni::Network::TCPConnectionContext& context) {
+		NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) return true;
 	if (connection->reset_received) return false;
-	return !connection->rx_count && IsTcpPeerFinClosed(*connection);
+	return !(connection->tcp ? connection->tcp->getReceiveSize() : 0) && IsTcpPeerFinClosed(*connection);
 }
 
 bool Devsman::HasTcpError(const uni::Network::TCPConnectionContext& context) {
@@ -4891,7 +4372,7 @@ bool Devsman::HasTcpSendSpace(const uni::Network::TCPConnectionContext& context)
 	if (connection->tx_shutdown) return false;
 	if (connection->close_phase != NetTcpClosePhase::None) return false;
 	if (connection->tcp->getControl().state == uni::Network::TCPConnectionState::LastAck) return false;
-	return connection->tx_count < NetTcpTxPendingCapacity && !IsTcpTxRetryExhausted(*connection);
+	return connection->tcp->getTransmitCount() < NetTcpTxPendingCapacity && !IsTcpTxRetryExhausted(*connection);
 }
 
 bool Devsman::ConfigureTcpKeepAlive(const uni::Network::TCPConnectionContext& context,
@@ -4910,6 +4391,7 @@ bool Devsman::ConfigureTcpKeepAlive(const uni::Network::TCPConnectionContext& co
 }
 
 bool Devsman::ShutdownTcpReceive(const uni::Network::TCPConnectionContext& context) {
+		NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) return false;
@@ -4920,10 +4402,11 @@ bool Devsman::ShutdownTcpReceive(const uni::Network::TCPConnectionContext& conte
 }
 
 stdsint Devsman::ReceiveTcp(const uni::Network::TCPConnectionContext& context, void* payload, stduint capacity) {
+		NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection) return -1;
-	if (connection->rx_count) return DequeueTcpRx(*connection, payload, capacity);
+	if ((connection->tcp ? connection->tcp->getReceiveSize() : 0)) return DequeueTcpRx(*connection, payload, capacity);
 	if (connection->rx_shutdown) return 0;
 	if (connection->reset_received) return -1;
 	if (connection->keepalive_timeout) return -1;
@@ -4932,6 +4415,7 @@ stdsint Devsman::ReceiveTcp(const uni::Network::TCPConnectionContext& context, v
 }
 
 stdsint Devsman::SendTcp(const uni::Network::TCPConnectionContext& context, const void* payload, stduint length) {
+		NetIPv4Guard ipv4_guard;
 	auto* connection = FindTcpConnection(context.local.address, context.local.port,
 		context.remote.address, context.remote.port);
 	if (!connection || !connection->tcp) return -1;
@@ -4955,8 +4439,9 @@ stdsint Devsman::SendTcp(const uni::Network::TCPConnectionContext& context, cons
 	stduint total = 0;
 	bool timer_refresh_sent = false;
 	while (total < length) {
-		while (connection->tx_count >= NetTcpTxPendingCapacity) {
+		while (connection->tcp->getTransmitCount() >= NetTcpTxPendingCapacity) {
 			if (IsTcpTxRetryExhausted(*connection)) return total ? stdsint(total) : -1;
+			PollPublicIPv4();
 			ProcessTcpControlTimers();
 			connection = FindTcpConnection(context.local.address, context.local.port,
 				context.remote.address, context.remote.port);
@@ -4968,7 +4453,7 @@ stdsint Devsman::SendTcp(const uni::Network::TCPConnectionContext& context, cons
 			if (connection->tcp->getControl().state == uni::Network::TCPConnectionState::LastAck) {
 				return total ? stdsint(total) : -1;
 			}
-			if (connection->tx_count < NetTcpTxPendingCapacity) break;
+			if (connection->tcp->getTransmitCount() < NetTcpTxPendingCapacity) break;
 			return stdsint(total);
 		}
 		if (!EnsureTcpTxStorage(*connection)) return total ? stdsint(total) : -1;
@@ -5004,19 +4489,8 @@ stdsint Devsman::SendTcp(const uni::Network::TCPConnectionContext& context, cons
 			return total ? stdsint(total) : sent;
 		}
 		const stduint sent_length = sent > 0 ? stduint(sent) : 0;
-		auto& pending = connection->tx_pending[
-			(connection->tx_tail + NetTcpTxPendingCapacity - 1) % NetTcpTxPendingCapacity];
-		if (sent_length) {
-			pending.first_tick = tick;
-			pending.last_tick = tick;
-			pending.transmitted = true;
-		}
 		if (sent_length < chunk) {
 			connection->tcp->getControl().local_next_sequence += uint32(chunk - sent_length);
-		}
-		if (sent_length) {
-			net_stats.tx_tcp++;
-			connection->last_tx_tick = tick;
 		}
 		total += chunk;
 	}
@@ -5024,42 +4498,37 @@ stdsint Devsman::SendTcp(const uni::Network::TCPConnectionContext& context, cons
 }
 
 stdsint Devsman::ReceiveUdp(uint16 port, uni::Network::UDPDatagramContext& context, void* payload, stduint capacity) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port);
-	if (!inbox) return 0;
-	return ReceiveUdp(port, inbox->id, context, payload, capacity);
+	const stdsint result = inbox ? inbox->queue.Dequeue(context, payload, capacity) :
+		stdsint(uni::Network::TransportError::NotReady);
+	net_socket_wait_lock.Release(old_if);
+	return result;
 }
 
 stdsint Devsman::ReceiveUdp(uint16 port, stduint inbox_id,
 	uni::Network::UDPDatagramContext& context, void* payload, stduint capacity) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port, inbox_id);
-	if (!inbox || !inbox->IsReady() || inbox->count == 0) return 0;
-	auto& entry = inbox->entries[inbox->head];
-	const stduint length = entry.context.payload_length;
-	if (!payload || capacity < length) return -1;
-	auto* output = reinterpret_cast<uint8*>(payload);
-	for0(i, length) output[i] = entry.context.payload[i];
-	context = entry.context;
-	context.payload = output;
-	context.payload_length = length;
-	inbox->head = (inbox->head + 1) % NetUdpInboxDepth;
-	--inbox->count;
-	return stdsint(length);
+	const stdsint result = inbox ? inbox->queue.Dequeue(context, payload, capacity) :
+		stdsint(uni::Network::TransportError::NotReady);
+	net_socket_wait_lock.Release(old_if);
+	return result;
 }
 
 bool Devsman::WaitUdp(uint16 port) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port);
-	if (!inbox) return false;
-	return WaitUdp(port, inbox->id);
+	const stduint id = inbox ? inbox->id : 0;
+	net_socket_wait_lock.Release(old_if);
+	return id && WaitUdp(port, id);
 }
 
 bool Devsman::WaitUdp(uint16 port, stduint inbox_id) {
-	auto* inbox = FindUdpInbox(port, inbox_id);
-	if (!inbox || !inbox->IsReady()) return false;
-	if (inbox->count) return true;
+	if (HasUdp(port, inbox_id)) return true;
 	auto* th = Taskman::CurrentTB();
-	if (!th) return false;
-	if (!AddUdpInboxReader(*inbox, th)) return false;
-	if (inbox->count) {
+	if (!th || !AddUdpInboxReader(port, inbox_id, th)) return false;
+	if (HasUdp(port, inbox_id)) {
 		Devsman::CancelSocketWait(th);
 		return true;
 	}
@@ -5072,36 +4541,47 @@ bool Devsman::WaitUdp(uint16 port, stduint inbox_id) {
 		Devsman::CancelSocketWait(th);
 		return true;
 	}
-	if (SocketInterrupted(th)) {
+	bool old_if = net_socket_wait_lock.Acquire();
+	auto* inbox = FindUdpInbox(port, inbox_id);
+	const bool exists = inbox != nullptr;
+	const bool ready = inbox && inbox->queue.getCount() != 0;
+	net_socket_wait_lock.Release(old_if);
+	if (ready || !exists || SocketInterrupted(th)) {
 		Devsman::CancelSocketWait(th);
 		th->Unblock(ThreadBlock::BlockReason::BR_RecvSock);
-		return false;
+		return ready;
 	}
 	Taskman::Schedule(true);
-	inbox = FindUdpInbox(port, inbox_id);
-	return inbox && inbox->IsReady() && inbox->count != 0;
+	return HasUdp(port, inbox_id);
 }
 
 bool Devsman::HasUdp(uint16 port, stduint inbox_id) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port, inbox_id);
-	return inbox && inbox->IsReady() && inbox->count != 0;
+	const bool ready = inbox && inbox->queue.getCount() != 0;
+	net_socket_wait_lock.Release(old_if);
+	return ready;
 }
 
 bool Devsman::HasUdpFrom(uint16 port, stduint inbox_id,
 	const uni::Network::IPv4Address& remote_ip, uint16 remote_port) {
+	bool ready = false;
+	bool old_if = net_socket_wait_lock.Acquire();
 	auto* inbox = FindUdpInbox(port, inbox_id);
-	if (!inbox || !inbox->IsReady() || !inbox->count) return false;
-	stduint index = inbox->head;
-	for0(i, inbox->count) {
-		const auto& context = inbox->entries[index].context;
-		if (context.source.address == remote_ip && context.source.port == remote_port) return true;
-		index = (index + 1) % NetUdpInboxDepth;
+	if (inbox) for0(i, inbox->queue.getCount()) {
+		const auto* datagram = inbox->queue.getDatagram(i);
+		if (datagram->source.address == remote_ip && datagram->source.port == remote_port) {
+			ready = true;
+			break;
+		}
 	}
-	return false;
+	net_socket_wait_lock.Release(old_if);
+	return ready;
 }
 
 int Devsman::ConsumeUdpError(uint16 local_port,
 	const uni::Network::IPv4Address& remote_ip, uint16 remote_port) {
+	bool old_if = net_socket_wait_lock.Acquire();
 	for0(i, NetUdpErrorCapacity) {
 		auto& entry = net_udp_errors[i];
 		if (!entry.valid) continue;
@@ -5109,13 +4589,16 @@ int Devsman::ConsumeUdpError(uint16 local_port,
 			!(entry.remote_ip == remote_ip)) continue;
 		const int error = entry.error;
 		entry = {};
+		net_socket_wait_lock.Release(old_if);
 		return error;
 	}
+	net_socket_wait_lock.Release(old_if);
 	return 0;
 }
 
 stdsint Devsman::SendUdp(const uni::Network::MacAddress& target_mac, const uni::Network::IPv4Address& target_ip,
 	uint16 source_port, uint16 destination_port, const void* payload, stduint length) {
+	NetIPv4Guard ipv4_guard;
 	if (!source_port || !destination_port) {
 		plogwarn("[Net] send udp invalid ports src=%u dst=%u",
 			(unsigned)source_port, (unsigned)destination_port);
@@ -5150,13 +4633,17 @@ stdsint Devsman::SendUdp(const uni::Network::MacAddress& target_mac, const uni::
 	if (udp.BuildPacket(packet, context) < 0) {
 		return -1;
 	}
-	const stdsint sent = SendIPv4PacketFrame(*dev, target_mac, packet);
-	if (sent > 0) net_stats.tx_udp++;
+	NetIPv4Route route{};
+	if (!ResolveIPv4Route(target_ip, route)) return -1;
+	if (!route.local && !route.broadcast)
+		net_ipv4.getNeighborCache().Learn(route.next_hop, target_mac, NetMilliseconds());
+	const stdsint sent = net_ipv4_interface.SendPacket(packet);
 	return sent > 0 ? stdsint(length) : sent;
 }
 
 stdsint Devsman::SendUdp(const uni::Network::IPv4Address& target_ip,
 	uint16 source_port, uint16 destination_port, const void* payload, stduint length) {
+	NetIPv4Guard ipv4_guard;
 	return SendUdp(uni::Network::IPv4Address{}, target_ip,
 		source_port, destination_port, payload, length);
 }
@@ -5164,6 +4651,7 @@ stdsint Devsman::SendUdp(const uni::Network::IPv4Address& target_ip,
 stdsint Devsman::SendUdp(const uni::Network::IPv4Address& source_ip,
 	const uni::Network::IPv4Address& target_ip,
 	uint16 source_port, uint16 destination_port, const void* payload, stduint length) {
+	NetIPv4Guard ipv4_guard;
 	if (!source_port || !destination_port || target_ip.isZero()) {
 		plogwarn("[Net] send udp invalid args src=%u dst=%u ip=%u.%u.%u.%u",
 			(unsigned)source_port, (unsigned)destination_port,
@@ -5183,42 +4671,9 @@ stdsint Devsman::SendUdp(const uni::Network::IPv4Address& source_ip,
 		return -1;
 	}
 	const auto effective_source = source_ip.isZero() ? route.source : source_ip;
-	uni::Network::MacAddress target_mac{};
-	if (route.local) {
-		const stdsint sent = SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
-			effective_source, target_ip, source_port, destination_port,
-			payload, length, net_ipv4_identification++);
-		return sent > 0 ? stdsint(length) : sent;
-	}
-	if (route.broadcast) {
-		const stdsint sent = SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
-			effective_source, target_ip, source_port, destination_port,
-			payload, length, net_ipv4_identification++);
-		return sent > 0 ? stdsint(length) : sent;
-	}
-	if (!LookupArpCache(route.next_hop, target_mac)) {
-		const stdsint pending_index = EnqueuePendingUdp(effective_source, target_ip, route.next_hop,
-			source_port, destination_port, payload, length);
-		if (pending_index < 0) {
-			plogwarn("[Net] send udp pending queue full/invalid len=%u", (unsigned)length);
-			return -1;
-		}
-		RequestNetTimerRefresh();
-		if (!ShouldSendPendingArpRequest(route.next_hop)) return stdsint(length);
-		if (SendArpRequest(*route.dev, net_buffers.udp_tx, route.next_hop)) {
-			MarkPendingArpRequest(route.next_hop);
-			return stdsint(length);
-		}
-		plogwarn("[Net] send udp arp request failed for %u.%u.%u.%u",
-			(unsigned)route.next_hop.octet[0], (unsigned)route.next_hop.octet[1],
-			(unsigned)route.next_hop.octet[2], (unsigned)route.next_hop.octet[3]);
-		ClearPendingUdp(stduint(pending_index));
-		return -1;
-	}
-	const stdsint sent = SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
+	return SendUdpDatagram(net_ipv4_interface, net_buffers.udp_tx,
 		effective_source, target_ip, source_port, destination_port,
 		payload, length, net_ipv4_identification++);
-	return sent > 0 ? stdsint(length) : sent;
 }
 
 bool Devsman::GetDefaultIPv4Route(void* route, stduint length) {
@@ -5235,7 +4690,7 @@ bool Devsman::GetDefaultIPv4Route(void* route, stduint length) {
 		output->gateway[i] = net_config.ipv4_gateway.octet[i];
 	}
 	output->flags = syscall_net_route_flag_gateway;
-	if (net_config.default_route_up && dev->getState() == uni::Network::LinkState::Up) {
+	if (net_config.default_route_up && dev->getLinkState() == uni::Network::LinkState::Up) {
 		output->flags |= syscall_net_route_flag_up;
 	}
 	output->link_index = uint16(index);
@@ -5243,12 +4698,14 @@ bool Devsman::GetDefaultIPv4Route(void* route, stduint length) {
 }
 
 bool Devsman::GetIPv4Interface(stduint index, void* iface, stduint length) {
+	NetIPv4Guard ipv4_guard;
 	if (!iface || length < sizeof(syscall_net_interface_ipv4_t)) return false;
 	auto* output = reinterpret_cast<syscall_net_interface_ipv4_t*>(iface);
 	return FillIPv4Interface(index, *output);
 }
 
 bool Devsman::ApplyIPv4Config(const void* config, stduint length) {
+		NetIPv4Guard ipv4_guard;
 	if (!config || length < sizeof(syscall_net_config_ipv4_t)) return false;
 	const auto& input = *reinterpret_cast<const syscall_net_config_ipv4_t*>(config);
 	if (!GetLinkDevice(input.interface_index)) return false;
@@ -5324,9 +4781,8 @@ bool Devsman::ApplyIPv4Config(const void* config, stduint length) {
 
 	if (!(old_address == address) || !(old_netmask == netmask) || !(old_gateway == gateway) ||
 		old_route_up != net_config.default_route_up) {
-		for0(i, NetArpCacheCapacity) net_arp_cache[i] = {};
-		net_arp_cache_next = 0;
-		for0(i, NetPendingUdpCapacity) ClearPendingUdp(i);
+		if (EnsurePublicIPv4()) net_ipv4.ApplyConfig(net_ipv4_snapshot);
+		RequestNetTimerRefresh();
 		for0(i, NetTcpConnectionCapacity) {
 			auto& connection = net_tcp_connections[i];
 			if (!connection.valid || !connection.tcp) continue;
@@ -5338,19 +4794,21 @@ bool Devsman::ApplyIPv4Config(const void* config, stduint length) {
 }
 
 stduint Devsman::IPv4ArpCacheCount() {
+		NetIPv4Guard ipv4_guard;
 	ExpireArpCache();
 	stduint count = 0;
-	for0(i, NetArpCacheCapacity) if (IsArpNeighborUsable(net_arp_cache[i])) count++;
+	for0(i, net_ipv4.getNeighborCache().getCapacity()) if (IsArpNeighborUsable(*net_ipv4.getNeighborCache().getEntry(i))) count++;
 	return count;
 }
 
 bool Devsman::GetIPv4ArpCacheEntry(stduint index, void* entry, stduint length) {
+		NetIPv4Guard ipv4_guard;
 	if (!entry || length < sizeof(syscall_net_arp_ipv4_t)) return false;
 	ExpireArpCache();
 	auto* output = reinterpret_cast<syscall_net_arp_ipv4_t*>(entry);
 	stduint ordinal = 0;
-	for0(i, NetArpCacheCapacity) {
-		const auto& cached = net_arp_cache[i];
+	for0(i, net_ipv4.getNeighborCache().getCapacity()) {
+		const auto& cached = *net_ipv4.getNeighborCache().getEntry(i);
 		if (!IsArpNeighborUsable(cached)) continue;
 		if (ordinal++ != index) continue;
 		*output = {};
@@ -5364,12 +4822,16 @@ bool Devsman::GetIPv4ArpCacheEntry(stduint index, void* entry, stduint length) {
 }
 
 stduint Devsman::UdpInboxCount() {
-	return net_udp_inbox_count;
+	bool old_if = net_socket_wait_lock.Acquire();
+	const stduint count = net_udp_inbox_count;
+	net_socket_wait_lock.Release(old_if);
+	return count;
 }
 
 bool Devsman::GetUdpInboxEntry(stduint index, void* entry, stduint length) {
 	if (!entry || length < sizeof(syscall_net_udp_inbox_t)) return false;
-	if (index >= net_udp_inbox_count) return false;
+	bool old_if = net_socket_wait_lock.Acquire();
+	if (index >= net_udp_inbox_count) { net_socket_wait_lock.Release(old_if); return false; }
 	const auto& inbox = net_udp_inboxes[index];
 	auto* output = reinterpret_cast<syscall_net_udp_inbox_t*>(entry);
 	*output = {};
@@ -5378,44 +4840,61 @@ bool Devsman::GetUdpInboxEntry(stduint index, void* entry, stduint length) {
 	output->flags = syscall_net_route_flag_up;
 	if (inbox.reuse_address) output->flags |= 0x0100u;
 	output->entry_index = uint16(index);
-	output->queued = uint16(inbox.count);
-	output->drops = uint16(inbox.drops);
+	output->queued = uint16(inbox.queue.getCount());
+	output->drops = uint16(inbox.queue.getDropCount());
 	output->waiters = uint16(inbox.read_waiter_count);
-	output->queue_capacity = uint16(NetUdpInboxDepth);
+	output->queue_capacity = uint16(inbox.queue.getCapacity());
 	output->waiter_capacity = uint16(NetUdpInboxWaiterCapacity);
-	output->payload_capacity = uint16(NetUdpInboxPayloadSize);
+	output->payload_capacity = uint16(inbox.queue.getPayloadCapacity());
 	output->inbox_id = inbox.id;
+	net_socket_wait_lock.Release(old_if);
 	return true;
 }
 
 stduint Devsman::PendingUdpCount() {
-	ExpirePendingUdp();
+	NetIPv4Guard ipv4_guard;
 	stduint count = 0;
-	for0(i, NetPendingUdpCapacity) if (net_pending_udp[i].valid) count++;
+	for0(i, net_ipv4.getPendingCount()) {
+		const auto* packet = net_ipv4.getPendingPacket(i);
+		if (packet && packet->protocol == uint8(uni::Network::IPv4Protocol::UDP)) ++count;
+	}
 	return count;
 }
 
 bool Devsman::GetPendingUdpEntry(stduint index, void* entry, stduint length) {
+	NetIPv4Guard ipv4_guard;
 	if (!entry || length < sizeof(syscall_net_pending_udp_t)) return false;
-	ExpirePendingUdp();
-	auto* output = reinterpret_cast<syscall_net_pending_udp_t*>(entry);
+	auto* output = (syscall_net_pending_udp_t*)entry;
 	stduint ordinal = 0;
-	for0(i, NetPendingUdpCapacity) {
-		const auto& pending = net_pending_udp[i];
-		if (!pending.valid) continue;
-		if (ordinal++ != index) continue;
+	for0(i, net_ipv4.getPendingCount()) {
+		uint64 queued_ms = 0;
+		const auto* packet = net_ipv4.getPendingPacket(i, &queued_ms);
+		if (!packet || packet->protocol != uint8(uni::Network::IPv4Protocol::UDP) ||
+			packet->payload_length < uni::Network::UDPHeaderLength || ordinal++ != index) continue;
+		uni::Network::IPv4Address source{}, target{};
+		uni::Network::NetworkReadIPv4Address(packet->source, source);
+		uni::Network::NetworkReadIPv4Address(packet->destination, target);
+		uni::Network::IPv4Route route{};
+		if (!net_ipv4.ResolveRoute(target, route)) return false;
 		*output = {};
 		for0(j, uni::Network::IPv4AddressLength) {
-			output->source_address[j] = pending.source_ip.octet[j];
-			output->target_address[j] = pending.target_ip.octet[j];
-			output->next_hop[j] = pending.next_hop.octet[j];
+			output->source_address[j] = source.octet[j];
+			output->target_address[j] = target.octet[j];
+			output->next_hop[j] = route.next_hop.octet[j];
 		}
-		output->source_port = pending.source_port;
-		output->destination_port = pending.destination_port;
+		const auto* udp = (const uni::Network::UDPHeader*)packet->payload;
+		output->source_port = uni::Network::EthernetRead16(udp->source_port);
+		output->destination_port = uni::Network::EthernetRead16(udp->destination_port);
 		output->entry_index = uint16(index);
-		output->payload_length = uint16(pending.payload_length);
-		output->arp_requests = uint16(pending.arp_request_count);
-		output->age_ticks = uint16(tick - pending.queued_tick);
+		output->payload_length = uint16(packet->payload_length - uni::Network::UDPHeaderLength);
+		for0(j, net_ipv4.getNeighborCache().getCapacity()) {
+			const auto* neighbor = net_ipv4.getNeighborCache().getEntry(j);
+			if (neighbor->valid && neighbor->protocol == route.next_hop)
+				output->arp_requests = uint16(neighbor->request_count);
+		}
+		const uint64 age_ticks = (NetMilliseconds() - queued_ms) * Systime::GetTickFrequency() /
+			NET_MILLISECONDS_PER_SECOND;
+		output->age_ticks = uint16(age_ticks > 0xFFFFU ? 0xFFFFU : age_ticks);
 		return true;
 	}
 	return false;
@@ -5600,6 +5079,7 @@ stduint Devsman::TcpConnectionCount() {
 }
 
 bool Devsman::GetTcpConnectionEntry(stduint index, void* entry, stduint length) {
+		NetIPv4Guard ipv4_guard;
 	if (!entry || length < sizeof(syscall_net_tcp_connection_t)) return false;
 	auto* output = reinterpret_cast<syscall_net_tcp_connection_t*>(entry);
 	stduint ordinal = 0;
@@ -5653,18 +5133,20 @@ bool Devsman::GetTcpConnectionEntry(stduint index, void* entry, stduint length) 
 		if (connection.keepalive_timeout) output->flags |= 0x4000u;
 		if (connection.tx_shutdown) output->flags |= 0x8000u;
 		output->entry_index = uint16(index);
-		output->rx_bytes = uint16(connection.rx_count);
-		output->tx_pending = uint16(connection.tx_count);
-		output->tx_retry_count = connection.tx_count ?
-			uint16(connection.tx_pending[connection.tx_head].retry_count) : 0;
+		output->rx_bytes = uint16((connection.tcp ? connection.tcp->getReceiveSize() : 0));
+		output->tx_pending = uint16(connection.tcp->getTransmitCount());
+		output->tx_retry_count = connection.tcp->getTransmitCount() ?
+			uint16((*connection.tcp->getTransmitRecord(connection.tcp->getTransmitHead())).retry_count) : 0;
 		output->local_mss = connection.local_mss;
 		output->peer_mss = connection.peer_mss;
 		output->send_mss = uint16(NetTcpSendMss(connection));
 		output->rx_window = TcpReceiveWindow(connection);
 		output->peer_window = connection.peer_window;
-		output->rx_duplicate = connection.rx_duplicate;
-		output->rx_out_of_order = connection.rx_out_of_order;
-		output->rx_window_full = connection.rx_window_full;
+		uni::Network::TCPReceiveStatistics receive_statistics{};
+		connection.tcp->getReceiveStatistics(receive_statistics);
+		output->rx_duplicate = uint16(receive_statistics.duplicate_segments);
+		output->rx_out_of_order = uint16(receive_statistics.out_of_order_segments);
+		output->rx_window_full = uint16(receive_statistics.window_full);
 		output->tx_retransmit = connection.tx_retransmit;
 		if (connection.close_phase == NetTcpClosePhase::TimeWait) {
 			const stduint age = tick - connection.time_wait_tick;
@@ -5780,15 +5262,18 @@ void Devsman::RecordSocketError(NetSocketErrorSource source) {
 }
 
 bool Devsman::RenewDhcp() {
-	if (!StartDhcpDiscovery()) return false;
-	const bool sent = SendDhcpDiscover();
-	RequestNetTimerRefresh();
-	return sent;
+	NetIPv4Guard ipv4_guard;
+	return StartDhcpDiscovery();
 }
 
 bool Devsman::ReleaseDhcp() {
-	(void)SendDhcpRelease();
-	ApplyStaticIPv4Config();
+	NetIPv4Guard ipv4_guard;
+	net_dhcp.enabled = false;
+	const bool releasing = net_dhcp.client && net_dhcp.client->Release(NetMilliseconds());
+	if (!releasing) {
+		ApplyStaticIPv4Config();
+		if (EnsurePublicIPv4()) net_ipv4.ApplyConfig(net_ipv4_snapshot);
+	}
 	RequestNetTimerRefresh();
 	return true;
 }

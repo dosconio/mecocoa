@@ -11,6 +11,8 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <errno.h>
+#include <cpp/System/Network/Layer/Application/HTTP.hpp>
 
 static void PrintUsage() {
 	printf("usage: testtcp [--reuse] [--nonblock] [--poll-accept] [--backlog n] [--accept-delay ms] [--accept-timeout ms] [--keepalive idle interval count] [--once] [--count n] [--sockopt] [--bind-ip ipv4] --listen [port]\n\r");
@@ -53,6 +55,7 @@ static void PrintUsage() {
 	printf("  dns:    testtcp example.com 80 hello\n\r");
 	printf("  http:   testtcp --http example.com 80\n\r");
 	printf("  path:   testtcp --http --http-path / example.com 80\n\r");
+	printf("  head:   testtcp --http-head --http-path / example.com 80\n\r");
 	printf("  repeat: testtcp --repeat 3 10.0.2.1 7777 hello\n\r");
 	printf("  rounds: testtcp --listen 80 --rounds 3\n\r");
 	printf("  hold:   testtcp --hold 5000 10.0.2.1 7777 hello\n\r");
@@ -173,18 +176,131 @@ static int OpenTcpClientSocket(bool nonblock, bool show_sockopt, int receive_tim
 	return fd;
 }
 
-static char* BuildHttpRequest(const char* host, const char* path) {
-	if (!host) return nullptr;
-	if (!path || !path[0]) path = "/";
-	const stduint length = strlen("GET ") + strlen(path) + strlen(" HTTP/1.0\r\nHost: ") +
-		strlen(host) + strlen("\r\nConnection: close\r\n\r\n");
-	char* request = (char*)malloc(length + 1);
-	if (!request) return nullptr;
-	if (!mcca_net_http_build_get(request, length + 1, host, path)) {
-		free(request);
-		return nullptr;
+
+#define TESTTCP_HTTP_POLL_MS 1U
+#define TESTTCP_HTTP_MILLISECONDS_UNIT 1U
+
+namespace {
+	// User malloc_align takes a byte alignment; Malloc's interface takes its exponent.
+	class HTTPHeap : public uni::trait::Malloc {
+	public:
+		void* allocate(stduint size, stduint alignment = 0, stduint boundary = 0) override {
+			if (boundary || alignment >= sizeof(stduint) * 8) return nullptr;
+			return malloc_align(size, stduint(1) << alignment);
+		}
+		bool deallocate(void* pointer, stduint size = 0) override { (void)size; free(pointer); return true; }
+	};
+	// Borrow an already connected descriptor; socket lifetime and close remain with testtcp.
+	class HTTPSocketTransport : public uni::Network::TransportInterface {
+		int fd_;
+		stduint read_limit_, write_limit_;
+		static stdsint Error() {
+			using uni::Network::TransportError;
+			if (errno == EAGAIN || errno == EINTR) return stdsint(TransportError::WouldBlock);
+			if (errno == ETIMEDOUT) return stdsint(TransportError::TimedOut);
+			if (errno == ECONNRESET) return stdsint(TransportError::ConnectionReset);
+			return stdsint(TransportError::Failure);
+		}
+	public:
+		bool eof = false;
+		HTTPSocketTransport(int fd, stduint reads, stduint writes) : fd_(fd), read_limit_(reads), write_limit_(writes) {}
+		uni::Network::TransportProtocol getProtocol() const override { return uni::Network::TransportProtocol::TCP; }
+		uni::Network::NetworkInterface* getNetwork() const override { return nullptr; }
+		stdsint Bind(const uni::Network::TransportEndpoint&) override { return stdsint(uni::Network::TransportError::NotSupported); }
+		stdsint Connect(const uni::Network::TransportEndpoint&) override { return stdsint(uni::Network::TransportError::NotSupported); }
+		stdsint Listen(stduint) override { return stdsint(uni::Network::TransportError::NotSupported); }
+		stdsint Accept(uni::Network::TransportConnectionContext&) override { return stdsint(uni::Network::TransportError::NotSupported); }
+		stdsint Control(stduint, void*) override { return stdsint(uni::Network::TransportError::NotSupported); }
+		stdsint Send(const uni::Network::TransportPayloadContext& data) override {
+			const stdsint count = write(fd_, data.payload, minof(data.payload_length, write_limit_));
+			return count < 0 ? Error() : count;
+		}
+		stdsint Receive(uni::Network::TransportMutablePayloadContext& data) override {
+			data.payload_length = 0;
+			if (!data.capacity) return 0;
+			const stdsint count = read(fd_, data.payload, minof(data.capacity, read_limit_));
+			if (count < 0) return Error();
+			data.payload_length = stduint(count); if (!count) eof = true;
+			return count;
+		}
+	};
+}
+
+// TIME unit 1 is the existing monotonic millisecond syscall; extend native-word wrap without inventing elapsed time.
+template<class AfterSend>
+static bool RunHTTPClient(int fd, const char* host, uint16 port, const char* path, bool head, int read_size, int write_size,
+	int receive_timeout, int send_timeout, AfterSend after_send, bool& saw_eof) {
+	using namespace uni::Network;
+	const int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
+	HTTPHeap heap;
+	HTTPSocketTransport transport(fd, stduint(read_size), stduint(write_size));
+	HTTPObject http;
+	char* buffer = (char*)heap.allocate(stduint(read_size) + 1, NETWORK_HTTP_BUFFER_ALIGNMENT_SHIFT);
+	auto finish = [&](bool result) { heap.deallocate(buffer); return fcntl(fd, F_SETFL, flags) < 0 ? false : result; };
+	if (!buffer) return finish(false);
+	HTTPConfig_t config{}; config.role = HTTPRole::Client;
+	if (receive_timeout > 0) {
+		config.header_timeout_ms = uint64(receive_timeout);
+		config.response_timeout_ms = uint64(receive_timeout) + uint64(send_timeout > 0 ? send_timeout : 0);
 	}
-	return request;
+	if (send_timeout > 0 && config.response_timeout_ms < uint64(send_timeout)) config.response_timeout_ms = uint64(send_timeout);
+	if (!http.Initialize(transport, heap, config)) {
+		printf("testtcp: HTTP initialization failed\n\r"); return finish(false);
+	}
+	HTTPRequestConfig_t request{}; request.host = host; request.path = path;
+	request.method = head ? HTTPMethod::HEAD : HTTPMethod::GET;
+	char* authority = nullptr;
+	if (port != 80) {
+		const stduint length = strlen(host);
+		if (length > ~stduint(0) - 7) return finish(false);
+		authority = (char*)heap.allocate(length + 7, NETWORK_HTTP_BUFFER_ALIGNMENT_SHIFT);
+		if (!authority) return finish(false);
+		const int count = snprintf(authority, length + 7, "%s:%u", host, unsigned(port));
+		if (count < 0 || stduint(count) >= length + 7) { heap.deallocate(authority); return finish(false); }
+		request.host = authority;
+	}
+	const bool begun = http.BeginRequest(request);
+	if (authority) heap.deallocate(authority);
+	if (!begun) {
+		printf("testtcp: HTTP request rejected, error=%d\n\r", (int)http.getError()); return finish(false);
+	}
+	bool notified = false, printed = false;
+	stduint total = 0;
+	stduint previous = syscall(syscall_t::TIME, TESTTCP_HTTP_MILLISECONDS_UNIT, 0, 0);
+	uint64 elapsed_ms = 0;
+	while (http.getState() != HTTPState::Complete && http.getState() != HTTPState::Failed) {
+		const stduint current = syscall(syscall_t::TIME, TESTTCP_HTTP_MILLISECONDS_UNIT, 0, 0);
+		elapsed_ms += stduint(current - previous); previous = current;
+		http.Poll(elapsed_ms);
+		if (!notified && http.getState() != HTTPState::SendingRequest && http.getState() != HTTPState::Failed) {
+			notified = true;
+			if (!after_send()) return finish(false);
+		}
+		const auto* response = http.getResponse();
+		if (response && !printed) {
+			printed = true;
+			printf("testtcp: http code=%u header=%u\n\r", (unsigned)response->status.status_code, (unsigned)response->header.header_length);
+			if (response->has_content_length) printf("testtcp: http content-length=%u\n\r", (unsigned)response->content_length);
+		}
+		uni::Network::ApplicationMutablePayloadContext body{};
+		body.payload = buffer; body.capacity = stduint(read_size);
+		const stdsint received = http.Receive(body);
+		if (received > 0) {
+			buffer[received] = 0; total += stduint(received);
+			printf("testtcp: recv %d body bytes: %s\n\r", (int)received, buffer);
+		} else if (received < 0 && received != stdsint(TransportError::WouldBlock)) {
+			printf("testtcp: http error=%d\n\r", (int)received); return finish(false);
+		}
+		if (http.getState() != HTTPState::Complete && http.getState() != HTTPState::Failed)
+			poll(nullptr, 0, TESTTCP_HTTP_POLL_MS);
+	}
+	saw_eof = transport.eof;
+	if (http.getState() == HTTPState::Failed) {
+		printf("testtcp: http error=%d\n\r", (int)http.getError()); return finish(false);
+	}
+	printf("testtcp: http body=%u complete\n\r", (unsigned)total);
+	return finish(true);
 }
 
 static stduint CollectAddrinfoIPv4(const char* host, uint16 port, struct in_addr* addresses, stduint capacity) {
@@ -288,7 +404,7 @@ int main(int argc, char** argv) {
 	bool send_after_shutdown = false;
 	bool write_after_eof = false;
 	bool zero_io = false;
-	bool http_mode = false;
+	bool http_mode = false, http_head = false;
 	bool resolve_only = false;
 	bool resolve_twice = false;
 	bool gai_mode = false;
@@ -548,6 +664,9 @@ int main(int argc, char** argv) {
 			zero_io = true;
 			continue;
 		}
+		if (StrCompare(argv[i], "--http-head") == 0) {
+			http_mode = true; http_head = true; continue;
+		}
 		if (StrCompare(argv[i], "--http") == 0) {
 			http_mode = true;
 			continue;
@@ -707,7 +826,6 @@ int main(int argc, char** argv) {
 		struct in_addr target_address{};
 		uint16 target_port = 0;
 		char* fill_payload = nullptr;
-		char* http_payload = nullptr;
 		const char* payload = fill_length || http_mode ? nullptr : positional[2];
 		if (!mcca_net_parse_port(positional[1], &target_port)) {
 			PrintUsage();
@@ -753,14 +871,11 @@ int main(int argc, char** argv) {
 			fill_payload[fill_length] = 0;
 			payload = fill_payload;
 		}
-		if (http_mode) {
-			http_payload = BuildHttpRequest(positional[0], http_path);
-			if (!http_payload) {
-				printf("testtcp: http request alloc failed\n\r");
-				if (fill_payload) free(fill_payload);
-				return 1;
-			}
-			payload = http_payload;
+
+		if (http_mode && burst_count != 1) {
+			printf("testtcp: HTTP uses --repeat for separate connections; --burst is a raw TCP test\n\r");
+			if (fill_payload) free(fill_payload);
+			return 1;
 		}
 		for (int repeat = 0; repeat < repeat_count; repeat++) {
 			if (repeat_count > 1) printf("testtcp: repeat %d/%d\n\r", repeat + 1, repeat_count);
@@ -773,7 +888,6 @@ int main(int argc, char** argv) {
 					bind_ip_set, bind_ip, keepalive_idle, keepalive_interval, keepalive_count);
 				if (fd < 0) {
 					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
 					return 1;
 				}
 				struct sockaddr_in target{};
@@ -815,7 +929,6 @@ int main(int argc, char** argv) {
 						if (sockerr_twice) PrintSocketError(fd, "connect-error-again");
 						close(fd);
 						if (fill_payload) free(fill_payload);
-						if (http_payload) free(http_payload);
 						return 1;
 					}
 					printf("testtcp: connect pending\n\r");
@@ -830,7 +943,6 @@ int main(int argc, char** argv) {
 					close(fd);
 				}
 				if (fill_payload) free(fill_payload);
-				if (http_payload) free(http_payload);
 				return 1;
 			}
 			if (nonblock_connect || poll_connect) {
@@ -845,7 +957,6 @@ int main(int argc, char** argv) {
 				if (ready <= 0 || !(connect_pfd.revents & POLLOUT)) {
 					close(fd);
 					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
 					return 1;
 				}
 			}
@@ -859,178 +970,143 @@ int main(int argc, char** argv) {
 				printf("testtcp: zero-write=%d zero-read=%d\n\r",
 					(int)zero_write, (int)zero_read);
 			}
-			const size_t payload_length = strlen(payload);
-			stduint sent_total = 0;
-			for (int burst = 0; burst < burst_count; burst++) {
-				if (burst_count > 1) printf("testtcp: burst %d/%d\n\r", burst + 1, burst_count);
-				stduint payload_sent = 0;
-				while (payload_sent < payload_length) {
-					const stduint remaining = payload_length - payload_sent;
-					const stduint chunk = remaining < stduint(write_size) ? remaining : stduint(write_size);
-					const stdsint sent = write(fd, payload + payload_sent, chunk);
-					if (sent < 0) {
-						printf("testtcp: send failed errno=%d %s\n\r",
-							errno, mcca_net_socket_error_name(errno));
+			bool saw_eof = false;
+			if (http_mode) {
+				auto after_send = [&]() -> bool {
+					if (shutdown_both) {
+						if (shutdown(fd, SHUT_RDWR) < 0) {
+							printf("testtcp: shutdown both failed\n\r");
+							return false;
+						}
+						printf("testtcp: shutdown both\n\r");
+					}
+					else if (shutdown_write) {
+						if (shutdown(fd, SHUT_WR) < 0) {
+							printf("testtcp: shutdown write failed\n\r");
+							return false;
+						}
+						printf("testtcp: shutdown write\n\r");
+					}
+					if (send_after_shutdown) {
+						const stdsint sent = write(fd, "X", 1);
+						printf("testtcp: send-after-shutdown=%d\n\r", (int)sent);
+						if (show_sockopt) PrintSocketOptions(fd);
+						if (sockerr_twice) PrintSocketOptions(fd);
+					}
+					if (shutdown_read && !shutdown_both) {
+						if (shutdown(fd, SHUT_RD) < 0) {
+							printf("testtcp: shutdown read failed\n\r");
+							return false;
+						}
+						printf("testtcp: shutdown read\n\r");
+					}
+					return true;
+				};
+				if (!RunHTTPClient(fd, positional[0], target_port, http_path, http_head, read_size, write_size,
+					receive_timeout, send_timeout, after_send, saw_eof)) {
+					close(fd);
+					if (fill_payload) free(fill_payload);
+					return 1;
+				}
+			} else {
+				const size_t payload_length = strlen(payload);
+				stduint sent_total = 0;
+				for (int burst = 0; burst < burst_count; burst++) {
+					if (burst_count > 1) printf("testtcp: burst %d/%d\n\r", burst + 1, burst_count);
+					stduint payload_sent = 0;
+					while (payload_sent < payload_length) {
+						const stduint remaining = payload_length - payload_sent;
+						const stduint chunk = remaining < stduint(write_size) ? remaining : stduint(write_size);
+						const stdsint sent = write(fd, payload + payload_sent, chunk);
+						if (sent < 0) {
+							printf("testtcp: send failed errno=%d %s\n\r",
+								errno, mcca_net_socket_error_name(errno));
+							close(fd);
+							if (fill_payload) free(fill_payload);
+							return 1;
+						}
+						printf("testtcp: sent %d bytes\n\r", (int)sent);
+						if (!sent) break;
+						payload_sent += stduint(sent);
+						sent_total += stduint(sent);
+					}
+				}
+				if (shutdown_both) {
+					if (shutdown(fd, SHUT_RDWR) < 0) {
+						printf("testtcp: shutdown both failed\n\r");
 						close(fd);
 						if (fill_payload) free(fill_payload);
-						if (http_payload) free(http_payload);
 						return 1;
 					}
-					printf("testtcp: sent %d bytes\n\r", (int)sent);
-					if (!sent) break;
-					payload_sent += stduint(sent);
-					sent_total += stduint(sent);
+					printf("testtcp: shutdown both\n\r");
 				}
-			}
-			if (shutdown_both) {
-				if (shutdown(fd, SHUT_RDWR) < 0) {
-					printf("testtcp: shutdown both failed\n\r");
-					close(fd);
-					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
-					return 1;
-				}
-				printf("testtcp: shutdown both\n\r");
-			}
-			else if (shutdown_write) {
-				if (shutdown(fd, SHUT_WR) < 0) {
-					printf("testtcp: shutdown write failed\n\r");
-					close(fd);
-					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
-					return 1;
-				}
-				printf("testtcp: shutdown write\n\r");
-			}
-			if (send_after_shutdown) {
-				const stdsint sent = write(fd, "X", 1);
-				printf("testtcp: send-after-shutdown=%d\n\r", (int)sent);
-				if (show_sockopt) PrintSocketOptions(fd);
-				if (sockerr_twice) PrintSocketOptions(fd);
-			}
-			if (shutdown_read && !shutdown_both) {
-				if (shutdown(fd, SHUT_RD) < 0) {
-					printf("testtcp: shutdown read failed\n\r");
-					close(fd);
-					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
-					return 1;
-				}
-				printf("testtcp: shutdown read\n\r");
-			}
-			char buffer[513] = {};
-			char http_response[2048] = {};
-			stduint http_response_length = 0;
-			stduint http_complete_body_length = 0;
-			stduint received_total = 0;
-			char http_status[80] = {};
-			int http_status_code = 0;
-			bool http_status_ready = false;
-			bool http_header_ready = false;
-			bool saw_eof = false;
-			stduint http_header_length = 0;
-			bool http_content_length_ready = false;
-			stduint http_content_length = 0;
-			bool http_content_type_ready = false;
-			char http_content_type[80] = {};
-			while (http_mode || received_total < sent_total) {
-				struct pollfd read_pfd{};
-				read_pfd.fd = fd;
-				read_pfd.events = POLLIN;
-				const int read_ready = receive_timeout > 0 ? 1 : poll(&read_pfd, 1, 2500);
-				if (receive_timeout > 0) read_pfd.revents = POLLIN;
-				if (read_ready < 0) {
-					printf("testtcp: poll failed\n\r");
-					close(fd);
-					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
-					return 1;
-				}
-				if (read_ready == 0 || !(read_pfd.revents & POLLIN)) {
-					if (read_ready > 0) {
-						printf("testtcp: recv poll revents=%[16H]\n\r", (stduint)read_pfd.revents);
-						PrintSocketError(fd, "recv-error");
+				else if (shutdown_write) {
+					if (shutdown(fd, SHUT_WR) < 0) {
+						printf("testtcp: shutdown write failed\n\r");
+						close(fd);
+						if (fill_payload) free(fill_payload);
+						return 1;
 					}
-					if (!http_mode) printf("testtcp: no data received\n\r");
-					break;
+					printf("testtcp: shutdown write\n\r");
 				}
-				const stdsint received = read(fd, buffer, read_size);
-				if (received < 0) {
-					printf("testtcp: recv failed errno=%d %s\n\r",
-						errno, mcca_net_socket_error_name(errno));
-					PrintSocketError(fd, "recv-error");
-					close(fd);
-					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
-					return 1;
+				if (send_after_shutdown) {
+					const stdsint sent = write(fd, "X", 1);
+					printf("testtcp: send-after-shutdown=%d\n\r", (int)sent);
+					if (show_sockopt) PrintSocketOptions(fd);
+					if (sockerr_twice) PrintSocketOptions(fd);
 				}
-				if (!received) {
-					printf("testtcp: eof\n\r");
-					saw_eof = true;
-					break;
-				}
-				buffer[received] = 0;
-				if (http_mode && http_response_length < sizeof(http_response)) {
-					stduint copy = stduint(received);
-					if (copy > sizeof(http_response) - http_response_length) {
-						copy = sizeof(http_response) - http_response_length;
+				if (shutdown_read && !shutdown_both) {
+					if (shutdown(fd, SHUT_RD) < 0) {
+						printf("testtcp: shutdown read failed\n\r");
+						close(fd);
+						if (fill_payload) free(fill_payload);
+						return 1;
 					}
-					for0(i, copy) http_response[http_response_length + i] = buffer[i];
-					http_response_length += copy;
+					printf("testtcp: shutdown read\n\r");
 				}
-				if (http_mode && !http_status_ready) {
-					stduint line_length = 0;
-					while (line_length < stduint(received) && line_length + 1 < sizeof(http_status) &&
-						buffer[line_length] != '\r' && buffer[line_length] != '\n') {
-						http_status[line_length] = buffer[line_length];
-						line_length++;
+				char buffer[513] = {};
+				stduint received_total = 0;
+				while (received_total < sent_total) {
+					struct pollfd read_pfd{};
+					read_pfd.fd = fd;
+					read_pfd.events = POLLIN;
+					const int read_ready = receive_timeout > 0 ? 1 : poll(&read_pfd, 1, 2500);
+					if (receive_timeout > 0) read_pfd.revents = POLLIN;
+					if (read_ready < 0) {
+						printf("testtcp: poll failed\n\r");
+						close(fd);
+						if (fill_payload) free(fill_payload);
+						return 1;
 					}
-					http_status[line_length] = 0;
-					http_status_ready = line_length != 0;
-					const char* header_value = nullptr;
-					stduint header_value_length = 0;
-					if (mcca_net_http_parse_response(buffer, stduint(received), &http_status_code,
-						&http_header_length, &http_content_length, &header_value, &header_value_length)) {
-						http_header_ready = http_header_length != 0;
-						http_content_length_ready = http_content_length != 0;
-					}
-					if (header_value && header_value_length) {
-						if (header_value_length >= sizeof(http_content_type)) {
-							header_value_length = sizeof(http_content_type) - 1;
+					if (read_ready == 0 || !(read_pfd.revents & POLLIN)) {
+						if (read_ready > 0) {
+							printf("testtcp: recv poll revents=%[16H]\n\r", (stduint)read_pfd.revents);
+							PrintSocketError(fd, "recv-error");
 						}
-						for0(i, header_value_length) http_content_type[i] = header_value[i];
-						http_content_type[header_value_length] = 0;
-						http_content_type_ready = true;
-					}
-				}
-				printf("testtcp: recv %d bytes: %s\n\r", (int)received, buffer);
-				received_total += stduint(received);
-				if (http_mode) {
-					const char* body = nullptr;
-					stduint body_length = 0;
-					if (mcca_net_http_complete_body(http_response, http_response_length, &body, &body_length)) {
-						http_complete_body_length = body_length;
+						printf("testtcp: no data received\n\r");
 						break;
 					}
+					const stdsint received = read(fd, buffer, read_size);
+					if (received < 0) {
+						printf("testtcp: recv failed errno=%d %s\n\r",
+							errno, mcca_net_socket_error_name(errno));
+						PrintSocketError(fd, "recv-error");
+						close(fd);
+						if (fill_payload) free(fill_payload);
+						return 1;
+					}
+					if (!received) {
+						printf("testtcp: eof\n\r");
+						saw_eof = true;
+						break;
+					}
+					buffer[received] = 0;
+
+					printf("testtcp: recv %d bytes: %s\n\r", (int)received, buffer);
+					received_total += stduint(received);
+
 				}
-			}
-			if (http_mode) {
-				if (http_status_ready) printf("testtcp: http status: %s\n\r", http_status);
-				if (http_status_code) printf("testtcp: http code=%d\n\r", http_status_code);
-				if (http_header_ready) {
-					printf("testtcp: http header=%u body-offset=%u\n\r",
-						(unsigned)http_header_length, (unsigned)http_header_length);
-				}
-				if (http_content_length_ready) {
-					printf("testtcp: http content-length=%u\n\r", (unsigned)http_content_length);
-				}
-				if (http_complete_body_length) {
-					printf("testtcp: http body=%u\n\r", (unsigned)http_complete_body_length);
-				}
-				if (http_content_type_ready) {
-					printf("testtcp: http content-type=%s\n\r", http_content_type);
-				}
-				printf("testtcp: http bytes=%u\n\r", (unsigned)received_total);
+
 			}
 			if (poll_after_recv) {
 				struct pollfd pfd{};
@@ -1041,7 +1117,6 @@ int main(int argc, char** argv) {
 					printf("testtcp: poll-after-recv failed\n\r");
 					close(fd);
 					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
 					return 1;
 				}
 				printf("testtcp: poll-after-recv=%d revents=%[16H]\n\r",
@@ -1065,7 +1140,6 @@ int main(int argc, char** argv) {
 					printf("testtcp: select-after-recv failed\n\r");
 					close(fd);
 					if (fill_payload) free(fill_payload);
-					if (http_payload) free(http_payload);
 					return 1;
 				}
 				printf("testtcp: select-after-recv=%d read=%d write=%d except=%d\n\r",
@@ -1091,13 +1165,11 @@ int main(int argc, char** argv) {
 			if (close(fd) < 0) {
 				printf("testtcp: close failed\n\r");
 				if (fill_payload) free(fill_payload);
-				if (http_payload) free(http_payload);
 				return 1;
 			}
 			printf("testtcp: closed\n\r");
 		}
 		if (fill_payload) free(fill_payload);
-		if (http_payload) free(http_payload);
 		return 0;
 	}
 

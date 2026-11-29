@@ -993,6 +993,7 @@ public: // Network
 		const uni::Network::IPv4Address& remote_ip, uint16 remote_port);
 	static int ConsumeUdpError(uint16 local_port,
 		const uni::Network::IPv4Address& remote_ip, uint16 remote_port);
+	// Byte count including empty datagrams; TransportError::WouldBlock means no data.
 	static stdsint ReceiveUdp(uint16 port, uni::Network::UDPDatagramContext& context, void* payload, stduint capacity);
 	static stdsint ReceiveUdp(uint16 port, stduint inbox_id,
 		uni::Network::UDPDatagramContext& context, void* payload, stduint capacity);
