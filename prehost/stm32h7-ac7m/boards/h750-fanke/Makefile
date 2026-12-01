@@ -99,7 +99,8 @@ CPP_SOURCES := \
 ASM_SOURCES := stm32h750.gcc.S stm32h750.startup.gcc.S
 CPP_OBJECTS := $(foreach src,$(CPP_SOURCES),$(BUILD_DIR)/$(dir $(src))_x_$(notdir $(src:.cpp=.o)))
 ASM_OBJECTS := $(addprefix $(BUILD_DIR)/board/,$(ASM_SOURCES:.S=.o))
-OBJECTS := $(CPP_OBJECTS) $(ASM_OBJECTS)
+BOARD_OBJECT := $(BUILD_DIR)/unisym/_cx_STM32H7.o
+OBJECTS := $(CPP_OBJECTS) $(ASM_OBJECTS) $(BOARD_OBJECT)
 DEPS := $(OBJECTS:.o=.d)
 
 .PHONY: build clean
@@ -140,6 +141,12 @@ $(BUILD_DIR)/board/%.o: %.S $(H750_MAKEFILE)
 	@mkdir -p $(dir $@)
 	@echo "AS $<"
 	@$(CC) $(CPPFLAGS) $(ASFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
+
+$(BOARD_OBJECT): $(ulibpath)/cpp/MCU/STM32H7.cpp $(H7_MAKEFILE)
+	@mkdir -p $(dir $@)
+	@echo "CX $<"
+	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
+
 
 clean:
 	rm -f $(OBJECTS) $(DEPS) $(ELF) $(BIN) $(HEX) $(MAP)

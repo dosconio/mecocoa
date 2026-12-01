@@ -107,6 +107,7 @@ CPP_SOURCES := \
 	devdriv/usb/usb_storage.cpp \
 	devdriv/bus/bus-gpio.cpp \
 	devdriv/mem/fmc-sdram.cpp \
+	depends/cotlabx.cpp \
 	depends/desktop.cpp \
 	depends/freetype.cpp \
 	devdriv/video/video-classic.cpp \
@@ -115,7 +116,7 @@ CPP_SOURCES := \
 ASM_SOURCES := stm32h743.gcc.S stm32h743.startup.gcc.S
 CPP_OBJECTS := $(foreach src,$(CPP_SOURCES),$(BUILD_DIR)/$(dir $(src))_x_$(notdir $(src:.cpp=.o)))
 ASM_OBJECTS := $(addprefix $(BUILD_DIR)/board/,$(ASM_SOURCES:.S=.o))
-VIDEO_OBJECT := $(BUILD_DIR)/unisym/_cx_Video-VideoConsole2.o
+VIDEO_OBJECT := $(BUILD_DIR)/unisym/_cx_STM32H7.o
 OBJECTS := $(CPP_OBJECTS) $(ASM_OBJECTS) $(VIDEO_OBJECT)
 DEPS := $(OBJECTS:.o=.d)
 
@@ -160,7 +161,7 @@ $(BUILD_DIR)/board/%.o: %.S $(H7_MAKEFILE)
 	@echo "AS $<"
 	@$(CC) $(CPPFLAGS) $(ASFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
-$(VIDEO_OBJECT): $(ulibpath)/cpp/Device/Video-VideoConsole2.cpp $(H7_MAKEFILE)
+$(VIDEO_OBJECT): $(ulibpath)/cpp/MCU/STM32H7.cpp $(H7_MAKEFILE)
 	@mkdir -p $(dir $@)
 	@echo "CX $<"
 	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@

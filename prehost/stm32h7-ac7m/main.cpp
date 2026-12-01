@@ -1,6 +1,7 @@
 #include "../../include/mecocoa.hpp"
 #include <c/prochip/CortexM7.h>
 #include <cpp/MCU/ST/STM32H7>
+#include <cpp/Device/Memprot>
 #include "unicfg.hpp"
 
 /*
@@ -86,14 +87,11 @@ static void _fault_report(rostr tag, stduint lr, stduint psp, stduint msp) {
 	}
 	if (SCB->CFSR & (0xFFu | (1u << 12))) {
 		const bool trace_if = IC.TryMaskInterrupt();
-		const stduint saved_region = MPU->RNR;
-		for (stduint i = 0; i < ((MPU->TYPE >> 8) & 0xFFu); i++) {// which region denied the access: dump the whole table
-			MPU->RNR = i;
-			__DSB();// RBAR/RASR read back the region selected by RNR: let the RNR write land first
-			XART1.OutFormat("  mpu%u base=%08X attr=%08X\r\n", (unsigned)i, (unsigned)(MPU->RBAR & ~0x1Fu), (unsigned)MPU->RASR);
+		uint32 selected, base, attributes;
+		for (stduint i = 0; i < uni::Memprot.getRegionCount(); i++) {// which region denied the access: dump the whole table
+			if (uni::Memprot.getRegion(byte(i), selected, base, attributes))
+				XART1.OutFormat("  mpu%u base=%08X attr=%08X\r\n", (unsigned)selected, (unsigned)(base & ~0x1Fu), (unsigned)attributes);
 		}
-		MPU->RNR = saved_region;
-		__DSB();
 		DumpH7MpuTrace();
 		if (trace_if) IC.enInterrupt(true);
 	}

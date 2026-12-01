@@ -169,7 +169,10 @@ namespace {
 		}
 
 	public:
-		static bool ResetBusReady() { return ResetBusRuntime() != nullptr; }
+		static bool ResetBusReady() {
+			if constexpr (!Config::Enabled) return true;
+			else return ResetBusRuntime() != nullptr;
+		}
 
 		static bool Ready() {
 			if constexpr (!Config::Enabled) return false;
@@ -289,8 +292,8 @@ bool EthernetPollLink() {
 }
 
 bool EthernetResetBusReady() {
-	return !BoardConfig::Ethernet::Enabled ||
-		EthernetRuntime<BoardConfig::Ethernet, BoardConfig::EthernetPhy>::ResetBusReady();
+	if constexpr (!BoardConfig::Ethernet::Enabled) return true;
+	else return EthernetRuntime<BoardConfig::Ethernet, BoardConfig::EthernetPhy>::ResetBusReady();
 }
 
 #if CONFIG_ENABLE_NETWORK
