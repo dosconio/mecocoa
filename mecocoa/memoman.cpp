@@ -1059,7 +1059,11 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access) {
 					!VmaAllowsAccess(vma, access) ||
 					!vma.vfile || address - vma.vm_start + vma.file_offset !=
 						expected_file_offset) break;
-				*read_file = *vma.vfile;
+				// Snapshot file data only; the temporary retains its own mutex.
+				read_file->f_inode = vma.vfile->f_inode;
+				read_file->f_pos = vma.vfile->f_pos;
+				read_file->f_mode = vma.vfile->f_mode.load();
+				read_file->f_enum_state = vma.vfile->f_enum_state;
 				retained = true;
 				break;
 			}

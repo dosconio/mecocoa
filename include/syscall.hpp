@@ -3,6 +3,25 @@
 
 #include <c/datime.h>
 
+enum
+	#ifdef _INC_CPP
+	class
+	#endif
+	file_move_operation_t
+	#ifdef _INC_CPP
+	: stduint
+	#endif
+{
+	Rename = 0,
+	CreateSymlink,
+	CreateHardlink,
+};
+
+struct file_readlink_request_t {
+	char* buffer;
+	stduint capacity;
+};
+
 // Single-unit TIME reads; UTC seconds are truncated to the native signed width.
 enum
 	#ifdef _INC_CPP
@@ -16,7 +35,7 @@ enum
 	GetSystemTime = 0x20, IsValid, GetUtcOffset
 };
 
-// DELF keeps the legacy unlink result and returns zero or negative errno for directory removal.
+// DELF operation zero preserves the legacy bool ABI; status operations return zero or negative errno.
 enum
 	#ifdef _INC_CPP
 	class
@@ -28,6 +47,7 @@ enum
 {
 	Unlink,
 	RemoveDirectory,
+	UnlinkStatus,
 };
 
 enum
@@ -51,7 +71,7 @@ enum
 	READ, // read   (fd, adr, len)->len| x86 x64
 	WRIT, // write  (fd, adr, len)->len| x86 x64
 	DELF, // remove (pathname,operation)->result | x86 x64
-	MOVE, // rename (oldpath,newpath)->status
+	MOVE, // rename/symlink (source,destination,operation)->status
 	PROP, // properties (fd/path, &result, query)->status
 	ENUM, // enumer (fd,&kde,cnt)->cnt | x86
 	// [Process]
@@ -242,6 +262,11 @@ enum class file_property_query_t : stduint {
 	ChangeModePath,
 	ChangeOwnerDescriptor,
 	ChangeOwnerPath,
+	PathNoFollow,
+	ReadLink,
+	DescriptorLinks,
+	PathLinks,
+	PathNoFollowLinks,
 };
 
 struct file_permission_request_t {
@@ -255,6 +280,12 @@ struct file_status_t {
 	file_proper_t basic;
 	uint32 uid = 0;
 	uint32 gid = 0;
+};
+
+struct file_status_links_t {
+	file_status_t status;
+	uint32 nlink = 0;
+	byte nlink_valid = 0;
 };
 
 struct syscall_mmap_request_t {

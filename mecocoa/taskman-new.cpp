@@ -544,6 +544,12 @@ ProcessBlock* Taskman::CreateFork(ProcessBlock* fo, const CallgateFrame* frame) 
 	uni::Vector<ForkCowParentPage> cow_parent_pages;
 	bool child_vmas_owned = false;
 	auto discard_child = [&]() -> ProcessBlock* {
+		stduint file_count;
+		{
+			auto files = pb->fileman.Lock();
+			file_count = files->pfiles.Count();
+		}
+		for (stduint fd = 0; fd < file_count; ++fd) pb->Close(fd);
 		uni::UnpinExecutableImage(pb);
 		for (stduint i = 0; i < cow_parent_pages.Count(); i++) {
 			const auto& cow_page = cow_parent_pages[i];
@@ -863,19 +869,23 @@ ProcessBlock* Taskman::CreateFork(ProcessBlock* fo, const CallgateFrame* frame) 
 	(tb->context.FLAG) |= 0x200;// IF
 
 	// ---- File ---- //
+	bool descriptors_ready = true;
 	{
 		auto src_files = fo->fileman.Lock();
 		auto dst_files = pb->fileman.Lock();
 		dst_files->pfiles.Clear();
 		for (stduint i = 0; i < src_files->pfiles.Count(); i++) {
 			if (src_files->pfiles[i]) {
-				dst_files->pfiles.Append(FileDescriptor_Clone(src_files->pfiles[i]));
+				auto* clone = FileDescriptor_Clone(src_files->pfiles[i]);
+				if (!clone) { descriptors_ready = false; break; }
+				dst_files->pfiles.Append(clone);
 			} else {
 				dst_files->pfiles.Append(nullptr);
 			}
 		}
 	}
 
+	if (!descriptors_ready) return discard_child();
 	if (!uni::CloneExecutableImagePin(fo, pb)) return discard_child();
 	// Taskman::DumpTask(pb);
 	Taskman::Append(pb);

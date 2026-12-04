@@ -19,12 +19,21 @@ using namespace uni;
 #define MemCopyP(a,b,c,d,e) MemCopyN(a,c,e)
 #endif
 
+static int ResolvePath(const char* pathname, uni::vfs_dentry* base, const ProcessCredentials* credentials,
+	uni::vfs_dentry*& result, bool follow_final = true, uni::vfs_dentry** missing_parent = nullptr, char* missing_name = nullptr);
+
 static uni::vfs_dentry* _Index_unlocked(const char* pathname, uni::vfs_dentry* base);
 
 file_system_type* registered_filesystems = nullptr;
 
 
 namespace uni {
+	Mutex file_write_request_lock;
+	struct OptionalWriteRequestLock {
+		bool locked;
+		explicit OptionalWriteRequestLock(bool needed) : locked(needed) { if (locked) file_write_request_lock.Acquire(); }
+		~OptionalWriteRequestLock() { if (locked) file_write_request_lock.Release(); }
+	};
 	String Filesys::system_virtual_root_path = (const char *)NULL;
 	String Filesys::system_runtime_root_path = (const char *)NULL;
 	#if CONFIG_ENABLE_MMU
@@ -83,10 +92,8 @@ namespace uni {
 		if (identity && (i_mode & I_TYPE_MASK) == I_REGULAR)
 			ForgetFileCacheInode(identity);
 		#endif
-		if (destroy_handler) { destroy_handler(internal_handler); return; }
-		if (!is_unlinked || !internal_handler || !mount_state ||
-			!mount_state->filesystem) return;
-		if (mount_state->filesystem->getFaultState() == FilesysFaultState::Healthy)
+		if (is_unlinked && internal_handler && mount_state && mount_state->filesystem &&
+			mount_state->filesystem->getFaultState() == FilesysFaultState::Healthy)
 			mount_state->filesystem->reclaim(internal_handler);
 	}
 
@@ -385,14 +392,12 @@ namespace uni {
 		uint32 uid = 0;
 		uint32 gid = 0;
 		stduint mode = 0;
-		vfs_dentry* entry = nullptr;
+		vfs_dentry* entry = nullptr; // Directories only
 		byte* data = nullptr;
 		stduint size = 0;
 		stduint capacity = 0;
 		~RootFsNode() { delete[] data; }
 	};
-
-	static void DestroyRootFsNode(void* handler) { delete static_cast<RootFsNode*>(handler); }
 
 	// Caller holds vfs_lock; zero new storage so holes and truncate expansion never expose old data.
 	static bool ReserveRootFs(RootFsNode& node, stduint size) {
@@ -414,14 +419,16 @@ namespace uni {
 
 	// Bind synthetic directory metadata to an inode-owned handle before publishing the inode.
 	static bool InitializeRootFsInode(vfs_inode& inode, vfs_dentry* entry) {
-		auto* node = new RootFsNode();
+		auto node = make_shared<RootFsNode>();
 		if (!node) return false;
 		node->uid = inode.i_uid;
 		node->gid = inode.i_gid;
 		node->mode = inode.i_mode;
 		node->entry = entry;
-		inode.internal_handler = node;
-		inode.destroy_handler = DestroyRootFsNode;
+		inode.i_nlink = 2;
+		inode.i_nlink_valid = true;
+		inode.handle_owner = SharedPtr<byte>(node, reinterpret_cast<byte*>(node.get()));
+		inode.internal_handler = node.get();
 		return true;
 	}
 
@@ -455,15 +462,21 @@ namespace uni {
 		// Commit initial metadata before VFS makes the new name visible.
 		virtual bool create(rostr fullpath, stduint flags, FilesysCreateParameter& parameter) override {
 			const auto* attributes = parameter.attributes;
-			if (!attributes || parameter.linkdest) return false;
-			auto* parent = static_cast<RootFsNode*>(parameter.handler);
+			if (!attributes) { error_number = EINVAL; return false; }
+			auto* parent = reinterpret_cast<RootFsNode*>(parameter.handler.get());
 			if (!parent || (parent->mode & I_TYPE_MASK) != I_DIRECTORY) return false;
-			auto* node = new RootFsNode();
-			if (!node) return false;
+			auto node = make_shared<RootFsNode>();
+			if (!node) { error_number = ENOMEM; return false; }
 			node->uid = attributes->uid;
 			node->gid = attributes->gid;
-			node->mode = (flags & O_DIRECTORY ? I_DIRECTORY : I_REGULAR) | attributes->mode;
-			parameter.handler = node;
+			node->mode = (parameter.linkdest ? I_LNK : flags & O_DIRECTORY ? I_DIRECTORY : I_REGULAR) | attributes->mode;
+			if (parameter.linkdest) {
+				const stduint length = StrLength(parameter.linkdest);
+				if (!ReserveRootFs(*node, length)) { error_number = ENOMEM; return false; }
+				MemCopyN(node->data, parameter.linkdest, length);
+				node->size = length;
+			}
+			parameter.handler = SharedPtr<byte>(node, reinterpret_cast<byte*>(node.get()));
 			return true;
 		}
 		virtual bool remove(rostr pathname) override { return false; }
@@ -496,7 +509,7 @@ namespace uni {
 		// VFS holds vfs_lock and owns permission, file-size, executable-pin and page-cache checks.
 		virtual stduint readfl(void* handler, Slice range, byte* dst) override {
 			auto* node = static_cast<RootFsNode*>(handler);
-			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || range.address >= node->size) return 0;
+			if (!node || ((node->mode & I_TYPE_MASK) != I_REGULAR && (node->mode & I_TYPE_MASK) != I_LNK) || range.address >= node->size) return 0;
 			const stduint count = minof(range.length, node->size - range.address);
 			if (count) MemCopyN(dst, node->data + range.address, count);
 			return count;
@@ -524,10 +537,10 @@ namespace uni {
 			if (getFaultState() != FilesysFaultState::Healthy) return false;
 			auto* node = static_cast<RootFsNode*>(parameter.handler);
 			auto* target = static_cast<RootFsNode*>(parameter.replaced_handler);
-			if (!node || !node->entry) return false;
+			if (!node || ((node->mode & I_TYPE_MASK) == I_DIRECTORY && !node->entry)) return false;
 			if (node == target) return true;
 			if (target) {
-				if (!target->entry || (node->mode & I_TYPE_MASK) != (target->mode & I_TYPE_MASK)) return false;
+				if (((node->mode & I_TYPE_MASK) == I_DIRECTORY) != ((target->mode & I_TYPE_MASK) == I_DIRECTORY)) return false;
 				if ((target->mode & I_TYPE_MASK) == I_DIRECTORY && InspectDirectory(target) != FilesysDirectoryState::Empty) return false;
 				target->entry = nullptr;
 			}
@@ -548,8 +561,7 @@ namespace uni {
 		// Remove only the namespace association; inode destruction releases the backing bytes.
 		virtual bool unlink(rostr pathname, void* handler) override {
 			auto* node = static_cast<RootFsNode*>(handler);
-			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR) return false;
-			node->entry = nullptr;
+			if (!node || ((node->mode & I_TYPE_MASK) != I_REGULAR && (node->mode & I_TYPE_MASK) != I_LNK)) return false;
 			return true;
 		}
 	};
@@ -975,6 +987,7 @@ void Filesys::Initialize() {
 		dir_inod->i_mode = InodeMode(*root_sb, I_DIRECTORY);
 		if (!InitializeRootFsInode(*dir_inod, dir_dentry)) { plogerro("[RootFs] directory allocation failed"); return; } // RootFs: retain the directory entry through its handle.
 		dir_dentry->d_inode = dir_inod;
+		++root_inode->i_nlink;
 	}
 
 	Filesys::MountFilesys(&global_devtreefs_driver, nullptr, "/.dev");
@@ -1060,6 +1073,17 @@ static void AppendDentry(vfs_dentry* parent, vfs_dentry* dentry) {
 	*link = dentry;
 }
 
+// Retire one name; open descriptions and mappings retain the inode independently.
+static void RetireNameUnlocked(vfs_inode& inode) {
+	if (inode.i_nlink_valid) {
+		KASSERT(inode.i_nlink != 0);
+		if ((inode.i_mode & I_TYPE_MASK) == I_DIRECTORY) inode.i_nlink = 0;
+		else if (--inode.i_nlink) return;
+	}
+	inode.is_unlinked = true;
+	inode.i_sb = nullptr;
+}
+
 struct vfs_lookup_ctx {
 	vfs_dentry* current;
 	vfs_super_block* sb;
@@ -1117,7 +1141,13 @@ static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_
 				return 0;
 			}
 			MemCopyN(saved_h, handle, 128);
-			new_inod->internal_handler = saved_h;
+			new_inod->handle_owner = SharedPtr<byte>(saved_h, DefaultDelete<byte[]>());
+			if (!new_inod->handle_owner) {
+				delete next_d;
+				ctx->status = -ENOMEM;
+				return 0;
+			}
+			new_inod->internal_handler = new_inod->handle_owner.get();
 		}
 		
 		next_d->d_inode = new_inod;
@@ -1136,144 +1166,8 @@ static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_
 
 
 static vfs_dentry* _Index_unlocked(const char* pathname, vfs_dentry* base) {
-	if (!pathname || pathname[0] == '\0') return nullptr;
-	
-	vfs_dentry* current = (pathname[0] == '/') ? vfs_root : base;
-	if (!current) current = vfs_root; // Fallback to root if no base provided
-	char inner_path[256] = ""; // Path relative to the current mount point
-	
-	if (pathname[0] != '/' && current) {
-		vfs_dentry* temp = current;
-		vfs_dentry* stack[32];
-		int stack_ptr = 0;
-		while (temp && temp->d_parent && stack_ptr < 32) {
-			stack[stack_ptr++] = temp;
-			temp = temp->d_parent;
-		}
-		stduint cur_ilen = 0;
-		for (int i = stack_ptr - 1; i >= 0; i--) {
-			vfs_dentry* d = stack[i];
-			stduint len = StrLength(d->d_name);
-			if (cur_ilen + len + 2 < 256) {
-				if (cur_ilen > 0) inner_path[cur_ilen++] = '/';
-				MemCopyN(inner_path + cur_ilen, d->d_name, len);
-				inner_path[cur_ilen + len] = '\0';
-				cur_ilen += len;
-			}
-		}
-	}
-	
-	if (pathname[0] == '/') {
-		pathname++;
-	}
-	
-	while(*pathname) {
-		while(*pathname == '/') pathname++;
-		if (*pathname == '\0') break;
-
-		const char* next_slash = pathname;
-		while(*next_slash && *next_slash != '/') next_slash++;
-		
-		int len = next_slash - pathname;
-		char part[VFS_MAX_FILENAME];
-		if (len >= VFS_MAX_FILENAME) len = VFS_MAX_FILENAME - 1;
-		MemCopyN(part, pathname, len);
-		part[len] = '\0';
-
-		// Handle special components: "." stays, ".." goes to parent
-		if (part[0] == '.' && part[1] == '\0') {
-			pathname = next_slash;
-			continue; // "." : stay at current directory
-		}
-		if (part[0] == '.' && part[1] == '.' && part[2] == '\0') {
-			if (current->d_parent != nullptr) {
-				current = current->d_parent; // go to parent in same FS
-			} else if (current->d_mounted_on != nullptr) {
-				// Cross mount boundary upward (e.g. root of mounted FAT -> VFS anchor)
-				vfs_dentry* anchor = current->d_mounted_on;
-				current = anchor->d_parent ? anchor->d_parent : anchor;
-			}
-			// else: already at VFS root, ".." of root points to itself, stay put
-			pathname = next_slash;
-			continue;
-		}
-
-		vfs_dentry* next_d = lookup_dentry(current, part, len);
-		
-		if (!next_d) {
-			// DELEGATION MODE:
-			// If we hit a cache miss within a physical FS, delegate the ENTIRE remainder
-			vfs_dentry* real_current = current;
-			if (real_current->d_inode && real_current->d_inode->i_sb && real_current->d_inode->i_sb->fs && real_current->d_inode->i_sb->fs != &global_rootfs_driver) {
-				FilesysTrait* fs = real_current->d_inode->i_sb->fs;
-
-				byte h_buf[128];
-				vfs_dentry* mount_root = real_current;
-				while (mount_root && mount_root->d_parent) {
-					mount_root = mount_root->d_parent;
-				}
-				vfs_lookup_ctx ctx = { mount_root, real_current->d_inode->i_sb, false };
-				FilesysSearchArgs args = { h_buf, nullptr, vfs_on_search_segment, &ctx };
-
-				// Reconstruct relative path to the mount point root to ensure correct delegation
-				char* dyn_inner_path = (char*)malloc(256);
-				MemSet(dyn_inner_path, 0, 256);
-				vfs_dentry* temp = real_current;
-				vfs_dentry** vfs_stack = (vfs_dentry**)malloc(32 * sizeof(vfs_dentry*));
-				int stack_ptr = 0;
-				while (temp && temp != mount_root && stack_ptr < 32) {
-					vfs_stack[stack_ptr++] = temp;
-					temp = temp->d_parent;
-				}
-				stduint cur_ilen = 0;
-				for (int i = stack_ptr - 1; i >= 0; i--) {
-					vfs_dentry* d = vfs_stack[i];
-					stduint len = StrLength(d->d_name);
-					if (cur_ilen + len + 2 < 256) {
-						if (cur_ilen > 0) dyn_inner_path[cur_ilen++] = '/';
-						MemCopyN(dyn_inner_path + cur_ilen, d->d_name, len);
-						dyn_inner_path[cur_ilen + len] = '\0';
-						cur_ilen += len;
-					}
-				}
-				free(vfs_stack);
-
-				String full_remainder;
-				if (dyn_inner_path[0]) full_remainder.Format("%s/%s", dyn_inner_path, pathname);
-				else full_remainder.Format("/%s", pathname);
-
-				free(dyn_inner_path);
-
-				if (fs->search(full_remainder.reference(), &args) && !ctx.status) {
-					// fs->search successfully resolved the path (or partial path) through callbacks
-							// ctx.current already points to the leaf or the mount point root
-					vfs_dentry* final_d = ctx.current;
-					return (final_d && final_d->d_mounts) ? final_d->d_mounts : final_d;
-				}
-				return nullptr;
-			}
-		}
-		
-		if (!next_d) return nullptr;
-		
-		// Crossing mount point for the NEXT iteration
-		if (next_d->d_mounts) {
-			current = next_d->d_mounts;
-			inner_path[0] = '\0'; // New FS root
-		} else {
-			current = next_d;
-			stduint cur_ilen = StrLength(inner_path);
-			if (cur_ilen + len + 2 < 256) {
-				if (cur_ilen > 0) inner_path[cur_ilen++] = '/';
-				MemCopyN(inner_path + cur_ilen, part, len);
-				inner_path[cur_ilen + len] = '\0';
-			}
-		}
-		
-		pathname = next_slash;
-	}
-	
-	return (current && current->d_mounts) ? current->d_mounts : current;
+	vfs_dentry* result = nullptr;
+	return ResolvePath(pathname, base, nullptr, result) == 0 ? result : nullptr;
 }
 
 // Translate each call's backend status without relying on shared error_number state.
@@ -1335,35 +1229,41 @@ static int LookupChild(vfs_dentry* parent, const char* name, int length, vfs_den
 	return 0;
 }
 
-// Caller holds vfs_lock. The base must remain linked for the duration of the lookup.
-// Check search access on each traversed directory. The operation determines the leaf access.
+// POSIX pathname resolution: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html; caller holds vfs_lock.
 static int ResolvePath(const char* pathname, vfs_dentry* base,
-	const ProcessCredentials* credentials, vfs_dentry*& result) {
+	const ProcessCredentials* credentials, vfs_dentry*& result, bool follow_final,
+	vfs_dentry** missing_parent, char* missing_name) {
 	result = nullptr;
+	if (missing_parent) *missing_parent = nullptr;
 	if (!pathname || !*pathname) return -ENOENT;
-	if (!credentials) {
-		result = _Index_unlocked(pathname, base);
-		return result ? 0 : -ENOENT;
-	}
-
+	if (StrLength(pathname) >= 512) return -ENAMETOOLONG;
+	auto work = uni::make_unique<char[]>(1024);
+	if (!work) return -ENOMEM;
+	char* pending = work.get();
+	char* expanded = pending + 512;
+	StrCopy(pending, pathname);
 	auto* current = *pathname == '/' || !base ? vfs_root : base;
-	while (*pathname) {
-		while (*pathname == '/') ++pathname;
-		if (!*pathname) break;
-		if (!current || !current->d_inode ||
-			(current->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
-		const int permission_status = RefreshPermissionsUnlocked(*current->d_inode);
-		if (permission_status < 0) return permission_status;
+	if (current && current->d_mounts) current = current->d_mounts;
+	stduint links = 0;
+	while (*pending) {
+		char* component = pending;
+		while (*component == '/') ++component;
+		if (!*component) break;
+		if (!current || !current->d_inode || (current->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+		int status = credentials ? RefreshPermissionsUnlocked(*current->d_inode) : 0;
+		if (status < 0) return status;
 		if (!MayAccess(*current->d_inode, credentials, AccessSearch)) return -EACCES;
-
-		const char* end = pathname;
+		char* end = component;
 		while (*end && *end != '/') ++end;
-		const auto length = end - pathname;
+		const stduint length = end - component;
 		if (length >= VFS_MAX_FILENAME) return -ENAMETOOLONG;
-		if (length == 1 && pathname[0] == '.') {
+		char name[VFS_MAX_FILENAME];
+		MemCopyN(name, component, length);
+		name[length] = 0;
+		if (length == 1 && name[0] == '.') {
 			// Keep the current directory.
 		}
-		else if (length == 2 && pathname[0] == '.' && pathname[1] == '.') {
+		else if (length == 2 && name[0] == '.' && name[1] == '.') {
 			if (current->d_parent) current = current->d_parent;
 			else if (current->d_mounted_on) {
 				auto* anchor = current->d_mounted_on;
@@ -1371,25 +1271,60 @@ static int ResolvePath(const char* pathname, vfs_dentry* base,
 			}
 		}
 		else {
-			char name[VFS_MAX_FILENAME];
-			MemCopyN(name, pathname, length);
-			name[length] = '\0';
 			vfs_dentry* child = nullptr;
-			const int status = LookupChild(current, name, int(length), child);
-			if (status < 0) return status;
-			current = child->d_mounts ? child->d_mounts : child;
+			status = LookupChild(current, name, int(length), child);
+			if (status < 0) {
+				if (status == -ENOENT && !*end && missing_parent && missing_name) {
+					*missing_parent = current;
+					StrCopy(missing_name, name);
+				}
+				return status;
+			}
+			child = child->d_mounts ? child->d_mounts : child;
+			if (!child->d_inode) return -ENOENT;
+			if ((child->d_inode->i_mode & I_TYPE_MASK) == I_LNK && (follow_final || *end)) {
+				if (++links > 40) return -ELOOP;
+				const stduint size = child->d_inode->i_size;
+				const stduint suffix = StrLength(end);
+				if (!size) return -ENOENT;
+				if (size >= 512 || suffix >= 512 - size) return -ENAMETOOLONG;
+				auto* fs = GetInodeFilesystem(child->d_inode.get());
+				if (!fs || fs->readfl(child->d_inode->internal_handler, Slice{0, size}, reinterpret_cast<byte*>(expanded)) != size) return -EIO;
+				for (stduint i = 0; i < size; ++i) if (!expanded[i]) return -EIO;
+				StrCopy(expanded + size, end);
+				if (*expanded == '/') {
+					current = vfs_root;
+					if (current && current->d_mounts) current = current->d_mounts;
+				}
+				StrCopy(pending, expanded);
+				continue;
+			}
+			current = child;
 		}
-		if (*end && (!current->d_inode ||
-			(current->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY))
-			return -ENOTDIR;
-		pathname = end;
+		if (*end && (!current->d_inode || (current->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY)) return -ENOTDIR;
+		StrCopy(expanded, end);
+		StrCopy(pending, expanded);
 	}
-	if (current && current->d_inode) {
-		const int permission_status = RefreshPermissionsUnlocked(*current->d_inode);
-		if (permission_status < 0) return permission_status;
-	}
+	if (!current || !current->d_inode) return -ENOENT;
+	const int status = credentials ? RefreshPermissionsUnlocked(*current->d_inode) : 0;
+	if (status < 0) return status;
 	result = current;
-	return result ? 0 : -ENOENT;
+	return 0;
+}
+
+static int ResolveEntryPath(const char* path, vfs_dentry* base,
+	const ProcessCredentials* credentials, vfs_dentry*& result) {
+	if (!path || !*path) return -ENOENT;
+	const stduint size = StrLength(path);
+	auto normalized = uni::make_unique<char[]>(size + 1);
+	if (!normalized) return -ENOMEM;
+	StrCopy(normalized.get(), path);
+	stduint length = size;
+	while (length > 1 && normalized[length - 1] == '/') normalized[--length] = 0;
+	const int status = ResolvePath(normalized.get(), base, credentials, result, false);
+	if (status < 0) return status;
+	if (length != size && (result->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	return 0;
 }
 
 // Caller holds vfs_lock.
@@ -1492,7 +1427,8 @@ int Filesys::GetWorkingDirectory(vfs_dentry* cwd, uint64 cwd_identity, String& p
 }
 
 // Caller holds vfs_lock; optional backend timestamps never invalidate the basic inode snapshot.
-static int FillStatUnlocked(const SharedPtr<vfs_inode>& inode, file_status_t& result) {
+static int FillStatUnlocked(const SharedPtr<vfs_inode>& inode, file_status_t& result,
+	uint32* nlink = nullptr, byte* nlink_valid = nullptr) {
 	if (!inode) return -EBADF;
 	const int permission_status = RefreshPermissionsUnlocked(*inode);
 	if (permission_status < 0) return permission_status;
@@ -1501,6 +1437,8 @@ static int FillStatUnlocked(const SharedPtr<vfs_inode>& inode, file_status_t& re
 	result.basic.mode = inode->i_mode;
 	result.uid = inode->i_uid;
 	result.gid = inode->i_gid;
+	if (nlink) *nlink = inode->i_nlink_valid ? inode->i_nlink : 0;
+	if (nlink_valid) *nlink_valid = inode->i_nlink_valid ? 1 : 0;
 	#ifdef _FILESYS_DATETIME
 	const stduint type = inode->i_mode & I_TYPE_MASK;
 	auto* fs = GetInodeFilesystem(inode.get());
@@ -1516,21 +1454,174 @@ static int FillStatUnlocked(const SharedPtr<vfs_inode>& inode, file_status_t& re
 	return 0;
 }
 
-int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
-	vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result) {
-	if (!path || !*path) return -ENOENT;
+// POSIX link(): https://pubs.opengroup.org/onlinepubs/9799919799/functions/link.html; link the final symlink itself.
+int Filesys::Link(const char* source, const char* destination, vfs_dentry* cwd,
+	const ProcessCredentials* credentials, uint64 cwd_identity) {
+	if (!source || !*source || !destination || !*destination) return -ENOENT;
+	MutexLocal guard(&vfs_lock);
+	if ((*source != '/' || *destination != '/') && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
+	vfs_dentry* original = nullptr;
+	int status = ResolveEntryPath(source, cwd, credentials, original);
+	if (status < 0) return status;
+	auto inode = original->d_inode;
+	if (!inode) return -ENOENT;
+	const stduint type = inode->i_mode & I_TYPE_MASK;
+	if (type == I_DIRECTORY) return -EPERM;
+	if (type != I_REGULAR && type != I_LNK) return -EOPNOTSUPP;
+	vfs_dentry* parent = nullptr;
+	const char* name = nullptr;
+	status = ResolveParentAndName(destination, cwd, credentials, &parent, &name);
+	if (status < 0) return status;
+	if (!parent->d_inode || (parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	status = RefreshPermissionsUnlocked(*parent->d_inode);
+	if (status < 0) return status;
+	if (!MayAccess(*parent->d_inode, credentials, AccessWrite | AccessSearch)) return -EACCES;
+	auto* sb = inode->i_sb;
+	if (!sb || !parent->d_inode->i_sb) return -ESTALE;
+	if (sb != parent->d_inode->i_sb) return -EXDEV;
+	if (sb->permissions.read_only) return -EROFS;
+	if (sb->fs != &global_rootfs_driver) return -EOPNOTSUPP;
+	if (sb->fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
+	vfs_dentry* existing = nullptr;
+	status = LookupChild(parent, name, int(StrLength(name)), existing);
+	if (!status) return -EEXIST;
+	if (status != -ENOENT) return status;
+	if (!inode->i_nlink_valid || !inode->i_nlink || inode->is_unlinked) return -EIO;
+	if (inode->i_nlink == ~uint32(0)) return -EMLINK;
+	auto entry = uni::UniquePtr<vfs_dentry>(alloc_dentry(nullptr, name));
+	if (!entry) return -ENOMEM;
+	entry->d_inode = inode;
+	AppendDentry(parent, entry.release());
+	++inode->i_nlink;
+	return 0;
+}
+
+int Filesys::Symlink(const char* target, const char* path, vfs_dentry* cwd,
+	const ProcessCredentials* credentials, uint64 cwd_identity) {
+	if (!target || !*target || !path || !*path) return -ENOENT;
+	const stduint length = StrLength(target);
+	if (length >= 512) return -ENAMETOOLONG;
 	MutexLocal guard(&vfs_lock);
 	if (*path != '/' && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
+	vfs_dentry* parent = nullptr;
+	const char* name = nullptr;
+	int status = ResolveParentAndName(path, cwd, credentials, &parent, &name);
+	if (status < 0) return status;
+	if (!parent->d_inode || (parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	status = RefreshPermissionsUnlocked(*parent->d_inode);
+	if (status < 0) return status;
+	if (!MayAccess(*parent->d_inode, credentials, AccessWrite | AccessSearch)) return -EACCES;
+	auto* sb = parent->d_inode->i_sb;
+	if (!sb || !sb->fs) return -ESTALE;
+	if (sb->permissions.read_only) return -EROFS;
+	if (sb->fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
+	vfs_dentry* existing = nullptr;
+	status = LookupChild(parent, name, int(StrLength(name)), existing);
+	if (!status) return -EEXIST;
+	if (status != -ENOENT) return status;
+	auto inode = alloc_inode(sb);
+	auto entry = uni::UniquePtr<vfs_dentry>(alloc_dentry(nullptr, name));
+	if (!entry) return -ENOMEM;
+	FilesysCreateAttributes attributes;
+	attributes.uid = credentials ? credentials->uid : sb->permissions.uid;
+	attributes.gid = parent->d_inode->i_mode & 02000 ? parent->d_inode->i_gid :
+		credentials ? credentials->gid : sb->permissions.gid;
+	attributes.mode = 0777;
+	FilesysCreateParameter parameter;
+	parameter.handler = parent->d_inode->handle_owner;
+	parameter.linkdest = target;
+	parameter.attributes = &attributes;
+	sb->fs->error_number = EOPNOTSUPP;
+	if (!sb->fs->create(name, 0, parameter)) {
+		switch (sb->fs->error_number) {
+		case ENOMEM: return -ENOMEM;
+		case ENOSPC: return -ENOSPC;
+		case EINVAL: return -EINVAL;
+		case EOPNOTSUPP: return -EOPNOTSUPP;
+		default: return -EIO;
+		}
+	}
+	inode->handle_owner = parameter.handler;
+	inode->internal_handler = inode->handle_owner.get();
+	inode->i_mode = I_LNK | attributes.mode;
+	inode->i_uid = attributes.uid;
+	inode->i_gid = attributes.gid;
+	inode->i_size = length;
+	if (sb->fs == &global_rootfs_driver) {
+		inode->i_nlink = 1;
+		inode->i_nlink_valid = true;
+	}
+	entry->d_inode = inode;
+	AppendDentry(parent, entry.release());
+	return 0;
+}
+
+stdsint Filesys::Readlink(const char* path, void* buffer, stduint capacity,
+	vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity) {
+	if (!buffer || !capacity || capacity > (~stduint(0) >> 1)) return -EINVAL;
+	MutexLocal guard(&vfs_lock);
+	if (path && *path != '/' && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
 	vfs_dentry* entry = nullptr;
-	const int status = ResolvePath(path, cwd, &credentials, entry);
+	const int status = ResolvePath(path, cwd, credentials, entry, false);
+	if (status < 0) return status;
+	auto inode = entry->d_inode;
+	if (!inode || (inode->i_mode & I_TYPE_MASK) != I_LNK) return -EINVAL;
+	auto* fs = GetInodeFilesystem(inode.get());
+	if (!fs) return -EIO;
+	const stduint count = minof(capacity, inode->i_size);
+	return fs->readfl(inode->internal_handler, Slice{0, count}, static_cast<byte*>(buffer)) == count ? stdsint(count) : -EIO;
+}
+
+// The caller holds vfs_lock; old and extended queries use the same traversal and metadata snapshot.
+static int QueryPathStatusUnlocked(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, bool follow_final, file_status_t& result,
+	uint32* nlink = nullptr, byte* nlink_valid = nullptr) {
+	if (!path || !*path) return -ENOENT;
+	if (*path != '/' && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
+	vfs_dentry* entry = nullptr;
+	const int status = ResolvePath(path, cwd, &credentials, entry, follow_final);
 	if (status < 0) return status;
 	// POSIX.1 stat() requires directory search access only (https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html).
-	return FillStatUnlocked(entry->d_inode, result);
+	return FillStatUnlocked(entry->d_inode, result, nlink, nlink_valid);
+}
+
+int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result) {
+	MutexLocal guard(&vfs_lock);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false, result);
+}
+
+int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result) {
+	MutexLocal guard(&vfs_lock);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true, result);
 }
 
 int Filesys::StatInode(const SharedPtr<vfs_inode>& inode, file_status_t& result) {
 	MutexLocal guard(&vfs_lock);
 	return FillStatUnlocked(inode, result);
+}
+
+int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_links_t& result) {
+	MutexLocal guard(&vfs_lock);
+	MemSet(&result, 0, sizeof(result));
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false,
+		result.status, &result.nlink, &result.nlink_valid);
+}
+
+int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_links_t& result) {
+	MutexLocal guard(&vfs_lock);
+	MemSet(&result, 0, sizeof(result));
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true,
+		result.status, &result.nlink, &result.nlink_valid);
+}
+
+int Filesys::StatInode(const SharedPtr<vfs_inode>& inode, file_status_links_t& result) {
+	MutexLocal guard(&vfs_lock);
+	MemSet(&result, 0, sizeof(result));
+	return FillStatUnlocked(inode, result.status, &result.nlink, &result.nlink_valid);
 }
 
 // Authorize first and update cached metadata only after the backend commits all selected fields.
@@ -1590,6 +1681,12 @@ int Filesys::SetPermissionsInode(const SharedPtr<vfs_inode>& inode, const Proces
 	return SetPermissionsUnlocked(inode, credentials, request, mode_change);
 }
 
+static bool HasChildMount(vfs_dentry* entry) {
+	for (auto* child = entry->d_first_child; child; child = child->d_next_sibling)
+		if (child->d_mounts || HasChildMount(child)) return true;
+	return false;
+}
+
 static void _Prune_unlocked(vfs_dentry* dentry) {
 	if (!dentry) return;
 	vfs_dentry* child = dentry->d_first_child;
@@ -1599,6 +1696,11 @@ static void _Prune_unlocked(vfs_dentry* dentry) {
 		child = next;
 	}
 	if (dentry->d_inode) {
+		if (dentry->d_inode->i_nlink_valid) {
+			if ((dentry->d_inode->i_mode & I_TYPE_MASK) == I_DIRECTORY)
+				reinterpret_cast<RootFsNode*>(dentry->d_inode->internal_handler)->entry = nullptr;
+			RetireNameUnlocked(*dentry->d_inode);
+		}
 		dentry->d_inode->i_sb = nullptr;
 		dentry->d_inode.reset();
 	}
@@ -1628,13 +1730,16 @@ static vfs_dentry* _Create_unlocked(const char* pathname, stduint mode, vfs_dent
 
 		vfs_dentry* next_d = lookup_dentry(current, part, len);
 		if (!next_d) {
+			if (current->d_inode && current->d_inode->i_nlink_valid && current->d_inode->i_nlink == ~uint32(0)) return nullptr;
 			// Create the missing directory entry in the current filesystem (usually rootfs)
 			if (!current->d_inode || !current->d_inode->i_sb || current->d_inode->i_sb->fs != &global_rootfs_driver) return nullptr;
 			next_d = alloc_dentry(current, part);
+			if (!next_d) return nullptr;
 			auto inod = alloc_inode(current->d_inode->i_sb);
 			inod->i_mode = InodeMode(*current->d_inode->i_sb, I_DIRECTORY); // Mount points are always directories
 			if (!InitializeRootFsInode(*inod, next_d)) { KASSERT(DetachDentry(next_d)); delete next_d; return nullptr; } // RootFs: retain the directory entry through its handle.
 			next_d->d_inode = inod;
+			++current->d_inode->i_nlink;
 		}
 
 		// Crossing mount points if we are traversing
@@ -1694,11 +1799,9 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	sb->permissions = permissions;
 	mount_state->read_only = permissions.read_only;
 	mount_state->no_execute = permissions.no_execute;
-	sb->next = super_blocks;
-	super_blocks = sb;
-	
 	// Create new root dentry for this mount
 	vfs_dentry* s_root = alloc_dentry(nullptr, target->d_name);
+	if (!s_root) { delete sb; return false; }
 	s_root->d_inode = alloc_inode(sb);
 	s_root->d_inode->i_mode = InodeMode(*sb, I_DIRECTORY);
 
@@ -1709,11 +1812,16 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	void* root_handler = fs->search("/", &root_args);
 	if (root_handler) {
 		byte* saved_handler = new byte[128];
+		if (!saved_handler) { delete s_root; delete sb; return false; }
 		MemCopyN(saved_handler, root_h_buf, 128);
-		s_root->d_inode->internal_handler = saved_handler;
+		s_root->d_inode->handle_owner = SharedPtr<byte>(saved_handler, DefaultDelete<byte[]>());
+		if (!s_root->d_inode->handle_owner) { delete s_root; delete sb; return false; }
+		s_root->d_inode->internal_handler = s_root->d_inode->handle_owner.get();
 	}
 	
 	sb->s_root = s_root;
+	sb->next = super_blocks;
+	super_blocks = sb;
 	s_root->d_mounted_on = target; // Store reverse link for path reconstruction
 	target->d_mounts = s_root;
 	
@@ -1747,6 +1855,7 @@ bool Filesys::Unmount(const char* target_path) {
 		if (!target || !target->d_mounts) return false;
 
 		vfs_dentry* s_root = target->d_mounts;
+		if (HasChildMount(s_root)) return false;
 		vfs_super_block* sb = s_root->d_inode->i_sb;
 		mount_state = sb->mount_state;
 		if (mount_state) mount_state->detached = true;
@@ -2017,12 +2126,17 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 	const stduint access = mode == O_RDONLY ? AccessRead :
 		mode == O_WRONLY ? AccessWrite : AccessRead | AccessWrite;
 	// Serialize truncation with shared-file copying before taking vfs_lock.
+	OptionalWriteRequestLock request_guard(flags & O_TRUNC);
 	OptionalSharedFileCopyLock copy_guard(flags & O_TRUNC);
 	MutexLocal guard(&vfs_lock);
 	if (credentials && pathname && *pathname != '/' &&
 		!IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* dentry = nullptr;
-	const int lookup = ResolvePath(pathname, base, credentials, dentry);
+	auto missing_name = uni::make_unique<char[]>(VFS_MAX_FILENAME);
+	if (!missing_name) return -ENOMEM;
+	vfs_dentry* missing_parent = nullptr;
+	const int lookup = ResolvePath(pathname, base, credentials, dentry,
+		!((flags & O_CREAT) && (flags & O_EXCL)), &missing_parent, missing_name.get());
 	// Only an absent entry is eligible for creation.
 	if (lookup < 0 && (lookup != -ENOENT || !(flags & O_CREAT))) return lookup;
 	uni::UniquePtr<vfs_file> file(new vfs_file());
@@ -2051,8 +2165,9 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 	else {
 		vfs_dentry* parent = nullptr;
 		const char* name = nullptr;
-		const int status = ResolveParentAndName(pathname, base, credentials, &parent, &name);
-		if (status < 0) return status;
+		if (!missing_parent) return -ENOENT;
+		parent = missing_parent;
+		name = missing_name.get();
 		if (!parent->d_inode || (parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY)
 			return -ENOTDIR;
 		auto* sb = parent->d_inode->i_sb;
@@ -2064,6 +2179,7 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 
 		const stduint type = flags & O_DIRECTORY ? I_DIRECTORY : I_REGULAR;
 		if (type == I_DIRECTORY && (access & AccessWrite)) return -EISDIR;
+		if (type == I_DIRECTORY && parent->d_inode->i_nlink_valid && parent->d_inode->i_nlink == ~uint32(0)) return -EMLINK;
 		auto inode = alloc_inode(sb);
 		// Parent permissions authorize creation; the new mode applies to later opens, not the initial fd.
 		FilesysCreateAttributes attributes;
@@ -2080,23 +2196,26 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 
 		// Pass only the leaf name and the parent directory handle to the backend.
 		FilesysCreateParameter parameter;
-		parameter.handler = parent->d_inode->internal_handler;
+		parameter.handler = parent->d_inode->handle_owner;
 		parameter.attributes = &attributes;
 		if (!sb->fs->create(name, flags, parameter)) {
 			delete dentry;
 			return -EIO;
 		}
-		inode->internal_handler = parameter.handler;
+		inode->handle_owner = parameter.handler;
+		inode->internal_handler = inode->handle_owner.get();
 		if (sb->fs == &global_rootfs_driver) {
-			auto* node = static_cast<RootFsNode*>(parameter.handler);
-			node->entry = dentry;
-			inode->destroy_handler = DestroyRootFsNode;
+			auto* node = reinterpret_cast<RootFsNode*>(parameter.handler.get());
+			node->entry = type == I_DIRECTORY ? dentry : nullptr;
+			inode->i_nlink = type == I_DIRECTORY ? 2 : 1;
+			inode->i_nlink_valid = true;
 			inode->i_uid = attributes.uid;
 			inode->i_gid = attributes.gid;
 			inode->i_mode = type | attributes.mode;
 		}
 		dentry->d_inode = inode;
 		AppendDentry(parent, dentry);
+		if (type == I_DIRECTORY && parent->d_inode->i_nlink_valid) ++parent->d_inode->i_nlink;
 		file->f_inode = inode;
 	}
 	file->f_mode = flags;
@@ -2143,7 +2262,7 @@ int Filesys::Read(vfs_file* file, void* buf, stduint count) {
 	return bytes;
 }
 
-int Filesys::Write(vfs_file* file, const void* buf, stduint count) {
+int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_locked) {
 	if (!file || !file->f_inode) return -1;
 	if ((file->f_inode->i_mode & I_TYPE_MASK) == I_NAMED_PIPE) {
 		return Filesys::WritePipe(file, buf, count);
@@ -2154,6 +2273,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count) {
 		return Filesys::SendSocket(file, buf, count, nullptr);
 	}
 	const bool regular = (file->f_inode->i_mode & I_TYPE_MASK) == I_REGULAR;
+	OptionalWriteRequestLock request_guard(regular && !request_locked);
 	OptionalSharedFileCopyLock copy_guard(regular);
 	MutexLocal guard(&vfs_lock);
 	#if CONFIG_ENABLE_MMU
@@ -2171,6 +2291,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count) {
 		}
 	}
 
+	if (regular && (file->f_mode & O_APPEND)) file->f_pos = file->f_inode->i_size;
 	const stduint write_position = file->f_pos;
 	const stduint old_size = file->f_inode->i_size;
 	const bool fill_gap = regular && count && write_position > old_size;
@@ -2238,6 +2359,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count) {
 
 bool Filesys::Truncate(vfs_file* file, stduint size) {
 	if (!file || !file->f_inode) return false;
+	OptionalWriteRequestLock request_guard(true);
 	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
 	int mode = file->f_mode & O_ACCMODE;
@@ -2329,34 +2451,43 @@ int Filesys::Enumer(vfs_file* file, void* buf, stduint count, ProcessBlock* pb) 
 
 bool Filesys::Remove(const char* pathname, vfs_dentry* base,
 	const ProcessCredentials* credentials, uint64 cwd_identity) {
+	return Unlink(pathname, base, credentials, cwd_identity) == 0;
+}
+
+int Filesys::Unlink(const char* pathname, vfs_dentry* base,
+	const ProcessCredentials* credentials, uint64 cwd_identity) {
+	if (!pathname || !*pathname) return -ENOENT;
 	MutexLocal guard(&vfs_lock);
 	if (credentials && pathname && *pathname != '/' &&
-		!IsLinkedWorkingDirectory(base, cwd_identity)) return false;
+		!IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* dentry = nullptr;
-	if (ResolvePath(pathname, base, credentials, dentry) < 0 ||
-		!dentry->d_inode || !dentry->d_parent || dentry->d_mounts) return false;
-	if ((dentry->d_inode->i_mode & I_TYPE_MASK) != I_REGULAR) return false;
+	const int lookup = ResolveEntryPath(pathname, base, credentials, dentry);
+	if (lookup < 0) return lookup;
+	if (!dentry->d_inode) return -ENOENT;
+	if (!dentry->d_parent || dentry->d_mounts || dentry->d_mounted_on) return -EBUSY;
+	if ((dentry->d_inode->i_mode & I_TYPE_MASK) == I_DIRECTORY) return -EISDIR;
+	if ((dentry->d_inode->i_mode & I_TYPE_MASK) != I_REGULAR && (dentry->d_inode->i_mode & I_TYPE_MASK) != I_LNK) return -ENOTSUP;
 	// Unlink changes the parent directory entry, so its permissions govern removal.
 	if (!dentry->d_parent->d_inode ||
 		!MayAccess(*dentry->d_parent->d_inode, credentials, AccessWrite | AccessSearch))
-		return false;
+		return -EACCES;
 	if (!MayRemoveStickyEntry(*dentry->d_parent->d_inode, *dentry->d_inode, credentials))
-		return false;
+		return -EPERM;
 
 	auto inode = dentry->d_inode;
-	if (!inode->i_sb || inode->i_sb->permissions.read_only) return false;
+	if (!inode->i_sb) return -ESTALE;
+	if (inode->i_sb->permissions.read_only) return -EROFS;
 	FilesysTrait* fs = GetInodeFilesystem(inode.get());
 	char relative_path[256];
-	if (!fs || !BuildMountRelativePath(dentry, relative_path,
-		sizeof(relative_path))) return false;
-	if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->unlink(relative_path, inode->internal_handler)) return false;
+	if (!fs) return -EIO;
+	if (!BuildMountRelativePath(dentry, relative_path, sizeof(relative_path))) return -ENAMETOOLONG;
+	if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->unlink(relative_path, inode->internal_handler)) return -EIO;
 
 	KASSERT(DetachDentry(dentry));
-	inode->is_unlinked = true;
-	inode->i_sb = nullptr;
+	RetireNameUnlocked(*inode);
 	dentry->d_inode.reset();
 	delete dentry;
-	return true;
+	return 0;
 }
 
 // Serialize final inode destruction with namespace and allocation updates.
@@ -2381,7 +2512,7 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	MutexLocal guard(&vfs_lock);
 	if (*pathname != '/' && !IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* entry = nullptr;
-	const int status = ResolvePath(pathname, base, credentials, entry);
+	const int status = ResolveEntryPath(pathname, base, credentials, entry);
 	if (status < 0) return status;
 	if (!entry->d_inode || (entry->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
 	if (entry == vfs_root || !entry->d_parent || entry->d_mounts || entry->d_mounted_on) return -EBUSY;
@@ -2408,8 +2539,11 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	default: return -EIO;
 	}
 	KASSERT(DetachDentry(entry));
-	inode->is_unlinked = true;
-	inode->i_sb = nullptr;
+	if (parent->d_inode->i_nlink_valid) {
+		KASSERT(parent->d_inode->i_nlink > 2);
+		--parent->d_inode->i_nlink;
+	}
+	RetireNameUnlocked(*inode);
 	entry->d_inode.reset();
 	delete entry;
 	return 0;
@@ -2420,7 +2554,7 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	MutexLocal guard(&vfs_lock);
 	if (credentials && (*source != '/' || *destination != '/') && !IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* source_dentry = nullptr;
-	const int source_lookup = ResolvePath(source, base, credentials, source_dentry);
+	const int source_lookup = ResolveEntryPath(source, base, credentials, source_dentry);
 	if (source_lookup < 0) return source_lookup;
 	if (!source_dentry->d_inode || source_dentry == vfs_root || !source_dentry->d_parent ||
 		source_dentry->d_mounts || source_dentry->d_mounted_on) return -EBUSY;
@@ -2437,7 +2571,7 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	if (!destination_parent->d_inode || !destination_parent->d_inode->i_sb ||
 		(destination_parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
 	vfs_dentry* existing_destination = nullptr;
-	const int destination_lookup = ResolvePath(destination, base, credentials, existing_destination);
+	const int destination_lookup = ResolveEntryPath(destination, base, credentials, existing_destination);
 	if (destination_lookup < 0 && destination_lookup != -ENOENT) return destination_lookup;
 	// Keep references inside the lock's lifetime so final reclamation cannot race namespace updates.
 	auto source_inode = source_dentry->d_inode;
@@ -2465,7 +2599,7 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	if (source_attributes < 0) return source_attributes;
 	if (!MayRemoveStickyEntry(*source_parent->d_inode, *source_inode, credentials)) return -EPERM;
 	const stduint source_type = source_inode->i_mode & I_TYPE_MASK;
-	if (source_type != I_REGULAR && source_type != I_DIRECTORY) return -ENOTSUP;
+	if (source_type != I_REGULAR && source_type != I_DIRECTORY && source_type != I_LNK) return -ENOTSUP;
 	FilesysTrait* fs = GetInodeFilesystem(source_inode.get());
 	if (!fs || fs == &global_devfs || !source_inode->internal_handler) return -ENOTSUP;
 	if (fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
@@ -2476,7 +2610,7 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 		const stduint target_type = target_inode->i_mode & I_TYPE_MASK;
 		if (source_type == I_DIRECTORY && target_type != I_DIRECTORY) return -ENOTDIR;
 		if (source_type != I_DIRECTORY && target_type == I_DIRECTORY) return -EISDIR;
-		if (target_type != I_REGULAR && target_type != I_DIRECTORY) return -ENOTSUP;
+		if (target_type != I_REGULAR && target_type != I_DIRECTORY && target_type != I_LNK) return -ENOTSUP;
 		if (!target_inode->internal_handler) return -EIO;
 		if (target_type == I_DIRECTORY) {
 			if (existing_destination->d_first_child) return -ENOTEMPTY;
@@ -2499,6 +2633,8 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	StrCopy(final_name, existing_destination ? existing_destination->d_name : destination_name);
 	if (!BuildMountRelativePath(source_dentry, source_path, 256) ||
 		!BuildMountRelativeChildPath(destination_parent, final_name, destination_path, 256)) return -ENAMETOOLONG;
+	if (source_type == I_DIRECTORY && source_parent != destination_parent && !target_inode &&
+		destination_parent->d_inode->i_nlink_valid && destination_parent->d_inode->i_nlink == ~uint32(0)) return -EMLINK;
 	FilesysRenameParameter parameter;
 	parameter.handler = source_inode->internal_handler;
 	parameter.replaced_handler = target_inode ? target_inode->internal_handler : nullptr;
@@ -2506,14 +2642,24 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	// Backend commit is complete; publish links without reallocating or transferring either inode's identity.
 	if (target_inode) {
 		KASSERT(DetachDentry(existing_destination));
-		target_inode->is_unlinked = true;
-		target_inode->i_sb = nullptr;
+		if ((target_inode->i_mode & I_TYPE_MASK) == I_DIRECTORY && destination_parent->d_inode->i_nlink_valid) {
+			KASSERT(destination_parent->d_inode->i_nlink > 2);
+			--destination_parent->d_inode->i_nlink;
+		}
+		RetireNameUnlocked(*target_inode);
 		existing_destination->d_inode.reset();
 		delete existing_destination;
 	}
 	if (source_parent != destination_parent) {
 		KASSERT(DetachDentry(source_dentry));
 		AppendDentry(destination_parent, source_dentry);
+		if (source_type == I_DIRECTORY) {
+			if (source_parent->d_inode->i_nlink_valid) {
+				KASSERT(source_parent->d_inode->i_nlink > 2);
+				--source_parent->d_inode->i_nlink;
+			}
+			if (destination_parent->d_inode->i_nlink_valid) ++destination_parent->d_inode->i_nlink;
+		}
 	}
 	StrCopy(source_dentry->d_name, final_name);
 	return 0;

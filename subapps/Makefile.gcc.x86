@@ -24,6 +24,9 @@ UNIS_UTIL_C_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.c)
 UNIS_UTIL_CPP_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.cpp)
 UNIS_UTIL_APPS = $(sort $(addprefix $(BIN_DIR)/,$(basename $(notdir $(UNIS_UTIL_C_SRCS) $(UNIS_UTIL_CPP_SRCS)))))
 
+TEST_CPP_SRCS = $(wildcard subapps/_test/*.cpp)
+TEST_APPS = $(addprefix $(BIN_DIR)/test_,$(basename $(notdir $(TEST_CPP_SRCS))))
+
 # ---- COTL INIT ---- #
 # ---- UNIS UTIL ---- #
 # ---- MCCA UTIL ---- #
@@ -38,6 +41,7 @@ all: $(BIN_DIR) \
 	$(BIN_DIR)/fault \
 	\
 	$(BIN_DIR)/test \
+	$(TEST_APPS) \
 	$(BIN_DIR)/testudp \
 	$(BIN_DIR)/testtcp \
 	$(BIN_DIR)/testvmci \
@@ -75,6 +79,10 @@ $(BIN_DIR)/init: subapps/init.cpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
 $(BIN_DIR)/test: subapps/test.cpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
 	@echo "MK subtest"
 	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ subapps/test.cpp $(MCCA_X86_LDLIBS)
+
+$(TEST_APPS): $(BIN_DIR)/test_%: subapps/_test/%.cpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
+	@echo "MK test_$*"
+	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ $< $(MCCA_X86_LDLIBS)
 
 $(BIN_DIR)/testudp: subapps/testudp.cpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
 	@echo "MK testudp"

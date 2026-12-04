@@ -96,6 +96,12 @@ enum class FilemanMsg {
 	PERMIT,
 	RENAME,
 	INITIALIZE_FREETYPE,
+	SYMLINK,
+	READLINK,
+	LSTAT,
+	LINK,
+	STAT_LINKS,
+	LSTAT_LINKS,
 };
 
 #include <c/API-POSIX/fcntl.h>
@@ -104,9 +110,9 @@ struct inode;
 namespace uni { struct vfs_dentry; struct vfs_inode; }
 namespace uni { struct vfs_file; }
 struct FileDescriptor {
-	int fd_mode = 0; /**< R or W */
-	int fd_pos = 0; /**< Current position for R/W. */
-	uni::vfs_file* vfile = nullptr; /**< Ptr to the VFS file */
+	uni::SharedPtr<uni::vfs_file> owner;
+	uni::vfs_file* vfile = nullptr; // Borrowed alias, valid while owner is retained.
+	bool reserved = false;
 };
 
 #define	INVALID_INODE 0

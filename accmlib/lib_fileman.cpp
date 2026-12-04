@@ -133,14 +133,15 @@ char* getcwd(char* buf, size_t size) {
 
 #include <dirent.h>
 
-// Both stat entry points translate the same PROP snapshot and leave the caller's output untouched on failure.
+// All stat entry points translate the same PROP snapshot and leave the caller's output untouched on failure.
 static int QueryFileStatus(stduint object, file_property_query_t query, struct stat* buf) {
 	if (!buf) {
 		errno = EFAULT;
 		return -1;
 	}
-	file_status_t result{};
-	const auto status = stdsint(syscall(syscall_t::PROP, object, _IMM(&result), _IMM(query)));
+	file_status_links_t snapshot{};
+	auto& result = snapshot.status;
+	const auto status = stdsint(syscall(syscall_t::PROP, object, _IMM(&snapshot), _IMM(query)));
 	if (status < 0) {
 		errno = int(-status);
 		return -1;
@@ -157,6 +158,8 @@ static int QueryFileStatus(stduint object, file_property_query_t query, struct s
 	converted.st_mode = result.basic.mode;
 	converted.st_uid = owner;
 	converted.st_gid = group;
+	converted.st_nlink_valid = snapshot.nlink_valid;
+	converted.st_nlink = snapshot.nlink_valid ? snapshot.nlink : 0;
 	if (result.basic.modified_valid) {
 		struct tm date = {};
 		date.tm_year = result.basic.modified.year - 1900;
@@ -173,11 +176,31 @@ static int QueryFileStatus(stduint object, file_property_query_t query, struct s
 }
 
 int fstat(int fd, struct stat* buf) {
-	return QueryFileStatus(stduint(fd), file_property_query_t::Descriptor, buf);
+	return QueryFileStatus(stduint(fd), file_property_query_t::DescriptorLinks, buf);
+}
+
+int link(const char* oldpath, const char* newpath) {
+	const auto status = stdsint(syscall(syscall_t::MOVE, _IMM(oldpath), _IMM(newpath), _IMM(file_move_operation_t::CreateHardlink)));
+	if (status >= 0) return int(status);
+	errno = int(-status);
+	return -1;
+}
+
+int symlink(const char* target, const char* path) {
+	return int(PosixIoResult(stdsint(syscall(syscall_t::MOVE, _IMM(target), _IMM(path), _IMM(file_move_operation_t::CreateSymlink)))));
+}
+
+stdsint readlink(const char* path, char* buffer, stduint capacity) {
+	file_readlink_request_t request{buffer, capacity};
+	return PosixIoResult(stdsint(syscall(syscall_t::PROP, _IMM(path), _IMM(&request), _IMM(file_property_query_t::ReadLink))));
+}
+
+int lstat(const char* path, struct stat* buf) {
+	return QueryFileStatus(_IMM(path), file_property_query_t::PathNoFollowLinks, buf);
 }
 
 int stat(const char* path, struct stat* buf) {
-	return QueryFileStatus(_IMM(path), file_property_query_t::Path, buf);
+	return QueryFileStatus(_IMM(path), file_property_query_t::PathLinks, buf);
 }
 
 // PROP returns negative errno values for every permission update failure.
@@ -275,7 +298,7 @@ struct dirent *readdir(DIR *dirp) {
 	dirp->current_entry.d_ino = 1;
 	dirp->current_entry.d_off = 0;
 	dirp->current_entry.d_reclen = sizeof(struct dirent);
-	dirp->current_entry.d_type = kde.is_dir ? DT_DIR : DT_REG;
+	dirp->current_entry.d_type = kde.is_dir ? DT_DIR : DT_UNKNOWN;
 
 	stduint name_len = 0;
 	while (name_len < 255 && kde.name[name_len]) {
@@ -325,9 +348,8 @@ int rmdir(const char* pathname) {
 }
 
 int unlink(const char* pathname) {
-	// Call DELF system call: returns 1 for success, 0 for failure
-	int ret = syscall(syscall_t::DELF, _IMM(pathname), nil, nil);
-	return ret > 0 ? 0 : -1;
+	return int(PosixIoResult(stdsint(syscall(syscall_t::DELF, _IMM(pathname),
+		_IMM(file_remove_operation_t::UnlinkStatus), nil))));
 }
 
 // Convert the kernel's negative errno result to the public rename convention.

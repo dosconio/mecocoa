@@ -5,6 +5,9 @@
 #include <c/ISO_IEC_STD/signal.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <c/ISO_IEC_STD/errno.h>
@@ -21,6 +24,18 @@ static bool RenameContents(const char* path, const char* expected) {
 	const int got = int(read(fd, buffer, sizeof(buffer)));
 	close(fd);
 	return got == length && !StrCompare(buffer, expected);
+}
+
+// Enumerate the backend directory so a cached pathname cannot hide an early end marker.
+static bool DirectoryContains(const char* path, const char* name) {
+	DIR* directory = opendir(path);
+	if (!directory) return false;
+	bool found = false;
+	while (auto* entry = readdir(directory)) {
+		if (!StrCompare(entry->d_name, name)) { found = true; break; }
+	}
+	closedir(directory);
+	return found;
 }
 
 // Use an exclusively created directory and never reuse or truncate pre-existing test data.
@@ -57,13 +72,26 @@ static int TestRename(const char* base) {
 		const int absent = open(source, O_RDONLY);
 		if (absent >= 0) { close(absent); break; }
 		if (errno != ENOENT) break;
-		step = "type mismatch and nonempty directory";
-		if (mkdir(left, 0700) || mkdir(right, 0700)) break;
+		step = "mkdir left";
+		if (mkdir(left, 0700)) break;
+		step = "preserve later entries when reusing deleted directory slots";
+		if (!DirectoryContains(root, names[1])) break;
+		step = "mkdir right";
+		if (mkdir(right, 0700)) break;
+		step = "file over directory (expected EISDIR)";
+		errno = 0;
 		if (rename(target, left) != -1 || errno != EISDIR) break;
+		step = "directory over file (expected ENOTDIR)";
+		errno = 0;
 		if (rename(left, target) != -1 || errno != ENOTDIR) break;
+		step = "create right/child";
 		child_fd = open(child, O_CREAT | O_EXCL | O_RDWR, 0600);
-		if (child_fd < 0 || rename(left, right) != -1 || errno != ENOTEMPTY) break;
+		if (child_fd < 0) break;
+		step = "directory over nonempty directory (expected ENOTEMPTY)";
+		errno = 0;
+		if (rename(left, right) != -1 || errno != ENOTEMPTY) break;
 		close(child_fd); child_fd = -1;
+		step = "unlink right/child";
 		if (unlink(child)) break;
 		step = "replace an empty directory and move across parents";
 		if (rename(left, right) || rename(target, moved) || !RenameContents(moved, "NEW")) break;
@@ -90,12 +118,437 @@ static int TestRename(const char* base) {
 	return passed ? 0 : 1;
 }
 
+static bool HardlinkCount(const char* path, uint32 count, stduint type) {
+	struct stat info{};
+	return lstat(path, &info) == 0 && info.st_nlink_valid &&
+		info.st_nlink == count && (info.st_mode & S_IFMT) == type;
+}
+
+static int TestHardlink(const char* base) {
+	if (!base || !*base || StrLength(base) > 380) {
+		outsfmt("hardlink test failed: invalid base directory\n\r");
+		return 1;
+	}
+	auto* paths = static_cast<char*>(malloc(18 * 512));
+	if (!paths) {
+		outsfmt("hardlink test failed: allocate paths (errno=%d)\n\r", ENOMEM);
+		return 1;
+	}
+	char* root = paths;
+	snprintf(root, 512, "%s/hardlink-%u", base, unsigned(getpid()));
+	if (mkdir(root, 0700)) {
+		const int error = errno;
+		outsfmt("hardlink test failed: mkdir %s (errno=%d)\n\r", root, error);
+		free(paths);
+		return 1;
+	}
+	static const char* names[] = {"original.txt", "alias.txt", "sub", "sub/alias.txt",
+		"replacement.txt", "moving.txt", "replacement-alias.txt", "symbolic",
+		"symbolic-alias", "other", "other/child", "sub/child", "targetdir",
+		"blocked", "blocked/hidden", "blocked/new", "cross"};
+	for (unsigned i = 0; i < 17; ++i) snprintf(paths + (i + 1) * 512, 512, "%s/%s", root, names[i]);
+	char* original = paths + 512;
+	char* alias = paths + 1024;
+	char* sub = paths + 1536;
+	char* nested = paths + 2048;
+	char* replacement = paths + 2560;
+	char* moving = paths + 3072;
+	char* backup = paths + 3584;
+	char* symbolic = paths + 4096;
+	char* symalias = paths + 4608;
+	char* other = paths + 5120;
+	char* child = paths + 5632;
+	char* moved_dir = paths + 6144;
+	char* target_dir = paths + 6656;
+	char* blocked = paths + 7168;
+	char* hidden = paths + 7680;
+	char* denied_name = paths + 8192;
+	char* cross = paths + 8704;
+	int fd = -1, independent = -1, duplicate = -1, temporary = -1;
+	char* mapping = static_cast<char*>(MAP_FAILED);
+	bool passed = false;
+	const char* step = "create original file and directory";
+	do {
+		if (!HardlinkCount(root, 2, S_IFDIR) || mkdir(sub, 0700) || !HardlinkCount(root, 3, S_IFDIR)) break;
+		fd = open(original, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "HARD", 4) != 4 || !HardlinkCount(original, 1, S_IFREG)) break;
+		step = "three names share content and link count";
+		if (link(original, alias) || !HardlinkCount(original, 2, S_IFREG) || link(original, nested)) break;
+		if (!HardlinkCount(original, 3, S_IFREG) || !HardlinkCount(alias, 3, S_IFREG) ||
+			!HardlinkCount(nested, 3, S_IFREG) || !HardlinkCount(sub, 2, S_IFDIR)) break;
+		if (!RenameContents(alias, "HARD") || !RenameContents(nested, "HARD")) break;
+		step = "independent opens and shared dup offsets";
+		independent = open(alias, O_RDWR);
+		duplicate = dup(fd);
+		char ch = 0;
+		if (independent < 0 || duplicate < 0 || lseek(fd, 0, SEEK_SET) != 0 ||
+			read(duplicate, &ch, 1) != 1 || ch != 'H' || lseek(fd, 0, SEEK_CUR) != 1 ||
+			lseek(independent, 0, SEEK_CUR) != 0) break;
+		if (write(independent, "LINK", 4) != 4 || !RenameContents(nested, "LINK")) break;
+		close(duplicate); duplicate = -1;
+		close(independent); independent = -1;
+		step = "truncate and permissions through another name";
+		temporary = open(alias, O_WRONLY | O_TRUNC);
+		if (temporary < 0 || write(temporary, "ONE", 3) != 3) break;
+		close(temporary); temporary = -1;
+		struct stat info{};
+		if (!RenameContents(original, "ONE") || stat(nested, &info) || info.st_size != 3 ||
+			chmod(alias, 0640) || stat(original, &info) || (info.st_mode & 0777) != 0640 ||
+			chmod(nested, 0600)) break;
+		if (lseek(fd, 0, SEEK_SET) != 0 || write(fd, "HARD", 4) != 4) break;
+		step = "rename identical inodes and replace one of several target names";
+		if (rename(alias, nested) || !HardlinkCount(alias, 3, S_IFREG) || !HardlinkCount(nested, 3, S_IFREG)) break;
+		temporary = open(replacement, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (temporary < 0 || write(temporary, "OLD", 3) != 3 || link(replacement, backup)) break;
+		close(temporary); temporary = -1;
+		if (link(original, moving) || rename(moving, replacement) || !HardlinkCount(original, 4, S_IFREG) ||
+			!HardlinkCount(backup, 1, S_IFREG) || !RenameContents(backup, "OLD") ||
+			!RenameContents(replacement, "HARD") || unlink(replacement) || unlink(backup)) break;
+		step = "link the symbolic link itself";
+		if (symlink("original.txt", symbolic) || link(symbolic, symalias) ||
+			!HardlinkCount(symbolic, 2, S_IFLNK) || !HardlinkCount(symalias, 2, S_IFLNK)) break;
+		char text[16] = {};
+		if (readlink(symalias, text, sizeof(text)) != 12 || !RenameContents(symalias, "HARD") ||
+			unlink(symbolic) || !HardlinkCount(symalias, 1, S_IFLNK) || unlink(symalias)) break;
+		step = "directory counts across moves and replacement";
+		if (mkdir(other, 0700) || mkdir(child, 0700) || !HardlinkCount(other, 3, S_IFDIR) ||
+			rename(child, moved_dir) || !HardlinkCount(other, 2, S_IFDIR) || !HardlinkCount(sub, 3, S_IFDIR) ||
+			mkdir(target_dir, 0700) || !HardlinkCount(root, 5, S_IFDIR) || rename(moved_dir, target_dir) ||
+			!HardlinkCount(root, 5, S_IFDIR) || !HardlinkCount(sub, 2, S_IFDIR) ||
+			rmdir(target_dir) || rmdir(other) || !HardlinkCount(root, 3, S_IFDIR)) break;
+		step = "reject an existing name";
+		errno = 0;
+		if (link(original, alias) != -1 || errno != EEXIST || !HardlinkCount(original, 3, S_IFREG)) break;
+		step = "reject a directory hard link";
+		errno = 0;
+		if (link(sub, moving) != -1 || errno != EPERM) break;
+		step = "reject a missing source";
+		errno = 0;
+		if (link(moving, backup) != -1 || errno != ENOENT) break;
+		if (getuid() != 0) {
+			step = "ordinary-user permission denials";
+			if (chmod(original, 0000)) break;
+			errno = 0;
+			temporary = open(alias, O_RDONLY);
+			const bool denied = temporary < 0 && errno == EACCES;
+			const bool linked = link(original, moving) == 0;
+			const bool restored = chmod(original, 0600) == 0;
+			if (temporary >= 0) { close(temporary); temporary = -1; }
+			if (!denied || !linked || !restored || unlink(moving)) break;
+			if (mkdir(blocked, 0700)) break;
+			temporary = open(hidden, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+			if (temporary < 0) break;
+			close(temporary); temporary = -1;
+			if (chmod(blocked, 0500)) break;
+			errno = 0;
+			const bool unwritable = link(original, denied_name) == -1 && errno == EACCES;
+			if (chmod(blocked, 0600)) break;
+			errno = 0;
+			const bool unsearchable = link(hidden, moving) == -1 && errno == EACCES;
+			errno = 0;
+			const bool destination_denied = link(original, denied_name) == -1 && errno == EACCES;
+			const bool searchable = chmod(blocked, 0700) == 0;
+			if (!unwritable || !unsearchable || !destination_denied || !searchable ||
+				unlink(hidden) || rmdir(blocked)) break;
+		}
+		else outsfmt("hardlink permission-denial checks skipped for UID 0.\n\r");
+		step = "cross-mount rejection and unknown link counts";
+		if (stat("/md0", &info) == 0 && S_ISDIR(info.st_mode)) {
+			if (info.st_nlink_valid || info.st_nlink) break;
+			snprintf(cross, 512, "/md0/hardlink-%u", unsigned(getpid()));
+			step = "cross-mount destination lookup";
+			errno = 0;
+			const int lookup = lstat(cross, &info);
+			const int lookup_error = errno;
+			if (lookup == 0 || (lookup_error != ENOENT && lookup_error != EACCES)) break;
+			step = "cross-mount link rejection";
+			errno = 0;
+			const int result = link(original, cross);
+			const int error = errno;
+			if (result != -1) {
+				if (result == 0 && lookup_error == ENOENT) unlink(cross);
+				break;
+			}
+			if (lookup_error == EACCES) {
+				if (error != EACCES || getuid() == 0) break;
+			}
+			else if (error != EXDEV && (error != EACCES || getuid() == 0)) break;
+			if (error == EACCES)
+				outsfmt("hardlink EXDEV check skipped: /md0 permission denied; EACCES verified.\n\r");
+			if (lookup_error == ENOENT) {
+				step = "cross-mount rejection leaves no name";
+				errno = 0;
+				if (lstat(cross, &info) != -1 || errno != ENOENT) break;
+			}
+			if (!HardlinkCount(original, 3, S_IFREG)) break;
+		}
+		else outsfmt("hardlink cross-mount checks skipped: /md0 unavailable.\n\r");
+		step = "shared mapping through a different name";
+#if (defined(__i386__) || defined(__x86_64__)) && (!defined(CONFIG_ENABLE_MMU) || CONFIG_ENABLE_MMU)
+		mapping = static_cast<char*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+		if (mapping == MAP_FAILED || mapping[0] != 'H') break;
+		mapping[0] = 'S';
+		if (!RenameContents(alias, "SARD")) break;
+		temporary = open(nested, O_WRONLY);
+		if (temporary < 0 || write(temporary, "HARD", 4) != 4 || mapping[0] != 'H') break;
+		close(temporary); temporary = -1;
+#else
+		outsfmt("hardlink mapping checks skipped on this architecture.\n\r");
+#endif
+		step = "unlink each name while retaining fd and mapping";
+		if (unlink(original) || !HardlinkCount(alias, 2, S_IFREG) || !RenameContents(nested, "HARD") ||
+			unlink(alias) || !HardlinkCount(nested, 1, S_IFREG) || unlink(nested) ||
+			fstat(fd, &info) || !info.st_nlink_valid || info.st_nlink != 0) break;
+		errno = 0;
+		if (stat(original, &info) != -1 || errno != ENOENT) break;
+		if (lseek(fd, 0, SEEK_SET) != 0 || write(fd, "LIVE", 4) != 4) break;
+		if (mapping != MAP_FAILED && mapping[0] != 'L') break;
+		temporary = open(original, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (temporary < 0 || write(temporary, "NEW", 3) != 3 ||
+			!HardlinkCount(original, 1, S_IFREG) || fstat(fd, &info) || info.st_nlink != 0) break;
+		close(temporary); temporary = -1;
+		close(fd); fd = -1;
+		if (mapping != MAP_FAILED) {
+			if (mapping[0] != 'L' || munmap(mapping, 4096)) break;
+			mapping = static_cast<char*>(MAP_FAILED);
+		}
+		if (!RenameContents(original, "NEW") || unlink(original) || rmdir(sub) || !HardlinkCount(root, 2, S_IFDIR)) break;
+		passed = true;
+	} while (false);
+	const int failure_errno = errno;
+	if (temporary >= 0) close(temporary);
+	if (duplicate >= 0) close(duplicate);
+	if (independent >= 0) close(independent);
+	if (fd >= 0) close(fd);
+	if (mapping != MAP_FAILED) munmap(mapping, 4096);
+	chmod(blocked, 0700);
+	unlink(denied_name); unlink(hidden);
+	unlink(symbolic); unlink(symalias); unlink(moving); unlink(replacement); unlink(backup);
+	unlink(original); unlink(alias); unlink(nested);
+	rmdir(child); rmdir(moved_dir); rmdir(target_dir); rmdir(blocked); rmdir(other); rmdir(sub);
+	const int cleanup = rmdir(root);
+	if (passed && cleanup) { passed = false; step = "cleanup"; }
+	if (passed) outsfmt("hardlink test passed\n\r");
+	else outsfmt("hardlink test failed: %s (errno=%d)\n\r", step, cleanup && !failure_errno ? errno : failure_errno);
+	free(paths);
+	return passed ? 0 : 1;
+}
+
+static int TestSymlink(const char* base) {
+	if (!base || StrLength(base) > 380) return 1;
+	auto* paths = static_cast<char*>(malloc(10 * 512));
+	if (!paths) return 1;
+	char* root = paths;
+	snprintf(root, 512, "%s/symlink-%u", base, unsigned(getpid()));
+	if (mkdir(root, 0700)) { free(paths); return 1; }
+	static const char* names[] = {"data", "relative", "absolute", "moved", "loop-a", "loop-b", "dir", "directory", "directory/data"};
+	for (unsigned i = 0; i < 9; ++i) snprintf(paths + (i + 1) * 512, 512, "%s/%s", root, names[i]);
+	char* data = paths + 512;
+	char* relative = paths + 1024;
+	char* absolute = paths + 1536;
+	char* moved = paths + 2048;
+	char* loop_a = paths + 2560;
+	char* loop_b = paths + 3072;
+	char* directory = paths + 3584;
+	char* dirlink = paths + 4096;
+	char* nested = paths + 4608;
+	const char* step = "create relative and absolute links";
+	bool passed = false;
+	int fd = -1;
+	do {
+		fd = open(data, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "LINK", 4) != 4) break;
+		close(fd); fd = -1;
+		if (symlink("data", relative) || symlink(data, absolute)) break;
+		step = "stat and lstat";
+		struct stat status{};
+		if (lstat(relative, &status) || !S_ISLNK(status.st_mode) || status.st_size != 4) break;
+		if (stat(relative, &status) || !S_ISREG(status.st_mode) || status.st_size != 4) break;
+		step = "readlink truncation without NUL";
+		char text[8] = {'?', '?', '?', '?', '?', '?', '?', '?'};
+		if (readlink(relative, text, 2) != 2 || text[0] != 'd' || text[1] != 'a' || text[2] != '?') break;
+		if (readlink(relative, text, sizeof(text)) != 4 || text[4] != '?') break;
+		if (!RenameContents(relative, "LINK") || !RenameContents(absolute, "LINK")) break;
+		step = "readlink rejects regular files and creation rejects existing links";
+		errno = 0;
+		if (readlink(data, text, sizeof(text)) != -1 || errno != EINVAL) break;
+		errno = 0;
+		if (symlink("other", relative) != -1 || errno != EEXIST) break;
+		if (getuid() != 0) {
+			step = "target permissions";
+			if (chmod(data, 0000)) break;
+			fd = open(relative, O_RDONLY);
+			const bool denied = fd < 0 && errno == EACCES;
+			const bool restored = chmod(data, 0600) == 0;
+			if (!denied || !restored) break;
+			step = "directory search permissions";
+			if (chmod(root, 0000)) break;
+			const bool blocked = stat(relative, &status) == -1 && errno == EACCES;
+			const bool searchable = chmod(root, 0700) == 0;
+			if (!blocked || !searchable) break;
+		}
+		else outsfmt("symlink permission-denial checks skipped for UID 0.\n\r");
+		step = "exclusive creation and rename the link itself";
+		errno = 0;
+		fd = open(relative, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd >= 0 || errno != EEXIST || rename(relative, moved)) break;
+		if (lstat(moved, &status) || !S_ISLNK(status.st_mode) || !RenameContents(data, "LINK")) break;
+		if (symlink("missing", relative)) break;
+		errno = 0;
+		if (stat(relative, &status) != -1 || errno != ENOENT || lstat(relative, &status)) break;
+		step = "replace a dangling link without following it";
+		if (rename(moved, relative) || !RenameContents(relative, "LINK")) break;
+		step = "unlink does not remove target";
+		if (unlink(relative) || !RenameContents(data, "LINK")) break;
+		step = "create through a dangling link";
+		if (unlink(data)) break;
+		fd = open(absolute, O_CREAT | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "NEW", 3) != 3) break;
+		close(fd); fd = -1;
+		if (!RenameContents(data, "NEW") || lstat(absolute, &status) || !S_ISLNK(status.st_mode)) break;
+		step = "link cycles";
+		if (symlink("loop-b", loop_a) || symlink("loop-a", loop_b)) break;
+		errno = 0;
+		if (stat(loop_a, &status) != -1 || errno != ELOOP) break;
+		if (lstat(loop_a, &status) || !S_ISLNK(status.st_mode)) break;
+		step = "directory links and trailing slash";
+		if (mkdir(directory, 0700) || symlink(".", dirlink)) break;
+		if (!RenameContents(nested, "NEW")) break;
+		errno = 0;
+		if (rmdir(dirlink) != -1 || errno != ENOTDIR) break;
+		char* trailing = moved;
+		snprintf(trailing, 512, "%s/", dirlink);
+		errno = 0;
+		if (unlink(trailing) != -1 || errno != ENOTDIR) break;
+		step = "cross-mount directory target";
+		if (stat("/md0", &status) == 0 && S_ISDIR(status.st_mode)) {
+			if (symlink("/md0", relative) || lstat(relative, &status) || !S_ISLNK(status.st_mode)) break;
+			if (stat(relative, &status) || !S_ISDIR(status.st_mode) || unlink(relative)) break;
+		}
+		step = "self link";
+		if (unlink(loop_a) || symlink("loop-a", loop_a)) break;
+		errno = 0;
+		if (stat(loop_a, &status) != -1 || errno != ELOOP) break;
+		passed = true;
+	} while (false);
+	if (fd >= 0) close(fd);
+	if (!passed) outsfmt("symlink test failed: %s (errno=%d)\n\r", step, errno);
+	unlink(relative); unlink(absolute); unlink(loop_a); unlink(loop_b); unlink(dirlink); unlink(data);
+	rmdir(directory); rmdir(root);
+	free(paths);
+	if (passed) outsfmt("symlink test passed\n\r");
+	return passed ? 0 : 1;
+}
+
 // mnt33 fat16
+// Exercise shared open descriptions and whole-request append beyond Fileman's 16 KiB buffer.
+static int TestOpenDescription(const char* base) {
+	if (!base || StrLength(base) > 400) return 1;
+	auto* paths = static_cast<char*>(malloc(1024));
+	if (!paths) return 1;
+	snprintf(paths, 512, "%s/ofd-%u", base, unsigned(getpid()));
+	if (mkdir(paths, 0700)) { free(paths); return 1; }
+	char* path = paths + 512;
+	snprintf(path, 512, "%s/data", paths);
+	int fd = -1, copy = -1, target = -1;
+	bool passed = false;
+	const char* step = "create";
+	do {
+		fd = open(path, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "abcdef", 6) != 6 || lseek(fd, 0, SEEK_SET)) break;
+		step = "dup offset and flags";
+		copy = dup(fd);
+		char ch = 0;
+		if (copy < 0 || read(copy, &ch, 1) != 1 || ch != 'a' || read(fd, &ch, 1) != 1 || ch != 'b') break;
+		if (fcntl(copy, F_SETFL, O_APPEND) || !(fcntl(fd, F_GETFL) & O_APPEND)) break;
+		step = "dup2 and close one alias";
+		target = open(path, O_RDONLY);
+		if (target < 0 || dup2(fd, target) != target) break;
+		close(copy); copy = -1;
+		if (read(target, &ch, 1) != 1 || ch != 'c') break;
+		step = "fork offset and flags";
+		const pid_t child = fork();
+		if (child < 0) break;
+		if (!child) {
+			const bool ok = read(target, &ch, 1) == 1 && ch == 'd' && !fcntl(target, F_SETFL, 0);
+			close(fd); close(target);
+			_exit(ok ? 0 : 1);
+		}
+		siginfo_t status = {};
+		if (waitid(P_PID, child, &status, WEXITED) || status.si_pid != child || status.si_status) break;
+		if ((fcntl(fd, F_GETFL) & O_APPEND) || read(fd, &ch, 1) != 1 || ch != 'e') break;
+		step = "unlink errno and retained object";
+		errno = 0;
+		if (unlink(paths) != -1 || errno != EISDIR || unlink(path)) break;
+		errno = 0;
+		if (unlink(path) != -1 || errno != ENOENT || read(target, &ch, 1) != 1 || ch != 'f') break;
+		close(target); target = -1;
+		close(fd); fd = -1;
+		step = "independent append opens";
+		fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, mode_t(0600));
+		if (fd < 0) break;
+		const unsigned record_size = 32771;
+		auto* record = static_cast<char*>(malloc(record_size));
+		if (!record) break;
+		const pid_t writer = fork();
+		if (writer < 0) { free(record); break; }
+		if (!writer) {
+			close(fd);
+			const int output = open(path, O_WRONLY | O_APPEND);
+			for (unsigned i = 0; i < record_size; ++i) record[i] = 'B';
+			bool ok = output >= 0;
+			for (unsigned i = 0; ok && i < 4; ++i) ok = write(output, record, record_size) == record_size;
+			if (output >= 0) close(output);
+			free(record);
+			_exit(ok ? 0 : 1);
+		}
+		for (unsigned i = 0; i < record_size; ++i) record[i] = 'A';
+		bool ok = true;
+		for (unsigned i = 0; i < 4; ++i) if (write(fd, record, record_size) != record_size) ok = false;
+		status = {};
+		if (waitid(P_PID, writer, &status, WEXITED) || status.si_pid != writer || status.si_status) ok = false;
+		close(fd); fd = open(path, O_RDONLY);
+		unsigned counts[2] = {};
+		for (unsigned i = 0; ok && i < 8; ++i) {
+			if (read(fd, record, record_size) != record_size || (record[0] != 'A' && record[0] != 'B')) { ok = false; break; }
+			++counts[record[0] == 'B'];
+			for (unsigned j = 1; j < record_size; ++j) if (record[j] != record[0]) { ok = false; break; }
+		}
+		if (ok && (counts[0] != 4 || counts[1] != 4 || read(fd, &ch, 1) != 0)) ok = false;
+		free(record);
+		if (!ok) break;
+		step = "pipe duplicate lifetime";
+		int ends[2];
+		if (pipe(ends)) break;
+		const int writer_copy = dup(ends[1]);
+		close(ends[1]);
+		if (writer_copy < 0) { close(ends[0]); break; }
+		ok = write(writer_copy, "P", 1) == 1;
+		close(writer_copy);
+		ok = ok && read(ends[0], &ch, 1) == 1 && ch == 'P' && read(ends[0], &ch, 1) == 0;
+		close(ends[0]);
+		if (!ok) break;
+		passed = true;
+	} while (false);
+	if (target >= 0) close(target);
+	if (copy >= 0) close(copy);
+	if (fd >= 0) close(fd);
+	unlink(path);
+	rmdir(paths);
+	free(paths);
+	if (passed) outsfmt("open description test passed\n\r");
+	else outsfmt("open description test failed: %s (errno=%d)\n\r", step, errno);
+	return passed ? 0 : 1;
+}
+
 // mnt34 fat32
 
 int main(int argc, char** argv)
 {
+	if (argc == 3 && !StrCompare(argv[1], "--hardlink")) return TestHardlink(argv[2]);
+	if (argc == 3 && !StrCompare(argv[1], "--symlink")) return TestSymlink(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--rename")) return TestRename(argv[2]);
+	if (argc == 3 && !StrCompare(argv[1], "--ofd")) return TestOpenDescription(argv[2]);
 
 	rostr filename = "/md0/owo.txt";
 

@@ -25,12 +25,14 @@ UNIS_UTIL_C_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.c)
 UNIS_UTIL_CPP_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.cpp)
 UNIS_UTIL_APPS = $(sort $(addprefix $(BIN_DIR)/,$(basename $(notdir $(UNIS_UTIL_C_SRCS) $(UNIS_UTIL_CPP_SRCS)))))
 
+TEST_CPP_SRCS = $(wildcard subapps/_test/*.cpp)
+TEST_APPS = $(addprefix $(BIN_DIR)/test_,$(basename $(notdir $(TEST_CPP_SRCS))))
+
 apps=\
 	$(BIN_DIR)/_rust \
 	$(BIN_DIR)/testso \
 	$(BIN_DIR)/testpie \
-	$(BIN_DIR)/test_mmapfile \
-	$(BIN_DIR)/test_fileop \
+	$(TEST_APPS) \
 	$(ubinpath)/mecocoa/x86/lib/ld-mcca.so
 
 # x86 has no separate libm: the math bridge is part of libc.a
@@ -74,10 +76,6 @@ $(BIN_DIR)/testpie: subapps/testpie.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK testpie (PIE Static)"
 	$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
 
-$(BIN_DIR)/test_mmapfile: subapps/_test/mmapfile.cpp $(MCCA_CRT0) $(MCCA_LIBC)
-	@echo "MK test_mmapfile"
-	$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
-
-$(BIN_DIR)/test_fileop: subapps/_test/fileop.cpp $(MCCA_CRT0) $(MCCA_LIBC)
-	@echo "MK test_fileop"
+$(TEST_APPS): $(BIN_DIR)/test_%: subapps/_test/%.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK test_$*"
 	$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)

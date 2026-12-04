@@ -28,6 +28,8 @@ static inline stduint _fileman_strcopy(char* dest, const char* sors, stduint len
 #endif
 
 #define FSBUF_SIZE 0x4000
+// Preserve the original table capacity when shared ownership increases each slot's size.
+static constexpr stduint GlobalFileDescriptorCount = 0x1000 / (2 * sizeof(int) + sizeof(vfs_file*));
 struct FDescData {
 	FileDescriptor* table = nullptr;
 	stduint count = 0;
@@ -46,12 +48,10 @@ static int AllocateProcessFdSlot(ProcFiles& files) {
 
 static FileDescriptor* AllocateGlobalFileDescriptor() {
 	auto f_desc = f_desc_info.Lock();
-	for (stduint i = 0; i < 0x1000 / sizeof(FileDescriptor); i++) {
-		if (f_desc->table[i].vfile == nullptr) {
+	for (stduint i = 0; i < GlobalFileDescriptorCount; i++) {
+		if (!f_desc->table[i].reserved) {
 			if (i >= f_desc->count) f_desc->count = i + 1;
-			f_desc->table[i].fd_mode = 0;
-			f_desc->table[i].fd_pos = 0;
-			f_desc->table[i].vfile = (vfs_file*)1;
+			f_desc->table[i].reserved = true;
 			return &f_desc->table[i];
 		}
 	}
@@ -61,17 +61,17 @@ static FileDescriptor* AllocateGlobalFileDescriptor() {
 static void ReleaseGlobalFileDescriptor(FileDescriptor* pfd) {
 	if (!pfd) return;
 	auto f_desc = f_desc_info.Lock();
-	pfd->fd_mode = 0;
-	pfd->fd_pos = 0;
 	pfd->vfile = nullptr;
+	pfd->reserved = false;
 }
 
 static bool AttachProcessFileDescriptor(ProcFiles& files, int fd, FileDescriptor* pfd, vfs_file* file, int mode) {
 	if (fd < 0 || !pfd || !file) return false;
 	files.pfiles[fd] = pfd;
-	pfd->fd_mode = mode;
-	pfd->fd_pos = 0;
-	pfd->vfile = file;
+	file->f_mode = mode;
+	pfd->owner = SharedPtr<vfs_file>(file, [](vfs_file* opened) { Filesys::Close(opened); });
+	pfd->vfile = pfd->owner.get();
+	if (!pfd->owner) { files.pfiles[fd] = nullptr; return false; }
 	return true;
 }
 
@@ -80,16 +80,8 @@ static bool CloseFileSlotUnlocked(ProcFiles& files, int fd) {
 		return false;
 	}
 	FileDescriptor* pfd = files.pfiles[fd];
-	vfs_file* file = pfd->vfile;
-	if (file) {
-		Filesys::Close(file);
-		{
-			auto f_desc = f_desc_info.Lock();
-			pfd->fd_mode = 0;
-			pfd->fd_pos = 0;
-			pfd->vfile = nullptr;
-		}
-	}
+	auto owner = static_cast<SharedPtr<vfs_file>&&>(pfd->owner);
+	ReleaseGlobalFileDescriptor(pfd);
 	files.pfiles[fd] = nullptr;
 	return true;
 }
@@ -126,7 +118,10 @@ stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode) {
 		return ret < 0 ? ret : -1;
 	}
 	
-	AttachProcessFileDescriptor(*files, fd, pfd, file, flags);
+	if (!AttachProcessFileDescriptor(*files, fd, pfd, file, flags)) {
+		ReleaseGlobalFileDescriptor(pfd);
+		return -ENOMEM;
+	}
 	return fd;
 }
 auto ProcessBlock::OpenStandards(uni::Dnode* vtty) -> bool {
@@ -156,7 +151,6 @@ stdsint ProcessBlock::Socket(stduint domain, stduint type, stduint protocol) {
 
 	if (!AttachProcessFileDescriptor(*files, fd, pfd, file, O_RDWR)) {
 		ReleaseGlobalFileDescriptor(pfd);
-		Filesys::Close(file);
 		return -1;
 	}
 	return fd;
@@ -191,19 +185,18 @@ stdsint ProcessBlock::ListenSocket(int fd, stduint backlog) {
 }
 
 stdsint ProcessBlock::AcceptSocket(int fd, uni::Network::SocketAddress* address, stduint* address_length) {
-	vfs_file* file = nullptr;
+	SharedPtr<vfs_file> retained_file;
 	{
 		auto files = this->fileman.Lock();
 		if (fd < 0 || fd >= (stdsint)files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->vfile) return -1;
 		auto* source = files->pfiles[fd]->vfile;
 		if (!source->f_inode || (source->f_inode->i_mode & I_TYPE_MASK) != I_SOCK) return -1;
-		file = new vfs_file(*source);
+		retained_file = files->pfiles[fd]->owner;
 	}
-	if (!file) return -1;
+	if (!retained_file) return -1;
 
 	vfs_file* accepted_file = nullptr;
-	const stdsint accepted = Filesys::AcceptSocket(file, &accepted_file, address, address_length);
-	Filesys::Close(file);
+	const stdsint accepted = Filesys::AcceptSocket(retained_file.get(), &accepted_file, address, address_length);
 	if (accepted <= 0) return accepted;
 
 	auto files = this->fileman.Lock();
@@ -220,7 +213,6 @@ stdsint ProcessBlock::AcceptSocket(int fd, uni::Network::SocketAddress* address,
 	}
 	if (!AttachProcessFileDescriptor(*files, new_fd, pfd, accepted_file, O_RDWR)) {
 		ReleaseGlobalFileDescriptor(pfd);
-		Filesys::Close(accepted_file);
 		return -1;
 	}
 	return new_fd;
@@ -297,13 +289,13 @@ stdsint ProcessBlock::Fcntl(int fd, int cmd, stduint arg) {
 	if (fd < 0 || fd >= (stdsint)files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->vfile) return -1;
 	auto* entry = files->pfiles[fd];
 	auto* file = entry->vfile;
+	MutexLocal position_guard(&file->position_lock);
 	switch (cmd) {
 	case F_GETFL:
-		return entry->fd_mode;
+		return file->f_mode;
 	case F_SETFL: {
 		const int status_mask = O_APPEND | O_NONBLOCK;
-		const int next_mode = (entry->fd_mode & ~status_mask) | ((int)arg & status_mask);
-		entry->fd_mode = next_mode;
+		const int next_mode = (file->f_mode & ~status_mask) | ((int)arg & status_mask);
 		file->f_mode = next_mode;
 		return 0;
 	}
@@ -360,12 +352,12 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 	}
 	if (!pb || fid >= files->pfiles.Count() || !files->pfiles[fid] || !files->pfiles[fid]->vfile) return 0;
 	// I/O uses the access granted at open time, including for inherited descriptors.
-	const int mode = files->pfiles[fid]->fd_mode & O_ACCMODE;
+	const int mode = files->pfiles[fid]->vfile->f_mode & O_ACCMODE;
 	if (wr_type ? (mode != O_WRONLY && mode != O_RDWR) : mode == O_WRONLY)
 		return stduint(-EBADF);
 	
-	vfs_file* file = files->pfiles[fid]->vfile;
-	FileDescriptor* fd_entry = files->pfiles[fid];
+	auto retained_file = files->pfiles[fid]->owner;
+	vfs_file* file = retained_file.get();
 	const bool is_magic_tty = file->f_inode &&
 		(stduint)file->f_inode->internal_handler == (stduint)~0;
 
@@ -378,12 +370,10 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 	PipeChannel* pipe_chan = nullptr;
 
 	if (is_magic_tty) {
-		// Task_Console owns the focus_tty path so fileman only forwards the
-		// request and commits fd_pos after the synchronous reply.
+		// Task_Console owns the focus_tty path; terminal I/O has no seek offset.
 		stduint total_bytes = 0;
 		stduint bytes_left = slice.length;
 		stduint curr_addr = slice.address;
-		int local_fd_pos = fd_entry->fd_pos;
 
 		files.Unlock();
 		while (bytes_left > 0) {
@@ -399,26 +389,29 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 			total_bytes += ret;
 			curr_addr += ret;
 			bytes_left -= ret;
-			local_fd_pos += (int)ret;
 			if (ret < chunk) {
 				break;
 			}
 		}
 
-		auto files_commit = this->fileman.Lock();
-		if (fid < files_commit->pfiles.Count() &&
-			files_commit->pfiles[fid] == fd_entry &&
-			fd_entry->vfile == file) {
-			fd_entry->fd_pos = local_fd_pos;
-			file->f_pos = local_fd_pos;
-		}
 		return total_bytes;
 	}
 
-	if (wr_type && (files->pfiles[fid]->fd_mode & O_APPEND)) {
-		files->pfiles[fid]->fd_pos = file->f_inode->i_size;
-	}
-	file->f_pos = files->pfiles[fid]->fd_pos; // sync pos
+	const bool regular = file->f_inode && (file->f_inode->i_mode & I_TYPE_MASK) == I_REGULAR;
+	// A request owns its open-file offset and all append chunks until completion.
+	Mutex_T<ThreadBlock>* position_lock = regular ? &file->position_lock : nullptr;
+	struct IoGuard {
+		Mutex_T<ThreadBlock>* position;
+		bool write;
+		IoGuard(Mutex_T<ThreadBlock>* p, bool w) : position(p), write(w) {
+			if (position) position->Acquire();
+			if (write) file_write_request_lock.Acquire();
+		}
+		~IoGuard() {
+			if (write) file_write_request_lock.Release();
+			if (position) position->Release();
+		}
+	} io_guard(position_lock, regular && wr_type);
 
 	// For pipes, release fileman lock before doing I/O that may block.
 	// ReadPipe/WritePipe can block the thread, and holding fileman lock
@@ -435,6 +428,10 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 	int io_error = 0;
 	stduint curr_addr = slice.address;
 	byte* buffer = new byte[FSBUF_SIZE];
+	if (!buffer) {
+		if (pipe_chan) Filesys::ReleasePipeChannel(pipe_chan);
+		return stduint(-ENOMEM);
+	}
 
 	// Loop to process data in chunks due to kernel buffer size limits
 	// and to safely transfer data across different address spaces.
@@ -459,7 +456,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 				bytes_processed = file->f_inode->i_sb->fs->writfl(file->f_inode->internal_handler, Slice{ file->f_pos, (stduint)chunk }, (const byte*)buffer);
 			}
 			else {
-				bytes_processed = Filesys::Write(file, buffer, chunk);
+				bytes_processed = Filesys::Write(file, buffer, chunk, regular);
 			}
 		}
 		else {
@@ -495,11 +492,9 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 		curr_addr += bytes_processed;
 		bytes_left -= bytes_processed;
 
-		// For pipes, fd_pos is not meaningful, skip update
-		if (!is_pipe) {
-			files->pfiles[fid]->fd_pos += bytes_processed;
-			file->f_pos = files->pfiles[fid]->fd_pos;
-		}
+		// Backend VFS I/O advances regular offsets; raw character drivers do not.
+		if (!is_pipe && file->f_inode && (file->f_inode->i_mode & I_TYPE_MASK) == I_CHAR_SPECIAL)
+			file->f_pos += bytes_processed;
 
 		// If the processed bytes are less than the chunk requested, we likely hit the end of the file.
 		if (bytes_processed < chunk) {
@@ -507,16 +502,6 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 		}
 	}
 
-	// Re-acquire fileman lock for pipe path to update fd_pos if needed
-	if (is_pipe) {
-		auto files_reacq = this->fileman.Lock();
-		if (fid < files_reacq->pfiles.Count() &&
-			files_reacq->pfiles[fid] == fd_entry &&
-			fd_entry->vfile == file) {
-			files_reacq->pfiles[fid]->fd_pos += total_bytes;
-			file->f_pos = files_reacq->pfiles[fid]->fd_pos;
-		}
-	}
 
 	delete[] buffer;
 	if (pipe_chan) Filesys::ReleasePipeChannel(pipe_chan);
@@ -525,25 +510,15 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 
 bool ProcessBlock::Close(int fid)
 {
-	int fd = fid;
-	vfs_file* file = nullptr;
+	SharedPtr<vfs_file> owner;
 	{
 		auto files = this->fileman.Lock();
-		if (fd < 0 || fd >= (stdsint)files->pfiles.Count() || !files->pfiles[fd]) {
-			ploginfo("%s %d skip", __FUNCIDEN__, fd);
-			return false;
-		}
-		FileDescriptor* pfd = files->pfiles[fd];
-		file = pfd->vfile;
-		{
-			auto f_desc = f_desc_info.Lock();
-			pfd->fd_mode = 0;
-			pfd->fd_pos = 0;
-			pfd->vfile = nullptr;
-		}
-		files->pfiles[fd] = nullptr;
+		if (fid < 0 || fid >= (stdsint)files->pfiles.Count() || !files->pfiles[fid]) return false;
+		auto* pfd = files->pfiles[fid];
+		owner = static_cast<SharedPtr<vfs_file>&&>(pfd->owner);
+		files->pfiles[fid] = nullptr;
+		ReleaseGlobalFileDescriptor(pfd);
 	}
-	if (file) Filesys::Close(file);
 	return true;
 }
 
@@ -560,7 +535,8 @@ stdsint ProcessBlock::Seek(int fd, stdsint off, int whence) {
 	vfs_file* file = files->pfiles[fd]->vfile;
 	if (!file->f_inode) return -1;
 
-	stdsint pos = files->pfiles[fd]->fd_pos;
+	MutexLocal position_guard(&file->position_lock);
+	stdsint pos = file->f_pos;
 	stdsint f_size = file->f_inode->i_size;
 
 	// SEEK_SET: 0, SEEK_CUR: 1, SEEK_END: 2
@@ -588,8 +564,7 @@ stdsint ProcessBlock::Seek(int fd, stdsint off, int whence) {
 	if ((file->f_inode->i_mode & I_TYPE_MASK) != I_REGULAR)
 		MIN(pos, f_size);
 
-	// Update position in both the process file descriptor and the VFS file object
-	files->pfiles[fd]->fd_pos = pos;
+	// All descriptor aliases observe this one open-file offset.
 	file->f_pos = pos;
 
 	return pos;
@@ -621,14 +596,10 @@ stdsint ProcessBlock::Dup2(int oldfd, int newfd) {
 		}
 	}
 	else {
+		if (newfd >= (stdsint)DEFAULT_FILES_LIMIT) return -1;
 		// POSIX standard: doing nothing if oldfd equals newfd
 		if (oldfd == newfd) {
 			return newfd;
-		}
-
-		// Close the target file descriptor first if it is open
-		if (newfd < (stdsint)files->pfiles.Count() && files->pfiles[newfd]) {
-			CloseFileSlotUnlocked(*files, newfd);
 		}
 
 		// Expand the process file descriptors vector size if needed
@@ -638,10 +609,10 @@ stdsint ProcessBlock::Dup2(int oldfd, int newfd) {
 	}
 
 	// Duplicate descriptor to the target slot
-	files->pfiles[newfd] = FileDescriptor_Clone(files->pfiles[oldfd]);
-	if (!files->pfiles[newfd]) {
-		return -1;
-	}
+	auto* clone = FileDescriptor_Clone(files->pfiles[oldfd]);
+	if (!clone) return -1;
+	if (files->pfiles[newfd]) CloseFileSlotUnlocked(*files, newfd);
+	files->pfiles[newfd] = clone;
 
 	return newfd;
 }
@@ -658,10 +629,10 @@ stdsint ProcessBlock::Pipe(int pipefd[2]) {
 	// Helper logic to allocate fd and bind FileDescriptor in fileman
 	auto alloc_fd = [&files](vfs_file* file, int mode) -> int {
 		int fd = AllocateProcessFdSlot(*files);
-		if (fd == -1) return -1;
+		if (fd == -1) { Filesys::Close(file); return -1; }
 
 		FileDescriptor* pfd = AllocateGlobalFileDescriptor();
-		if (!pfd) return -1;
+		if (!pfd) { Filesys::Close(file); return -1; }
 
 		if (!AttachProcessFileDescriptor(*files, fd, pfd, file, mode)) {
 			ReleaseGlobalFileDescriptor(pfd);
@@ -693,42 +664,11 @@ stdsint ProcessBlock::Pipe(int pipefd[2]) {
 }
 
 FileDescriptor* FileDescriptor_Clone(FileDescriptor* src) {
-	if (!src || !src->vfile) return nullptr;
-	FileDescriptor* pfd = nullptr;
-	{
-		auto f_desc = f_desc_info.Lock();
-		for (stduint i = 0; i < 0x1000 / sizeof(FileDescriptor); i++) {
-			if (f_desc->table[i].vfile == nullptr) {
-				pfd = &f_desc->table[i];
-				pfd->vfile = (vfs_file*)1; // reserve
-				break;
-			}
-		}
-	}
+	if (!src || !src->owner) return nullptr;
+	auto* pfd = AllocateGlobalFileDescriptor();
 	if (!pfd) return nullptr;
-
-	*pfd = *src;
-	// Clone the vfs_file object to avoid shared destruction
-	vfs_file* nvfile = new vfs_file(*(src->vfile));
-	if (!nvfile) {
-		ReleaseGlobalFileDescriptor(pfd);
-		return nullptr;
-	}
-	pfd->vfile = nvfile;
-	if (pfd->vfile->f_inode) {
-		if ((pfd->vfile->f_inode->i_mode & I_TYPE_MASK) == I_NAMED_PIPE) {
-			PipeChannel* chan = (PipeChannel*)pfd->vfile->f_inode->internal_handler;
-			if (chan) {
-				bool old_if = chan->lock.Acquire();
-				if ((pfd->vfile->f_mode & O_ACCMODE) == O_RDONLY) {
-					chan->reader_count++;
-				} else if ((pfd->vfile->f_mode & O_ACCMODE) == O_WRONLY) {
-					chan->writer_count++;
-				}
-				chan->lock.Release(old_if);
-			}
-		}
-	}
+	pfd->owner = src->owner;
+	pfd->vfile = pfd->owner.get();
 	return pfd;
 }
 
@@ -787,7 +727,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 {
 	{
 		auto f_desc = f_desc_info.Lock();
-		f_desc->table = (FileDescriptor*)new byte[0x1000]();
+		f_desc->table = new FileDescriptor[GlobalFileDescriptorCount]();
 		f_desc->count = 0;
 	}
 	constexpr stduint pathbuf_size = 512;
@@ -1007,11 +947,12 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			stdsint status = -ESRCH;
 			auto* caller = ProcessBlock::AcquireActive(sig_src);
 			if (caller) {
-				if (!legacy && operation != file_remove_operation_t::RemoveDirectory) status = -EINVAL;
+				if (!legacy && operation != file_remove_operation_t::RemoveDirectory && operation != file_remove_operation_t::UnlinkStatus) status = -EINVAL;
 				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status)) {
 					const auto credentials = Userman::GetCredentials(*caller);
 					auto files = caller->fileman.Lock();
 					if (legacy) status = Filesys::Remove((rostr)pathbuf, files->cwd, &credentials, files->cwd_identity) ? 1 : 0;
+					else if (operation == file_remove_operation_t::UnlinkStatus) status = Filesys::Unlink((rostr)pathbuf, files->cwd, &credentials, files->cwd_identity);
 					else status = Filesys::RemoveDirectory((rostr)pathbuf, files->cwd, &credentials, files->cwd_identity);
 				}
 			}
@@ -1030,6 +971,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 					auto files = safe_pb->fileman.Lock();
 					int fd = to_args[0];
 					if (fd >= 0 && fd < (stdsint)files->pfiles.Count() && files->pfiles[fd] && files->pfiles[fd]->vfile) {
+						MutexLocal position_guard(&files->pfiles[fd]->vfile->position_lock);
 						ret = Filesys::Enumer(files->pfiles[fd]->vfile, (void*)to_args[1], to_args[2], safe_pb);
 					}
 				}
@@ -1063,6 +1005,8 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			if (caller) ProcessBlock::Release(caller);
 			break;
 		}
+		case FilemanMsg::LINK:
+		case FilemanMsg::SYMLINK:
 		case FilemanMsg::RENAME:
 		{
 			stdsint status = -ESRCH;
@@ -1075,35 +1019,74 @@ void serv_file_loop()// for IDE 0:0, 0:1
 					MccaStrCopyP(destination.get(), pathbuf_size, (rostr)to_args[1], caller, nullptr, &status)) {
 					const auto credentials = Userman::GetCredentials(*caller);
 					auto files = caller->fileman.Lock();
-					status = Filesys::Rename((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity);
+					status = sig_type == _IMM(FilemanMsg::LINK) ?
+						Filesys::Link((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
+						sig_type == _IMM(FilemanMsg::SYMLINK) ?
+						Filesys::Symlink((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
+						Filesys::Rename((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity);
 				}
 			}
 			syssend(sig_src, &status, sizeof(status));
 			if (caller) ProcessBlock::Release(caller);
 			break;
 		}
+		case FilemanMsg::READLINK:
+		{
+			stdsint status = -ESRCH;
+			auto* caller = ProcessBlock::AcquireActive(sig_src);
+			if (caller) {
+				auto buffer = uni::make_unique<byte[]>(pathbuf_size);
+				if (!buffer) status = -ENOMEM;
+				else if (!to_args[2] || to_args[2] > (~stduint(0) >> 1)) status = -EINVAL;
+				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status)) {
+					const auto credentials = Userman::GetCredentials(*caller);
+					{
+						auto files = caller->fileman.Lock();
+						status = Filesys::Readlink((const char*)pathbuf, buffer.get(), minof(to_args[2], pathbuf_size),
+							files->cwd, &credentials, files->cwd_identity);
+					}
+					if (status >= 0) {
+						const bool kernel_output = caller->ring == RING_M;
+						if (!to_args[1] || to_args[1] > ~_IMM0 - stduint(status) ||
+							MccaMemCopyP((void*)to_args[1], kernel_output ? nullptr : caller, kernel_output,
+								buffer.get(), nullptr, true, stduint(status)) != stduint(status)) status = -EFAULT;
+					}
+				}
+			}
+			syssend(sig_src, &status, sizeof(status));
+			if (caller) ProcessBlock::Release(caller);
+			break;
+		}
+		case FilemanMsg::LSTAT_LINKS:
+		case FilemanMsg::STAT_LINKS:
+		case FilemanMsg::LSTAT:
 		case FilemanMsg::STAT:
 		{
 			stdsint status = -ESRCH;
-			auto* caller = ProcessBlock::AcquireActive(to_args[0]);
+			const bool links = sig_type == _IMM(FilemanMsg::STAT_LINKS) || sig_type == _IMM(FilemanMsg::LSTAT_LINKS);
+			const bool nofollow = sig_type == _IMM(FilemanMsg::LSTAT) || sig_type == _IMM(FilemanMsg::LSTAT_LINKS);
+			auto* caller = links ? (to_args[0] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr) :
+				ProcessBlock::AcquireActive(nofollow ? sig_src : to_args[0]);
 			if (caller) {
 				// Copy user paths before entering VFS; user memory preparation can fault.
 				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size,
 					(rostr)to_args[1], caller, nullptr, &status);
-				file_status_t result{};
+				file_status_links_t result{};
 				const auto credentials = Userman::GetCredentials(*caller);
 				if (copied) {
 					{
 						auto files = caller->fileman.Lock();
-						status = Filesys::StatPath((const char*)pathbuf, credentials,
-							files->cwd, files->cwd_identity, result);
+						status = nofollow ?
+							Filesys::LstatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, result) :
+							Filesys::StatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, result);
 					}
 					if (!status) {
 						const bool kernel_output = caller->ring == RING_M;
-						if (!to_args[2] || to_args[2] > ~_IMM0 - sizeof(result) ||
+						const stduint size = links ? sizeof(file_status_links_t) : sizeof(file_status_t);
+						if (!to_args[2] || to_args[2] > ~_IMM0 - size ||
 							MccaMemCopyP((void*)to_args[2],
 							kernel_output ? nullptr : caller, kernel_output, &result,
-							nullptr, true, sizeof(result)) != sizeof(result)) status = -EFAULT;
+							nullptr, true, size) != size) status = -EFAULT;
 					}
 				}
 			}

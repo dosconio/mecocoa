@@ -1104,7 +1104,8 @@ DEFSYSC sysc_WRIT(stduint fd, stduint addr, stduint len) {
 // Directory removal uses negative errno while operation zero preserves the legacy unlink ABI.
 DEFSYSC sysc_DELF(stduint usr_filepath, stduint operation) {
 	const bool legacy = operation == _IMM(file_remove_operation_t::Unlink);
-	if (!legacy && operation != _IMM(file_remove_operation_t::RemoveDirectory)) return -EINVAL;
+	if (!legacy && operation != _IMM(file_remove_operation_t::RemoveDirectory) &&
+		operation != _IMM(file_remove_operation_t::UnlinkStatus)) return -EINVAL;
 	stduint request[2] = { usr_filepath, operation };
 	const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(FilemanMsg::REMOVE)));
 	if (sent) return legacy ? 0 : (sent < 0 ? sent : -EIO);
@@ -1113,11 +1114,14 @@ DEFSYSC sysc_DELF(stduint usr_filepath, stduint operation) {
 	return received ? (legacy ? 0 : (received < 0 ? received : -EIO)) : status;
 }
 
-// Fileman copies both user paths before acquiring filesystem locks; the third argument is reserved.
-DEFSYSC sysc_MOVE(stduint oldpath, stduint newpath, stduint unused) {
-	(void)unused;
+// MOVE selects rename (zero), symlink or hard-link creation; Fileman copies both strings before locking VFS.
+DEFSYSC sysc_MOVE(stduint oldpath, stduint newpath, stduint operation) {
+	if (operation != _IMM(file_move_operation_t::Rename) && operation != _IMM(file_move_operation_t::CreateSymlink) &&
+		operation != _IMM(file_move_operation_t::CreateHardlink)) return -EINVAL;
 	stduint request[2] = { oldpath, newpath };
-	const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(FilemanMsg::RENAME)));
+	const auto message = operation == _IMM(file_move_operation_t::Rename) ? FilemanMsg::RENAME :
+		operation == _IMM(file_move_operation_t::CreateSymlink) ? FilemanMsg::SYMLINK : FilemanMsg::LINK;
+	const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(message)));
 	if (sent) return sent < 0 ? sent : -EIO;
 	stdsint status = -EIO;
 	const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
@@ -1130,6 +1134,20 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 	auto* pb = th ? th->parent_process : nullptr;
 	if (!pb) return -ESRCH;
 	const auto type = file_property_query_t(query);
+	if (type == file_property_query_t::ReadLink) {
+		file_readlink_request_t request{};
+		const bool kernel_input = pb->ring == RING_M;
+		if (!usr_proper || usr_proper > ~_IMM0 - sizeof(request) ||
+			MccaMemCopyP(&request, nullptr, true, (void*)usr_proper, kernel_input ? nullptr : pb, kernel_input, sizeof(request)) != sizeof(request)) return -EFAULT;
+		if (!request.capacity || request.capacity > (~stduint(0) >> 1)) return -EINVAL;
+		if (!request.buffer || _IMM(request.buffer) > ~_IMM0 - request.capacity) return -EFAULT;
+		stduint message[3] = {object, _IMM(request.buffer), request.capacity};
+		const auto sent = stdsint(syssend(Task_FileSys, message, sizeof(message), _IMM(FilemanMsg::READLINK)));
+		if (sent) return sent < 0 ? sent : -EIO;
+		stdsint status = -EIO;
+		const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
+		return received ? (received < 0 ? received : -EIO) : status;
+	}
 	const bool mode_change = type == file_property_query_t::ChangeModeDescriptor || type == file_property_query_t::ChangeModePath;
 	const bool owner_change = type == file_property_query_t::ChangeOwnerDescriptor || type == file_property_query_t::ChangeOwnerPath;
 	if (mode_change || owner_change) {
@@ -1158,12 +1176,18 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 		Filesys::ReleaseInode(inode);
 		return status;
 	}
-	if (type != file_property_query_t::LegacyDescriptor &&
-		type != file_property_query_t::Descriptor && type != file_property_query_t::Path) return -EINVAL;
+	const bool links = type == file_property_query_t::DescriptorLinks || type == file_property_query_t::PathLinks ||
+		type == file_property_query_t::PathNoFollowLinks;
+	if (!links && type != file_property_query_t::LegacyDescriptor &&
+		type != file_property_query_t::Descriptor && type != file_property_query_t::Path && type != file_property_query_t::PathNoFollow) return -EINVAL;
 	if (!usr_proper) return -EFAULT;
-	if (type == file_property_query_t::Path) {
+	if (type == file_property_query_t::Path || type == file_property_query_t::PathNoFollow ||
+		type == file_property_query_t::PathLinks || type == file_property_query_t::PathNoFollowLinks) {
 		stduint request[3] = { th->getID(), object, usr_proper };
-		const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(FilemanMsg::STAT)));
+		const auto message = type == file_property_query_t::Path ? FilemanMsg::STAT :
+			type == file_property_query_t::PathNoFollow ? FilemanMsg::LSTAT :
+			type == file_property_query_t::PathLinks ? FilemanMsg::STAT_LINKS : FilemanMsg::LSTAT_LINKS;
+		const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(message)));
 		if (sent) return sent < 0 ? sent : -EIO;
 		stdsint status = -EIO;
 		const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
@@ -1177,12 +1201,12 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 			!files->pfiles[object]->vfile || !files->pfiles[object]->vfile->f_inode) return -EBADF;
 		inode = files->pfiles[object]->vfile->f_inode;
 	}
-	file_status_t result{};
+	file_status_links_t result{};
 	const int status = Filesys::StatInode(inode, result);
 	Filesys::ReleaseInode(inode);
 	if (status < 0) return status;
 	const stduint size = type == file_property_query_t::LegacyDescriptor ?
-		sizeof(file_proper_t) : sizeof(file_status_t);
+		sizeof(file_proper_t) : links ? sizeof(file_status_links_t) : sizeof(file_status_t);
 	if (usr_proper > ~_IMM0 - size) return -EFAULT;
 	const bool kernel_output = pb->ring == RING_M;
 	// User output may fault through a file mapping, so copy after releasing fileman and VFS.
@@ -1530,8 +1554,9 @@ DEFSYSC sysc_DBUG(stduint func) {
 					if (1 < files->pfiles.Count() && files->pfiles[1] && files->pfiles[1]->vfile) {
 						FileDescriptor* fd_entry = files->pfiles[1];
 						// Debug output bypasses Fileman, so enforce the descriptor's write access here.
-						if ((fd_entry->fd_mode & O_ACCMODE) == O_RDONLY) return len;
-						vfs_file* file = fd_entry->vfile;
+						if ((fd_entry->vfile->f_mode & O_ACCMODE) == O_RDONLY) return len;
+						auto retained_file = fd_entry->owner;
+						vfs_file* file = retained_file.get();
 						const bool is_magic_tty = file->f_inode &&
 							(file->f_inode->i_mode & I_TYPE_MASK) == I_CHAR_SPECIAL &&
 							(stduint)file->f_inode->internal_handler == (stduint)~0;
@@ -1544,12 +1569,8 @@ DEFSYSC sysc_DBUG(stduint func) {
 							files.Unlock();
 						} else {
 							files.Unlock();
+							MutexLocal position_guard(&file->position_lock);
 							Filesys::Write(file, str, len);
-							auto files_re = pb->fileman.Lock();
-							if (1 < files_re->pfiles.Count() && files_re->pfiles[1] == fd_entry && fd_entry->vfile == file) {
-								fd_entry->fd_pos = file->f_pos;
-							}
-							files_re.Unlock();
 						}
 					} else {
 						files.Unlock();
@@ -1707,7 +1728,8 @@ DEFSYSC sysc_MMAP(stduint len, stduint flag, stduint fd) {
 			auto files = pb->fileman.Lock();
 			if (fd >= files->pfiles.Count() || !files->pfiles[fd] ||
 				!files->pfiles[fd]->vfile) return ~_IMM0;
-			open_mode = files->pfiles[fd]->fd_mode;
+			open_mode = files->pfiles[fd]->vfile->f_mode;
+			MutexLocal position_guard(&files->pfiles[fd]->vfile->position_lock);
 			vma.vfile = new uni::vfs_file(*files->pfiles[fd]->vfile);
 			if (!vma.vfile) return ~_IMM0;
 			vma.vfile->f_mode = open_mode;
@@ -1973,7 +1995,7 @@ void syscall_body(NormalTaskContext* cxt)
 		cxt->a0 = sysc_OPEN(cxt->a0, cxt->a1, cxt->a2);
 		break;
 	case syscall_t::MOVE:
-		cxt->a0 = sysc_MOVE(cxt->a0, cxt->a1, 0);
+		cxt->a0 = sysc_MOVE(cxt->a0, cxt->a1, cxt->a2);
 		break;
 	case syscall_t::UMSK:
 		cxt->a0 = sysc_UMSK(cxt->a0, 0, 0);

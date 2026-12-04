@@ -1,5 +1,48 @@
 # 文件系统
 
+
+
+## 符号链接
+
+符号链接保存目标路径文字。相对目标以链接所在目录为起点解析，绝对目标从根目录解析，允许跨挂载引用。创建链接不要求目标存在。当前 RootFs 支持创建符号链接，FAT 不支持；RootFs 中的链接可以引用 FAT 文件。
+
+| 接口 | 声明位置 | 功能与返回值 |
+| --- | --- | --- |
+| `int symlink(const char* target, const char* linkpath)` | `<unistd.h>` | 在 linkpath 创建保存 target 的符号链接；成功返回 0 |
+| `stdsint readlink(const char* path, char* buffer, stduint capacity)` | `<unistd.h>` | 读取链接保存的目标文字；返回复制的字节数，不附加 NUL；容量不足时截断 |
+| `int lstat(const char* path, struct stat* info)` | `<sys/stat.h>` | 查询链接自身的属性；成功返回 0，类型可用 `S_ISLNK(info->st_mode)` 判断 |
+
+上述接口失败返回 -1 并设置 errno。链接的 `st_size` 为目标文字的字节数。`readlink` 的 capacity 必须大于 0，对非链接对象调用返回 `EINVAL`。
+
+`stat`、文件打开、执行和目录切换跟随链接，并检查解析路径的搜索权限及目标操作所需权限；`unlink` 和 `rename` 操作链接本身，`rmdir` 拒绝将链接作为待删除目录。目标不存在时，`stat` 和不含 `O_CREAT` 的 `open` 返回 `ENOENT`，`lstat` 和 `readlink` 仍可查询链接；`O_CREAT` 可创建缺失的目标，`O_CREAT|O_EXCL` 在链接名称已存在时返回 `EEXIST`。
+
+单次路径解析最多跟随 40 次链接，超限返回 `ELOOP`。目标文字和展开后的待解析路径最长 511 字节，单个名称最长 63 字节；超限返回 `ENAMETOOLONG`。RootFs 中的链接随系统重启丢失。
+
+当前目录枚举结果仅区分目录与非目录，`readdir` 对非目录项返回 `DT_UNKNOWN`；需要确定普通文件、符号链接等具体类型时，应通过 `lstat` 查询。
+
+## 硬链接
+
+RootFs 支持同一挂载内普通文件和符号链接的硬链接。多个名称引用同一个文件对象，共享内容、大小、权限和属主；分别 open 的文件偏移仍独立。硬链接不保存目标路径文字，也不会因原名称改名而失效。
+
+`int link(const char* oldpath, const char* newpath)` 声明于 `<unistd.h>`。成功返回 0，失败返回 -1 并设置 errno。newpath 必须不存在；oldpath 最后一级是符号链接时，创建该符号链接自身的硬链接，路径前缀中的符号链接正常解析。不同目录中的符号链接硬链接各自以所在目录解释其相对目标。
+
+创建要求源路径可搜索、目标父目录可写且可搜索，不要求源文件可读。目录硬链接返回 `EPERM`，目标已存在返回 `EEXIST`，跨挂载返回 `EXDEV`，只读挂载返回 `EROFS`，同挂载但后端不支持时返回 `EOPNOTSUPP`，链接数达到上限时返回 `EMLINK`。
+
+unlink 只删除一个名称。最后一个名称删除后，已有 fd 和映射仍保留原对象；最后一个引用释放后回收。rename 移动源名称不改变其链接数，覆盖目标只移除目标的一个名称；两个名称已经引用同一个对象时，rename 成功且保留两个名称。所有 RootFs 数据随系统重启丢失。
+
+### 链接数查询
+
+`stat/fstat/lstat` 返回 `st_nlink` 和 `st_nlink_valid`。仅当有效标记非零时，链接数才可用于判断；标记为零不影响其他属性查询成功。有效标记是本项目扩展字段。
+
+| 对象状态 | st_nlink | st_nlink_valid |
+| --- | --- | --- |
+| RootFs 新建普通文件、符号链接 | 1 | 1 |
+| RootFs 目录 | 2＋直接子目录数 | 1 |
+| RootFs 文件最后一个名称已删除，仍持有有效 fd | 0 | 1 |
+| 当前其他后端、设备、管道、socket | 0 | 0 |
+
+dup、fork、open 和 mmap 增加对象引用，不增加名称数量。未知链接数与真实的零链接数通过有效标记区分。链接数使用 32 位无符号计数；目录的基础计数 2 也计入该上限，达到上限后不能继续增加。
+
 ## 权限组匹配
 
 普通权限按 owner、group、other 顺序选中一类后检查：UID 与属主匹配时只使用 owner 位，否则当文件 GID 与进程主 GID 或附加组匹配时使用 group 位，其余使用 other 位。已选中的权限不足不会回退到下一类。UID 0 继续沿用现有 mode 豁免，挂载只读和 no_execute 限制单独检查。VFS 使用 Userman 提供的凭据快照和 HasGroup，不读取账户表，也不在 VFS 锁内取得进程凭据锁。
@@ -18,7 +61,7 @@
 
 ## 查询文件属性
 
-`stat(path, &info)` 按路径查询文件属性，`fstat(fd, &info)` 查询已打开文件描述符关联的 inode。成功返回 0，失败返回 -1 并设置 `errno`。
+`stat(path, &info)` 跟随软链接查询目标属性，`lstat(path, &info)` 查询链接自身，`fstat(fd, &info)` 查询已打开文件描述符关联的 inode。成功返回 0，失败返回 -1 并设置 `errno`。
 
 | 查询或操作 | 权限要求与结果 |
 | --- | --- |
@@ -43,6 +86,8 @@
 | `st_mode` | 文件类型和权限位 |
 | `st_uid` | inode 的属主 UID |
 | `st_gid` | inode 的属组 GID |
+| `st_nlink` | 链接数，仅在 st_nlink_valid 非零时有效 |
+| `st_nlink_valid` | 链接数是否为有效值；0 表示当前未提供 |
 | `st_mtime` | 后端提供的修改时间，沿用现有本地时间转换；无有效时间时为 0 |
 
 VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设备策略。UDF 使用有效的原生 UID/GID/mode；FAT 保留挂载合成的 UID/GID 和基本 mode，并用磁盘只读属性限制写权限，普通可写属性不会额外授予挂载默认值以外的写权限。管道、socket 和设备可以通过有效 fd 查询已有 inode 的基本属性，管道大小沿用 inode 记录值。
@@ -61,12 +106,19 @@ VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设
 | `ESTALE` | 相对路径使用的工作目录已失效 |
 | `EFAULT` | 用户路径或结果缓冲区无法访问 |
 | `EOVERFLOW` | 返回的 UID/GID 无法用用户态类型表示 |
+| `ELOOP` | 路径解析跟随软链接的次数超过上限 |
+| `EINVAL` | 对普通文件调用 `readlink`，或传入无效参数 |
+| `EOPNOTSUPP` | 当前后端不支持创建软链接 |
 
 ## PROP 接口与兼容
 
 `PROP(object, output, query)` 使用第三参数选择查询方式。`LegacyDescriptor` 查询 fd 并输出原 `file_proper_t`；`Descriptor` 查询 fd 并输出包含 UID/GID 的 `file_status_t`；`Path` 查询路径并输出同一扩展结果。旧调用第三参数为 0，对应 `LegacyDescriptor`，内核按原结果长度复制。
 
 新版共享 `struct stat` 增加 `st_uid/st_gid`，应用与 libc 应使用匹配的头文件和结构布局。MMU 和 noMMU 共用属性查询规则；noMMU 对无效地址的处理能力受现有平台内存访问机制限制。
+
+扩展链接数查询使用 `file_status_links_t`，依次包含原 `file_status_t status`、`uint32 nlink` 和 `byte nlink_valid`。查询类型为 `DescriptorLinks`、`PathLinks`、`PathNoFollowLinks`，分别供新 fstat、stat、lstat 使用。所有旧查询值、结构布局和输出长度保持不变。
+
+用户态 `struct stat` 末尾增加 `uint32 st_nlink` 和 `byte st_nlink_valid`；用户库与应用需使用一致布局并同步重建，不能混用按新旧结构编译的对象文件。其他后端暂未提供链接数时，扩展查询仍成功返回已有属性，并将新增两字段置零。
 
 ## 文件系统后端权限接口
 
@@ -147,7 +199,7 @@ VFS 将父目录句柄放进 parameter.handler，将创建属性放进 parameter
 
 RootFs 接收并保存完整初始属性；FAT 不能保存逐文件 Unix 属性，保留挂载合成的 UID/GID/mode 与原生只读属性，不伪造逐文件权限缓存。只读文件系统仍拒绝创建。接口迁移同步覆盖 FAT、ISO9660/UDF、RootFs、DevFs、设备树和 x86 引导加载器中的 FAT 桩实现；这是原生 C++ 文件系统接口变化，不改变 OPEN/UMSK 的用户态 syscall ABI。
 
-RootFs 支持内存文件和目录创建、文件读写、截断、稀疏写入零填充、普通文件 unlink，以及现有 VFS 规则下的改名。文件内容和元数据由 inode 所有的句柄保存，删除名称后打开的 fd/映射仍保留原对象，最后一个 inode 引用释放时回收内存；同名重建得到独立对象。支持空目录删除及同挂载内覆盖改名：普通文件可覆盖普通文件，目录仅可覆盖空目录；旧目标的 fd/映射继续保留原对象，最后引用释放后回收。符号链接尚未增加。所有数据随本次启动结束而丢失。
+RootFs 支持内存文件和目录创建、文件读写、截断、稀疏写入零填充、普通文件 unlink，以及现有 VFS 规则下的改名。文件内容和元数据由 inode 所有的句柄保存，删除名称后打开的 fd/映射仍保留原对象，最后一个 inode 引用释放时回收内存；同名重建得到独立对象。支持空目录删除及同挂载内覆盖改名：普通文件与符号链接可相互覆盖，目录仅可覆盖空目录；旧目标的 fd/映射继续保留原对象，最后引用释放后回收。支持内存符号链接，具体用法见“符号链接”。所有数据随本次启动结束而丢失。
 
 这批修改需要重新构建内核、Unisym 文件系统代码、用户库、COTLAB 和应用（包括 Rust mcca-rt 的创建调用）；仅更新内核会使旧创建调用继续传入空 mode，不能据此验证新权限语义。MMU/noMMU 共用创建与掩码逻辑，noMMU 原本未实现的进程启动能力保持其现有范围。
 
@@ -198,3 +250,23 @@ ls -l .
 RootFs 上 private.txt 应为 user:user、0600，private-dir 应为 user:user、0700，public.txt 应为 user:user、0644，public-dir 应为 user:user、0755；改变 umask 并追加写入后，原有 private.txt 权限仍为 0600。进一步验证初始只读 mode 的可写创建 fd、关闭后重开授权、已有文件 O_EXCL、普通文件删除后持有 fd 的读取，以及 setgid 目录的组继承。以上为待运行验证项，不代表已完成运行测试。
 
 普通用户下再执行 `chmod 0400 public.txt`、`echo denied > public.txt`、`cat public.txt`：重定向应报打开失败，cat 仍能读取原内容，说明已有文件没有被 O_CREAT 的 mode 重新授权或截断。之后用 `chmod 0600 public.txt` 恢复。再次执行 `mkdir private-dir` 应报已存在，原目录保持不变。上述失败是预期的负面检查。
+
+## 系统调用参数
+
+系统调用编号及参数枚举定义于 `include/syscall.hpp`。下表列出 OPEN、MOVE、PROP 和 UMSK 的参数布局；成功返回对应结果，失败返回负 errno。libc 接口将错误转换为 -1 和 errno。
+
+| syscall | 参数 1 | 参数 2 | 参数 3 |
+| --- | --- | --- | --- |
+| OPEN | 路径地址 | flags | 创建 mode，无 O_CREAT 时忽略 |
+| MOVE：改名 | 旧路径地址 | 新路径地址 | file_move_operation_t::Rename（0） |
+| MOVE：软链接 | 目标文字地址 | 链接路径地址 | file_move_operation_t::CreateSymlink |
+| MOVE：硬链接 | 源路径地址 | 新名称路径地址 | file_move_operation_t::CreateHardlink |
+| PROP：stat | 路径地址 | file_status_t 输出地址 | file_property_query_t::Path |
+| PROP：lstat | 路径地址 | file_status_t 输出地址 | file_property_query_t::PathNoFollow |
+| PROP：readlink | 路径地址 | file_readlink_request_t 输入地址 | file_property_query_t::ReadLink |
+| PROP：扩展 fstat | fd | file_status_links_t 输出地址 | file_property_query_t::DescriptorLinks |
+| PROP：扩展 stat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::PathLinks |
+| PROP：扩展 lstat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::PathNoFollowLinks |
+| UMSK | 新掩码 | 0 | 0 |
+
+readlink 请求依次包含 `char* buffer` 和 `stduint capacity`；返回复制字节数，不补 NUL。PROP 属性结果按查询类型使用 file_status_t 或 file_status_links_t，不能拿 struct stat 代替。直接调用程序应使用与内核匹配的共享头文件。

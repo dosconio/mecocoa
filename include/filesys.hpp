@@ -15,6 +15,7 @@
 struct DeviceNode;
 struct ProcessCredentials;
 struct file_status_t;
+struct file_status_links_t;
 struct file_permission_request_t;
 
 // VFS Layer for Mecocoa
@@ -22,6 +23,7 @@ struct file_permission_request_t;
 // Unlike Linux, Mecocoa VFS Root is fixed
 
 namespace uni {
+	extern Mutex_T<ThreadBlock> file_write_request_lock;
 
 struct vfs_inode;
 struct vfs_super_block;
@@ -88,7 +90,7 @@ struct vfs_super_block {
 #define I_DIRECTORY     0040000
 #define I_CHAR_SPECIAL  0020000
 #define I_NAMED_PIPE	0010000
-#define I_LNK           0120000  //{TODO} (SymLink)
+#define I_LNK           0120000
 #define I_SOCK          0140000  //{TODO} (Socket)
 #endif
 
@@ -105,10 +107,12 @@ struct vfs_inode {
 	uint32 i_uid = 0;
 	uint32 i_gid = 0;
 	stduint i_size = 0;               // File size in bytes
+	uint32 i_nlink = 0;
+	bool i_nlink_valid = false;
 	bool is_unlinked = false;          // Backend data remains until the last inode reference is released
 	
-	void (*destroy_handler)(void*) = nullptr; // Optional inode-owned backend handle cleanup.
-	void* internal_handler = nullptr;       // e.g. FAT_FileHandle* or internal inode* from specific FS
+	SharedPtr<byte> handle_owner; // Owns backend handle memory; released before mount_state.
+	void* internal_handler = nullptr; // Borrowed backend view, or a non-owning device/pipe/socket handle.
 };
 
 #define VFS_MAX_FILENAME 64
@@ -144,11 +148,15 @@ struct PipeChannel {
 	PipeChannel* global_next = nullptr;
 };
 
-// Opened file representation (File descriptor struct)
+// Open-file description shared by dup/fork descriptor aliases.
 struct vfs_file {
+	Mutex_T<ThreadBlock> position_lock;
+	vfs_file() = default;
+	vfs_file(const vfs_file& other) : f_inode(other.f_inode), f_pos(other.f_pos),
+		f_mode(other.f_mode.load()), f_enum_state(other.f_enum_state) {}
 	SharedPtr<vfs_inode> f_inode;
 	stduint f_pos = 0;                // Current read/write position
-	stduint f_mode = 0;               // Open mode (R/W/A etc)
+	Atomic<stduint> f_mode{0};        // Shared status flags; also read by blocking pipe/socket I/O.
 	FilesysEnumState f_enum_state = {};
 };
 
@@ -199,8 +207,14 @@ public:
 	// Path lookup checks directory search access and snapshots metadata under the same VFS lock.
 	static int StatPath(const char* path, const ProcessCredentials& credentials,
 		vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result);
+	static int LstatPath(const char* path, const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result);
 	// The caller retains the inode independently of the descriptor and namespace lifetime.
 	static int StatInode(const SharedPtr<vfs_inode>& inode, file_status_t& result);
+	static int StatPath(const char* path, const ProcessCredentials& credentials,
+		vfs_dentry* cwd, uint64 cwd_identity, file_status_links_t& result);
+	static int LstatPath(const char* path, const ProcessCredentials& credentials,
+		vfs_dentry* cwd, uint64 cwd_identity, file_status_links_t& result);
+	static int StatInode(const SharedPtr<vfs_inode>& inode, file_status_links_t& result);
 	static int SetPermissionsPath(const char* path, const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, const file_permission_request_t& request, bool mode_change);
 	static int SetPermissionsInode(const SharedPtr<vfs_inode>& inode, const ProcessCredentials& credentials, const file_permission_request_t& request, bool mode_change);
 
@@ -252,7 +266,8 @@ public:
 	// POSIX mmap() requires readable files and writable access for shared writes (https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html).
 	static int GetMappingPermissions(vfs_file* file, int open_mode, bool shared, stduint& allowed);
 	static int Read(vfs_file* file, void* buf, stduint count);
-	static int Write(vfs_file* file, const void* buf, stduint count);
+	// request_locked is reserved for Fileman's multi-chunk writes holding file_write_request_lock.
+	static int Write(vfs_file* file, const void* buf, stduint count, bool request_locked = false);
 	static bool Truncate(vfs_file* file, stduint size);
 	#ifdef _FILESYS_DATETIME
 	static bool GetInfo(vfs_file* file, FilesysFileInfo& info);
@@ -264,6 +279,11 @@ public:
 	// Unlink a regular file; user requests require parent write/search access and sticky ownership checks.
 	static bool Remove(const char* pathname, vfs_dentry* base = nullptr,
 		const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0);
+	static int Unlink(const char* pathname, vfs_dentry* base,
+		const ProcessCredentials* credentials, uint64 cwd_identity);
+	static int Link(const char* source, const char* destination, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
+	static int Symlink(const char* target, const char* path, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
+	static stdsint Readlink(const char* path, void* buffer, stduint capacity, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
 	// Remove only empty directories, protecting mount roots and enforcing parent and sticky permissions.
 	static int RemoveDirectory(const char* pathname, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity);
 	// Drop a retained inode under VFS serialization, including backend storage reclamation.
