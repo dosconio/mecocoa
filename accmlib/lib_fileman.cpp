@@ -7,6 +7,7 @@
 #include <sys/select.h>
 #include <sys/ioctl.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <c/ISO_IEC_STD/errno.h>
 
 static stdsint PosixIoResult(stdsint result) {
@@ -139,44 +140,67 @@ static int QueryFileStatus(stduint object, file_property_query_t query, struct s
 		errno = EFAULT;
 		return -1;
 	}
-	file_status_links_t snapshot{};
-	auto& result = snapshot.status;
-	const auto status = stdsint(syscall(syscall_t::PROP, object, _IMM(&snapshot), _IMM(query)));
+	auto* snapshot = static_cast<file_status_full_t*>(malloc(sizeof(file_status_full_t)));
+	if (!snapshot) { errno = ENOMEM; return -1; }
+	const auto status = stdsint(syscall(syscall_t::PROP, object, _IMM(snapshot), _IMM(query)));
 	if (status < 0) {
+		free(snapshot);
 		errno = int(-status);
 		return -1;
 	}
+	const auto& result = *snapshot;
 	const uid_t owner = uid_t(result.uid);
 	const gid_t group = gid_t(result.gid);
 	if (owner < 0 || group < 0 || uint64(owner) != uint64(result.uid) ||
 		uint64(group) != uint64(result.gid)) {
+		free(snapshot);
 		errno = EOVERFLOW;
 		return -1;
 	}
 	struct stat converted = {};
-	converted.st_size = result.basic.size;
-	converted.st_mode = result.basic.mode;
+	converted.st_size = off_t(result.size);
+	if (converted.st_size < 0 || uint64(converted.st_size) != result.size ||
+		snapshot->blksize > uint64(~stduint(0) >> 1) || snapshot->blocks > (uint64(~uint64(0)) >> 1)) {
+		free(snapshot);
+		errno = EOVERFLOW;
+		return -1;
+	}
+	converted.st_dev = snapshot->dev;
+	converted.st_ino = snapshot->ino;
+	converted.st_rdev = snapshot->rdev;
+	converted.st_blksize = blksize_t(snapshot->blksize);
+	converted.st_blocks = blkcnt_t(snapshot->blocks);
+	converted.st_mode = result.mode;
 	converted.st_uid = owner;
 	converted.st_gid = group;
-	converted.st_nlink_valid = snapshot.nlink_valid;
-	converted.st_nlink = snapshot.nlink_valid ? snapshot.nlink : 0;
-	if (result.basic.modified_valid) {
+	converted.st_nlink = snapshot->nlink;
+	if (result.legacy_modified_valid) {
 		struct tm date = {};
-		date.tm_year = result.basic.modified.year - 1900;
-		date.tm_mon = result.basic.modified.month;
-		date.tm_mday = result.basic.modified.mday;
-		date.tm_hour = result.basic.modified.hour;
-		date.tm_min = result.basic.modified.minute;
-		date.tm_sec = result.basic.modified.second;
+		date.tm_year = result.legacy_modified.year - 1900;
+		date.tm_mon = result.legacy_modified.month;
+		date.tm_mday = result.legacy_modified.mday;
+		date.tm_hour = result.legacy_modified.hour;
+		date.tm_min = result.legacy_modified.minute;
+		date.tm_sec = result.legacy_modified.second;
 		date.tm_isdst = 0;
 		converted.st_mtime = mktime(&date);
 	}
+	const file_timestamp_t* times[] = {&snapshot->atime, &snapshot->mtime, &snapshot->ctime};
+	struct timespec* output[] = {&converted.st_atim, &converted.st_mtim, &converted.st_ctim};
+	const uint64 bits[] = {uint64(file_status_field_t::AccessTime), uint64(file_status_field_t::ModifyTime), uint64(file_status_field_t::ChangeTime)};
+	for (unsigned i = 0; i < 3; ++i) {
+		if (!(snapshot->valid & bits[i])) continue;
+		if (times[i]->nanoseconds >= 1000000000) { free(snapshot); errno = EIO; return -1; }
+		output[i]->tv_sec = times[i]->seconds;
+		output[i]->tv_nsec = long(times[i]->nanoseconds);
+	}
+	free(snapshot);
 	*buf = converted;
 	return 0;
 }
 
 int fstat(int fd, struct stat* buf) {
-	return QueryFileStatus(stduint(fd), file_property_query_t::DescriptorLinks, buf);
+	return QueryFileStatus(stduint(fd), file_property_query_t::ReadDescriptorFull, buf);
 }
 
 int link(const char* oldpath, const char* newpath) {
@@ -196,11 +220,11 @@ stdsint readlink(const char* path, char* buffer, stduint capacity) {
 }
 
 int lstat(const char* path, struct stat* buf) {
-	return QueryFileStatus(_IMM(path), file_property_query_t::PathNoFollowLinks, buf);
+	return QueryFileStatus(_IMM(path), file_property_query_t::ReadPathNoFollowFull, buf);
 }
 
 int stat(const char* path, struct stat* buf) {
-	return QueryFileStatus(_IMM(path), file_property_query_t::PathLinks, buf);
+	return QueryFileStatus(_IMM(path), file_property_query_t::ReadPathFull, buf);
 }
 
 // PROP returns negative errno values for every permission update failure.
@@ -216,27 +240,27 @@ static int SetFilePermissions(stduint object, file_property_query_t query, const
 int chmod(const char* path, mode_t mode) {
 	file_permission_request_t request;
 	request.mode = mode;
-	return SetFilePermissions(_IMM(path), file_property_query_t::ChangeModePath, request);
+	return SetFilePermissions(_IMM(path), file_property_query_t::SetModePath, request);
 }
 
 int fchmod(int fd, mode_t mode) {
 	file_permission_request_t request;
 	request.mode = mode;
-	return SetFilePermissions(stduint(fd), file_property_query_t::ChangeModeDescriptor, request);
+	return SetFilePermissions(stduint(fd), file_property_query_t::SetModeDescriptor, request);
 }
 
 int chown(const char* path, uid_t owner, gid_t group) {
 	file_permission_request_t request;
 	request.uid = owner;
 	request.gid = group;
-	return SetFilePermissions(_IMM(path), file_property_query_t::ChangeOwnerPath, request);
+	return SetFilePermissions(_IMM(path), file_property_query_t::SetOwnerPath, request);
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
 	file_permission_request_t request;
 	request.uid = owner;
 	request.gid = group;
-	return SetFilePermissions(stduint(fd), file_property_query_t::ChangeOwnerDescriptor, request);
+	return SetFilePermissions(stduint(fd), file_property_query_t::SetOwnerDescriptor, request);
 }
 
 #define MAX_DIR_STREAMS 8
@@ -287,18 +311,20 @@ DIR *fdopendir(int fd) {
 }
 
 struct dirent *readdir(DIR *dirp) {
-	if (!dirp || dirp->fd < 0) return nullptr;
+	if (!dirp || dirp->fd < 0) { errno = EBADF; return nullptr; }
 
-	dirent_t kde;
-	int ret = syscall(syscall_t::ENUM, dirp->fd, _IMM(&kde), 1);
+	directory_entry_full_t kde{};
+	directory_read_request_t request{&kde, 1};
+	const auto ret = stdsint(syscall(syscall_t::PROP, stduint(dirp->fd), _IMM(&request), _IMM(file_property_query_t::ReadDirectoryEntries)));
 	if (ret <= 0) {
+		if (ret < 0) errno = int(-ret);
 		return nullptr;
 	}
 
-	dirp->current_entry.d_ino = 1;
-	dirp->current_entry.d_off = 0;
+	dirp->current_entry.d_ino = kde.ino;
+	dirp->current_entry.d_off = stduint(kde.next_cookie);
 	dirp->current_entry.d_reclen = sizeof(struct dirent);
-	dirp->current_entry.d_type = kde.is_dir ? DT_DIR : DT_UNKNOWN;
+	dirp->current_entry.d_type = kde.type;
 
 	stduint name_len = 0;
 	while (name_len < 255 && kde.name[name_len]) {
@@ -310,12 +336,44 @@ struct dirent *readdir(DIR *dirp) {
 	return &dirp->current_entry;
 }
 
+int dirfd(DIR* dirp) {
+	if (!dirp || dirp->fd < 0) { errno = EBADF; return -1; }
+	return dirp->fd;
+}
+
+static bool SetDirectoryPosition(DIR* dirp, uint64 cookie) {
+	if (dirfd(dirp) < 0) return false;
+	directory_position_request_t request{directory_position_operation_t::Set, cookie};
+	const auto status = stdsint(syscall(syscall_t::PROP, stduint(dirp->fd), _IMM(&request), _IMM(file_property_query_t::ControlDirectoryPosition)));
+	if (status < 0) { errno = int(-status); return false; }
+	return true;
+}
+
+void rewinddir(DIR* dirp) {
+	SetDirectoryPosition(dirp, 0);
+}
+
+void seekdir(DIR* dirp, long location) {
+	if (location < 0) { errno = EINVAL; return; }
+	SetDirectoryPosition(dirp, uint64(location));
+}
+
+long telldir(DIR* dirp) {
+	if (dirfd(dirp) < 0) return -1;
+	directory_position_request_t request{directory_position_operation_t::Get, 0};
+	const auto status = stdsint(syscall(syscall_t::PROP, stduint(dirp->fd), _IMM(&request), _IMM(file_property_query_t::ControlDirectoryPosition)));
+	if (status < 0) { errno = int(-status); return -1; }
+	if (request.cookie > uint64(~0UL >> 1)) { errno = EOVERFLOW; return -1; }
+	return long(request.cookie);
+}
+
 int closedir(DIR *dirp) {
 	if (!dirp) return -1;
 	for (int i = 0; i < MAX_DIR_STREAMS; i++) {
 		if (&g_dir_pool[i] == dirp) {
 			if (g_dir_used[i]) {
 				close(dirp->fd);
+				dirp->fd = -1;
 				g_dir_used[i] = false;
 				return 0;
 			}

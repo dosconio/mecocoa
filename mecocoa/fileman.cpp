@@ -733,7 +733,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 	constexpr stduint pathbuf_size = 512;
 	byte* const pathbuf = new byte[pathbuf_size];
 	//
-	stduint to_args[8];// 8*4=32 bytes
+	stduint to_args[8] = {};// 8*4=32 bytes
 	stduint sig_type = 0, sig_src = 0;
 	stduint retval[1];
 	bool bootstrapped = false;
@@ -742,67 +742,6 @@ void serv_file_loop()// for IDE 0:0, 0:1
 	while (true) {
 		switch ((FilemanMsg)sig_type)
 		{
-		#if (_MCCA & 0xFF00) == 0x8600
-		case FilemanMsg::STORAGE_READY:
-		{
-			if (sig_src != Task_Devsman) break;
-			DeviceNode* node = reinterpret_cast<DeviceNode*>(to_args[0]);
-			if (!node || DeviceNodeType(node->fields.node_type) != DeviceNodeType::StorageDevice ||
-				!node->link.addr) break;
-			auto* controller = node->link.getParent();
-			if (!controller || !controller->addr ||
-				StrCompare(controller->addr, "floppy@flc0") != 0) break;
-			auto* adapter = static_cast<Powercall::StorageAdapter*>(node->fields.binding.driver_data);
-			if (!adapter || adapter->GetNode() != node || !adapter->HasMedia()) break;
-			const char* path = nullptr;
-			if (StrCompare(node->link.addr, "floppy@0") == 0) path = "/mnt/fl0";
-			else if (StrCompare(node->link.addr, "floppy@1") == 0) path = "/mnt/fl1";
-			if (!path) {
-				plogwarn("[Fileman] storage mount path missing node=%s", node->link.addr);
-				break;
-			}
-			if (Filesys::Mount(*adapter, 0, path, node))
-				ploginfo("[Floppy] Mounted on %s successfully", path);
-			else
-				plogwarn("[Fileman] storage mount failed node=%s path=%s", node->link.addr, path);
-			break;
-		}
-		#endif
-		#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x)) && CONFIG_ENABLE_USB
-		case FilemanMsg::USB_MSC_PROBE:
-			if (IsUSBStorageSource(sig_src)) {
-				Devsman::ProcessUSBMSCProbe(reinterpret_cast<void*>(to_args[0]));
-			}
-			else plogwarn("[Fileman] USB_MSC_PROBE rejected source=%u", sig_src);
-			break;
-		case FilemanMsg::USB_MSC_MOUNT:
-			if (IsUSBStorageSource(sig_src)) {
-				Devsman::MountUSBMSCStorage(reinterpret_cast<void*>(to_args[0]));
-			}
-			else plogwarn("[Fileman] USB_MSC_MOUNT rejected source=%u", sig_src);
-			break;
-		case FilemanMsg::USB_MSC_UNMOUNT:
-			if (IsUSBStorageSource(sig_src)) {
-				Devsman::UnmountUSBMSCStorage(reinterpret_cast<void*>(to_args[0]));
-			}
-			else plogwarn("[Fileman] USB_MSC_UNMOUNT rejected source=%u", sig_src);
-			break;
-		#endif
-		#if _MCCA == 0x8664
-		case FilemanMsg::LOAD_DRIVER_FILE:
-			if (sig_src == Task_Devsman) {
-				ProcessBlock* driver = Taskman::CreateFile(
-					reinterpret_cast<const char*>(to_args[0]), RING_S,
-					Task_Devsman, nullptr, false);
-				syssend(sig_src, &driver, sizeof(driver));
-			}
-			break;
-		#endif
-		#if (_MCCA & 0xFF00) == 0x8600
-		case FilemanMsg::INITIALIZE_FREETYPE:
-			Consman_InitializeFreeType();
-			break;
-		#endif
 		case FilemanMsg::TEST:// (no-feedback)
 		{
 			#if defined(_MCU_STM32H7x)
@@ -963,6 +902,51 @@ void serv_file_loop()// for IDE 0:0, 0:1
 		}
 		case FilemanMsg::ENUMER:
 		{
+			if (to_args[4] == _IMM(file_property_query_t::ReadDirectoryEntries)) {
+				stdsint status = -ESRCH;
+				auto* caller = to_args[3] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr;
+				if (caller) {
+					uni::SharedPtr<uni::vfs_file> file;
+					{
+						auto files = caller->fileman.Lock();
+						const stduint fd = to_args[0];
+						if (fd < files->pfiles.Count() && files->pfiles[fd]) file = files->pfiles[fd]->owner;
+					}
+					status = -EBADF;
+					if (file) {
+						const stduint capacity = to_args[2];
+						if (capacity > (~stduint(0) >> 1) || capacity > ~_IMM0 / sizeof(directory_entry_full_t)) status = -EINVAL;
+						else if (!capacity) status = 0;
+						else if (!to_args[1] || to_args[1] > ~_IMM0 - capacity * sizeof(directory_entry_full_t)) status = -EFAULT;
+						else {
+							auto entries = uni::make_unique<directory_entry_full_t[]>(capacity);
+							status = -ENOMEM;
+							if (entries) {
+								status = 0;
+								{
+									MutexLocal position_guard(&file->position_lock);
+									for (stduint i = 0; i < capacity; ++i) {
+										const int next = Filesys::EnumerFull(file.get(), entries[i]);
+										if (next <= 0) { if (!status) status = next; break; }
+										++status;
+									}
+								}
+								if (status > 0) {
+									const stduint bytes = stduint(status) * sizeof(directory_entry_full_t);
+									const bool kernel_output = caller->ring == RING_M;
+									if (MccaMemCopyP((void*)to_args[1], kernel_output ? nullptr : caller, kernel_output,
+										entries.get(), nullptr, true, bytes) != bytes) status = -EFAULT;
+								}
+							}
+						}
+					}
+					file.reset();
+					syssend(sig_src, &status, sizeof(status));
+					ProcessBlock::Release(caller);
+				}
+				else syssend(sig_src, &status, sizeof(status));
+				break;
+			}
 			ProcessBlock* safe_pb = ProcessBlock::AcquireActive(to_args[3]);
 
 			stduint ret = 0;
@@ -985,115 +969,6 @@ void serv_file_loop()// for IDE 0:0, 0:1
 		}
 
 
-		case FilemanMsg::PERMIT:
-		{
-			stdsint status = -ESRCH;
-			auto* caller = ProcessBlock::AcquireActive(to_args[0]);
-			if (caller) {
-				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[1], caller, nullptr, &status);
-				if (copied) {
-					file_permission_request_t change;
-					change.mode = to_args[3];
-					change.uid = stdsint(to_args[4]);
-					change.gid = stdsint(to_args[5]);
-					const auto credentials = Userman::GetCredentials(*caller);
-					auto files = caller->fileman.Lock();
-					status = Filesys::SetPermissionsPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, change, to_args[2] != 0);
-				}
-			}
-			syssend(sig_src, &status, sizeof(status));
-			if (caller) ProcessBlock::Release(caller);
-			break;
-		}
-		case FilemanMsg::LINK:
-		case FilemanMsg::SYMLINK:
-		case FilemanMsg::RENAME:
-		{
-			stdsint status = -ESRCH;
-			// Resolve identity from the actual sending thread, never from a PID supplied in the request.
-			auto* caller = ProcessBlock::AcquireActive(sig_src);
-			if (caller) {
-				auto destination = uni::make_unique<char[]>(pathbuf_size);
-				if (!destination) status = -ENOMEM;
-				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status) &&
-					MccaStrCopyP(destination.get(), pathbuf_size, (rostr)to_args[1], caller, nullptr, &status)) {
-					const auto credentials = Userman::GetCredentials(*caller);
-					auto files = caller->fileman.Lock();
-					status = sig_type == _IMM(FilemanMsg::LINK) ?
-						Filesys::Link((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
-						sig_type == _IMM(FilemanMsg::SYMLINK) ?
-						Filesys::Symlink((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
-						Filesys::Rename((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity);
-				}
-			}
-			syssend(sig_src, &status, sizeof(status));
-			if (caller) ProcessBlock::Release(caller);
-			break;
-		}
-		case FilemanMsg::READLINK:
-		{
-			stdsint status = -ESRCH;
-			auto* caller = ProcessBlock::AcquireActive(sig_src);
-			if (caller) {
-				auto buffer = uni::make_unique<byte[]>(pathbuf_size);
-				if (!buffer) status = -ENOMEM;
-				else if (!to_args[2] || to_args[2] > (~stduint(0) >> 1)) status = -EINVAL;
-				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status)) {
-					const auto credentials = Userman::GetCredentials(*caller);
-					{
-						auto files = caller->fileman.Lock();
-						status = Filesys::Readlink((const char*)pathbuf, buffer.get(), minof(to_args[2], pathbuf_size),
-							files->cwd, &credentials, files->cwd_identity);
-					}
-					if (status >= 0) {
-						const bool kernel_output = caller->ring == RING_M;
-						if (!to_args[1] || to_args[1] > ~_IMM0 - stduint(status) ||
-							MccaMemCopyP((void*)to_args[1], kernel_output ? nullptr : caller, kernel_output,
-								buffer.get(), nullptr, true, stduint(status)) != stduint(status)) status = -EFAULT;
-					}
-				}
-			}
-			syssend(sig_src, &status, sizeof(status));
-			if (caller) ProcessBlock::Release(caller);
-			break;
-		}
-		case FilemanMsg::LSTAT_LINKS:
-		case FilemanMsg::STAT_LINKS:
-		case FilemanMsg::LSTAT:
-		case FilemanMsg::STAT:
-		{
-			stdsint status = -ESRCH;
-			const bool links = sig_type == _IMM(FilemanMsg::STAT_LINKS) || sig_type == _IMM(FilemanMsg::LSTAT_LINKS);
-			const bool nofollow = sig_type == _IMM(FilemanMsg::LSTAT) || sig_type == _IMM(FilemanMsg::LSTAT_LINKS);
-			auto* caller = links ? (to_args[0] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr) :
-				ProcessBlock::AcquireActive(nofollow ? sig_src : to_args[0]);
-			if (caller) {
-				// Copy user paths before entering VFS; user memory preparation can fault.
-				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size,
-					(rostr)to_args[1], caller, nullptr, &status);
-				file_status_links_t result{};
-				const auto credentials = Userman::GetCredentials(*caller);
-				if (copied) {
-					{
-						auto files = caller->fileman.Lock();
-						status = nofollow ?
-							Filesys::LstatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, result) :
-							Filesys::StatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, result);
-					}
-					if (!status) {
-						const bool kernel_output = caller->ring == RING_M;
-						const stduint size = links ? sizeof(file_status_links_t) : sizeof(file_status_t);
-						if (!to_args[2] || to_args[2] > ~_IMM0 - size ||
-							MccaMemCopyP((void*)to_args[2],
-							kernel_output ? nullptr : caller, kernel_output, &result,
-							nullptr, true, size) != size) status = -EFAULT;
-					}
-				}
-			}
-			syssend(sig_src, &status, sizeof(status));
-			if (caller) ProcessBlock::Release(caller);
-			break;
-		}
 		case FilemanMsg::SETD:
 		{
 			stdsint err_ret = -1;
@@ -1161,6 +1036,224 @@ void serv_file_loop()// for IDE 0:0, 0:1
 
 		// ... ...
 
+		case FilemanMsg::STAT:
+		{
+			const auto query = file_property_query_t(to_args[3]);
+			const bool full = query == file_property_query_t::ReadPathFull || query == file_property_query_t::ReadPathNoFollowFull;
+			const bool links = query == file_property_query_t::ReadPathLinks ||
+				query == file_property_query_t::ReadPathNoFollowLinks;
+			const bool nofollow = query == file_property_query_t::ReadPathNoFollow ||
+				query == file_property_query_t::ReadPathNoFollowLinks || query == file_property_query_t::ReadPathNoFollowFull;
+			const bool supported = links || full || query == file_property_query_t::ReadPath ||
+				query == file_property_query_t::ReadPathNoFollow;
+			stdsint status = supported ? -ESRCH : -EINVAL;
+			auto* caller = supported && to_args[0] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr;
+			if (caller) {
+				// Copy user paths before entering VFS; user memory preparation can fault.
+				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size,
+					(rostr)to_args[1], caller, nullptr, &status);
+				uni::UniquePtr<file_status_full_t> result;
+				if (full) result = uni::make_unique<file_status_full_t>();
+				file_status_links_t legacy{};
+				if (full && !result) {
+					status = -ENOMEM;
+					syssend(sig_src, &status, sizeof(status));
+					ProcessBlock::Release(caller);
+					break;
+				}
+				const auto credentials = Userman::GetCredentials(*caller);
+				if (copied) {
+					{
+						auto files = caller->fileman.Lock();
+						if (full) status = nofollow ?
+							Filesys::LstatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, *result) :
+							Filesys::StatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, *result);
+						else status = nofollow ?
+							Filesys::LstatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, legacy) :
+							Filesys::StatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, legacy);
+					}
+					if (!status) {
+						const bool kernel_output = caller->ring == RING_M;
+						const stduint size = full ? sizeof(file_status_full_t) : links ? sizeof(file_status_links_t) : sizeof(file_status_t);
+						if (!to_args[2] || to_args[2] > ~_IMM0 - size ||
+							MccaMemCopyP((void*)to_args[2],
+							kernel_output ? nullptr : caller, kernel_output,
+							full ? static_cast<void*>(result.get()) : static_cast<void*>(&legacy), nullptr, true, size) != size) status = -EFAULT;
+					}
+				}
+			}
+			syssend(sig_src, &status, sizeof(status));
+			if (caller) ProcessBlock::Release(caller);
+			break;
+		}
+		case FilemanMsg::PERMIT:
+		{
+			stdsint status = -ESRCH;
+			auto* caller = ProcessBlock::AcquireActive(to_args[0]);
+			if (caller) {
+				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[1], caller, nullptr, &status);
+				if (copied) {
+					file_permission_request_t change;
+					change.mode = to_args[3];
+					change.uid = stdsint(to_args[4]);
+					change.gid = stdsint(to_args[5]);
+					const auto credentials = Userman::GetCredentials(*caller);
+					auto files = caller->fileman.Lock();
+					status = Filesys::SetPermissionsPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, change, to_args[2] != 0);
+				}
+			}
+			syssend(sig_src, &status, sizeof(status));
+			if (caller) ProcessBlock::Release(caller);
+			break;
+		}
+		case FilemanMsg::RENAME:
+		case FilemanMsg::SYMLINK:
+		case FilemanMsg::LINK:
+		{
+			stdsint status = -ESRCH;
+			// Resolve identity from the actual sending thread, never from a PID supplied in the request.
+			auto* caller = ProcessBlock::AcquireActive(sig_src);
+			if (caller) {
+				auto destination = uni::make_unique<char[]>(pathbuf_size);
+				if (!destination) status = -ENOMEM;
+				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status) &&
+					MccaStrCopyP(destination.get(), pathbuf_size, (rostr)to_args[1], caller, nullptr, &status)) {
+					const auto credentials = Userman::GetCredentials(*caller);
+					auto files = caller->fileman.Lock();
+					status = sig_type == _IMM(FilemanMsg::LINK) ?
+						Filesys::Link((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
+						sig_type == _IMM(FilemanMsg::SYMLINK) ?
+						Filesys::Symlink((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity) :
+						Filesys::Rename((const char*)pathbuf, destination.get(), files->cwd, &credentials, files->cwd_identity);
+				}
+			}
+			syssend(sig_src, &status, sizeof(status));
+			if (caller) ProcessBlock::Release(caller);
+			break;
+		}
+		case FilemanMsg::READLINK:
+		{
+			stdsint status = -ESRCH;
+			auto* caller = ProcessBlock::AcquireActive(sig_src);
+			if (caller) {
+				auto buffer = uni::make_unique<byte[]>(pathbuf_size);
+				if (!buffer) status = -ENOMEM;
+				else if (!to_args[2] || to_args[2] > (~stduint(0) >> 1)) status = -EINVAL;
+				else if (MccaStrCopyP((char*)pathbuf, pathbuf_size, (rostr)to_args[0], caller, nullptr, &status)) {
+					const auto credentials = Userman::GetCredentials(*caller);
+					{
+						auto files = caller->fileman.Lock();
+						status = Filesys::Readlink((const char*)pathbuf, buffer.get(), minof(to_args[2], pathbuf_size),
+							files->cwd, &credentials, files->cwd_identity);
+					}
+					if (status >= 0) {
+						const bool kernel_output = caller->ring == RING_M;
+						if (!to_args[1] || to_args[1] > ~_IMM0 - stduint(status) ||
+							MccaMemCopyP((void*)to_args[1], kernel_output ? nullptr : caller, kernel_output,
+								buffer.get(), nullptr, true, stduint(status)) != stduint(status)) status = -EFAULT;
+					}
+				}
+			}
+			syssend(sig_src, &status, sizeof(status));
+			if (caller) ProcessBlock::Release(caller);
+			break;
+		}
+		case FilemanMsg::DIRECTORY_POSITION:
+		{
+			stdsint status = -ESRCH;
+			auto* caller = to_args[0] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr;
+			if (caller) {
+				uni::SharedPtr<uni::vfs_file> file;
+				{
+					auto files = caller->fileman.Lock();
+					const stduint fd = to_args[1];
+					if (fd < files->pfiles.Count() && files->pfiles[fd]) file = files->pfiles[fd]->owner;
+				}
+				status = -EBADF;
+				if (file) {
+					directory_position_request_t result{};
+					result.operation = directory_position_operation_t(to_args[2]);
+					result.cookie = uint64(uint32(to_args[3])) | (uint64(uint32(to_args[4])) << 32);
+					if (result.operation != directory_position_operation_t::Get && result.operation != directory_position_operation_t::Set) status = -EINVAL;
+					else {
+						{
+							MutexLocal position_guard(&file->position_lock);
+							status = Filesys::DirectoryPosition(file.get(), result.operation == directory_position_operation_t::Set, result.cookie);
+						}
+						const bool kernel_output = caller->ring == RING_M;
+						if (!status && (!to_args[5] || to_args[5] > ~_IMM0 - sizeof(result) ||
+							MccaMemCopyP((void*)to_args[5], kernel_output ? nullptr : caller, kernel_output,
+								&result, nullptr, true, sizeof(result)) != sizeof(result))) status = -EFAULT;
+					}
+				}
+				file.reset();
+				syssend(sig_src, &status, sizeof(status));
+				ProcessBlock::Release(caller);
+			}
+			else syssend(sig_src, &status, sizeof(status));
+			break;
+		}
+		#if (_MCCA & 0xFF00) == 0x8600
+		case FilemanMsg::STORAGE_READY:
+		{
+			if (sig_src != Task_Devsman) break;
+			DeviceNode* node = reinterpret_cast<DeviceNode*>(to_args[0]);
+			if (!node || DeviceNodeType(node->fields.node_type) != DeviceNodeType::StorageDevice ||
+				!node->link.addr) break;
+			auto* controller = node->link.getParent();
+			if (!controller || !controller->addr ||
+				StrCompare(controller->addr, "floppy@flc0") != 0) break;
+			auto* adapter = static_cast<Powercall::StorageAdapter*>(node->fields.binding.driver_data);
+			if (!adapter || adapter->GetNode() != node || !adapter->HasMedia()) break;
+			const char* path = nullptr;
+			if (StrCompare(node->link.addr, "floppy@0") == 0) path = "/mnt/fl0";
+			else if (StrCompare(node->link.addr, "floppy@1") == 0) path = "/mnt/fl1";
+			if (!path) {
+				plogwarn("[Fileman] storage mount path missing node=%s", node->link.addr);
+				break;
+			}
+			if (Filesys::Mount(*adapter, 0, path, node))
+				ploginfo("[Floppy] Mounted on %s successfully", path);
+			else
+				plogwarn("[Fileman] storage mount failed node=%s path=%s", node->link.addr, path);
+			break;
+		}
+		#endif
+		#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x)) && CONFIG_ENABLE_USB
+		case FilemanMsg::USB_MSC_PROBE:
+			if (IsUSBStorageSource(sig_src)) {
+				Devsman::ProcessUSBMSCProbe(reinterpret_cast<void*>(to_args[0]));
+			}
+			else plogwarn("[Fileman] USB_MSC_PROBE rejected source=%u", sig_src);
+			break;
+		case FilemanMsg::USB_MSC_MOUNT:
+			if (IsUSBStorageSource(sig_src)) {
+				Devsman::MountUSBMSCStorage(reinterpret_cast<void*>(to_args[0]));
+			}
+			else plogwarn("[Fileman] USB_MSC_MOUNT rejected source=%u", sig_src);
+			break;
+		case FilemanMsg::USB_MSC_UNMOUNT:
+			if (IsUSBStorageSource(sig_src)) {
+				Devsman::UnmountUSBMSCStorage(reinterpret_cast<void*>(to_args[0]));
+			}
+			else plogwarn("[Fileman] USB_MSC_UNMOUNT rejected source=%u", sig_src);
+			break;
+		#endif
+		#if _MCCA == 0x8664
+		case FilemanMsg::LOAD_DRIVER_FILE:
+			if (sig_src == Task_Devsman) {
+				ProcessBlock* driver = Taskman::CreateFile(
+					reinterpret_cast<const char*>(to_args[0]), RING_S,
+					Task_Devsman, nullptr, false);
+				syssend(sig_src, &driver, sizeof(driver));
+			}
+			break;
+		#endif
+		#if (_MCCA & 0xFF00) == 0x8600
+		case FilemanMsg::INITIALIZE_FREETYPE:
+			Consman_InitializeFreeType();
+			break;
+		#endif
 		case FilemanMsg::TEMP:
 		{
 			ploginfo("- %s", to_args[0]);
@@ -1173,6 +1266,8 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			plogerro("Bad TYPE in %s %s", __FILE__, __FUNCIDEN__);
 			break;
 		}
+		// Missing trailing request words retain the legacy defaults.
+		MemSet(to_args, 0, sizeof(to_args));
 		if (sysrecv(ANYPROC, to_args, byteof(to_args), &sig_type, &sig_src) != 0) {
 			continue;
 		}

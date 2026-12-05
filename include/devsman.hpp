@@ -603,6 +603,7 @@ struct DevExt {
 
 struct DeviceNode {
 	Nnode link;
+	uint64 vfs_device_id = 0;
 	DevExt fields;
 	DeviceResource inline_resources[DeviceNodeInlineResourceCapacity];
 };

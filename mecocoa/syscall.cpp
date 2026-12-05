@@ -1148,15 +1148,42 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 		const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
 		return received ? (received < 0 ? received : -EIO) : status;
 	}
-	const bool mode_change = type == file_property_query_t::ChangeModeDescriptor || type == file_property_query_t::ChangeModePath;
-	const bool owner_change = type == file_property_query_t::ChangeOwnerDescriptor || type == file_property_query_t::ChangeOwnerPath;
+	if (type == file_property_query_t::ReadDirectoryEntries || type == file_property_query_t::ControlDirectoryPosition) {
+		const bool kernel_input = pb->ring == RING_M;
+		stdsint status = -EIO;
+		if (type == file_property_query_t::ReadDirectoryEntries) {
+			directory_read_request_t request{};
+			if (!usr_proper || usr_proper > ~_IMM0 - sizeof(request) ||
+				MccaMemCopyP(&request, nullptr, true, (void*)usr_proper, kernel_input ? nullptr : pb, kernel_input, sizeof(request)) != sizeof(request)) return -EFAULT;
+			if (request.capacity > (~stduint(0) >> 1) || request.capacity > ~_IMM0 / sizeof(directory_entry_full_t)) return -EINVAL;
+			const stduint bytes = request.capacity * sizeof(directory_entry_full_t);
+			if (bytes && (!request.entries || _IMM(request.entries) > ~_IMM0 - bytes)) return -EFAULT;
+			stduint message[5] = {object, _IMM(request.entries), request.capacity, th->getID(), query};
+			const auto sent = stdsint(syssend(Task_FileSys, message, sizeof(message), _IMM(FilemanMsg::ENUMER)));
+			if (sent) return sent < 0 ? sent : -EIO;
+		}
+		else {
+			directory_position_request_t request{};
+			if (!usr_proper || usr_proper > ~_IMM0 - sizeof(request) ||
+				MccaMemCopyP(&request, nullptr, true, (void*)usr_proper, kernel_input ? nullptr : pb, kernel_input, sizeof(request)) != sizeof(request)) return -EFAULT;
+			if (request.operation != directory_position_operation_t::Get && request.operation != directory_position_operation_t::Set) return -EINVAL;
+			stduint message[6] = {th->getID(), object, _IMM(request.operation),
+				stduint(uint32(request.cookie)), stduint(uint32(request.cookie >> 32)), usr_proper};
+			const auto sent = stdsint(syssend(Task_FileSys, message, sizeof(message), _IMM(FilemanMsg::DIRECTORY_POSITION)));
+			if (sent) return sent < 0 ? sent : -EIO;
+		}
+		const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
+		return received ? (received < 0 ? received : -EIO) : status;
+	}
+	const bool mode_change = type == file_property_query_t::SetModeDescriptor || type == file_property_query_t::SetModePath;
+	const bool owner_change = type == file_property_query_t::SetOwnerDescriptor || type == file_property_query_t::SetOwnerPath;
 	if (mode_change || owner_change) {
 		file_permission_request_t change;
 		const bool kernel_input = pb->ring == RING_M;
 		if (!usr_proper || usr_proper > ~_IMM0 - sizeof(change) ||
 			MccaMemCopyP(&change, nullptr, true, (void*)usr_proper,
 				kernel_input ? nullptr : pb, kernel_input, sizeof(change)) != sizeof(change)) return -EFAULT;
-		if (type == file_property_query_t::ChangeModePath || type == file_property_query_t::ChangeOwnerPath) {
+		if (type == file_property_query_t::SetModePath || type == file_property_query_t::SetOwnerPath) {
 			// Carry values in the IPC payload so an interrupted caller cannot leave Fileman with a stack pointer.
 			stduint message[6] = { th->getID(), object, stduint(mode_change), change.mode, stduint(change.uid), stduint(change.gid) };
 			const auto sent = stdsint(syssend(Task_FileSys, message, sizeof(message), _IMM(FilemanMsg::PERMIT)));
@@ -1176,18 +1203,18 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 		Filesys::ReleaseInode(inode);
 		return status;
 	}
-	const bool links = type == file_property_query_t::DescriptorLinks || type == file_property_query_t::PathLinks ||
-		type == file_property_query_t::PathNoFollowLinks;
-	if (!links && type != file_property_query_t::LegacyDescriptor &&
-		type != file_property_query_t::Descriptor && type != file_property_query_t::Path && type != file_property_query_t::PathNoFollow) return -EINVAL;
+	const bool full = type == file_property_query_t::ReadDescriptorFull || type == file_property_query_t::ReadPathFull ||
+		type == file_property_query_t::ReadPathNoFollowFull;
+	const bool links = type == file_property_query_t::ReadDescriptorLinks || type == file_property_query_t::ReadPathLinks ||
+		type == file_property_query_t::ReadPathNoFollowLinks;
+	if (!links && !full && type != file_property_query_t::ReadDescriptorLegacy &&
+		type != file_property_query_t::ReadDescriptor && type != file_property_query_t::ReadPath && type != file_property_query_t::ReadPathNoFollow) return -EINVAL;
 	if (!usr_proper) return -EFAULT;
-	if (type == file_property_query_t::Path || type == file_property_query_t::PathNoFollow ||
-		type == file_property_query_t::PathLinks || type == file_property_query_t::PathNoFollowLinks) {
-		stduint request[3] = { th->getID(), object, usr_proper };
-		const auto message = type == file_property_query_t::Path ? FilemanMsg::STAT :
-			type == file_property_query_t::PathNoFollow ? FilemanMsg::LSTAT :
-			type == file_property_query_t::PathLinks ? FilemanMsg::STAT_LINKS : FilemanMsg::LSTAT_LINKS;
-		const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(message)));
+	if (type == file_property_query_t::ReadPath || type == file_property_query_t::ReadPathNoFollow ||
+		type == file_property_query_t::ReadPathLinks || type == file_property_query_t::ReadPathNoFollowLinks ||
+		type == file_property_query_t::ReadPathFull || type == file_property_query_t::ReadPathNoFollowFull) {
+		stduint request[4] = { th->getID(), object, usr_proper, query };
+		const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(FilemanMsg::STAT)));
 		if (sent) return sent < 0 ? sent : -EIO;
 		stdsint status = -EIO;
 		const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
@@ -1201,17 +1228,20 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 			!files->pfiles[object]->vfile || !files->pfiles[object]->vfile->f_inode) return -EBADF;
 		inode = files->pfiles[object]->vfile->f_inode;
 	}
-	file_status_links_t result{};
-	const int status = Filesys::StatInode(inode, result);
+	uni::UniquePtr<file_status_full_t> result;
+	if (full) result = uni::make_unique<file_status_full_t>();
+	if (full && !result) { Filesys::ReleaseInode(inode); return -ENOMEM; }
+	file_status_links_t legacy{};
+	const int status = full ? Filesys::StatInode(inode, *result) : Filesys::StatInode(inode, legacy);
 	Filesys::ReleaseInode(inode);
 	if (status < 0) return status;
-	const stduint size = type == file_property_query_t::LegacyDescriptor ?
-		sizeof(file_proper_t) : links ? sizeof(file_status_links_t) : sizeof(file_status_t);
+	const stduint size = type == file_property_query_t::ReadDescriptorLegacy ?
+		sizeof(file_proper_t) : full ? sizeof(file_status_full_t) : links ? sizeof(file_status_links_t) : sizeof(file_status_t);
 	if (usr_proper > ~_IMM0 - size) return -EFAULT;
 	const bool kernel_output = pb->ring == RING_M;
 	// User output may fault through a file mapping, so copy after releasing fileman and VFS.
 	return MccaMemCopyP((void*)usr_proper, kernel_output ? nullptr : pb, kernel_output,
-		&result, nullptr, true, size) == size ? 0 : -EFAULT;
+		full ? static_cast<void*>(result.get()) : static_cast<void*>(&legacy), nullptr, true, size) == size ? 0 : -EFAULT;
 }
 
 DEFSYSC sysc_IOCT(stduint fd, stduint cmd, stduint usr_arg) {

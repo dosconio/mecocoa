@@ -32,14 +32,14 @@ unlink 只删除一个名称。最后一个名称删除后，已有 fd 和映射
 
 ### 链接数查询
 
-`stat/fstat/lstat` 返回 `st_nlink` 和 `st_nlink_valid`。仅当有效标记非零时，链接数才可用于判断；标记为零不影响其他属性查询成功。有效标记是本项目扩展字段。
+`stat/fstat/lstat` 的 `st_nlink` 使用标准类型 `nlink_t`。用户态 `struct stat` 不包含项目扩展有效位；需要确认当前后端是否提供真实链接数时，使用完整 PROP 快照中的 LinkCount 有效位。当前 RootFs 已提供真实值，其他后端的链接数仍待补齐，不能将其占位零值解释为真实的零链接数。
 
-| 对象状态 | st_nlink | st_nlink_valid |
+| 对象状态 | 链接数 | 完整 PROP 的 LinkCount 有效位 |
 | --- | --- | --- |
 | RootFs 新建普通文件、符号链接 | 1 | 1 |
 | RootFs 目录 | 2＋直接子目录数 | 1 |
 | RootFs 文件最后一个名称已删除，仍持有有效 fd | 0 | 1 |
-| 当前其他后端、设备、管道、socket | 0 | 0 |
+| 当前尚未提供真实链接数的后端或对象 | 不可据占位值判断 | 0 |
 
 dup、fork、open 和 mmap 增加对象引用，不增加名称数量。未知链接数与真实的零链接数通过有效标记区分。链接数使用 32 位无符号计数；目录的基础计数 2 也计入该上限，达到上限后不能继续增加。
 
@@ -86,8 +86,12 @@ dup、fork、open 和 mmap 增加对象引用，不增加名称数量。未知�
 | `st_mode` | 文件类型和权限位 |
 | `st_uid` | inode 的属主 UID |
 | `st_gid` | inode 的属组 GID |
-| `st_nlink` | 链接数，仅在 st_nlink_valid 非零时有效 |
-| `st_nlink_valid` | 链接数是否为有效值；0 表示当前未提供 |
+| `st_dev` | 所属 VFS 文件系统实例编号，打开的 fd 在卸载后仍保留原值 |
+| `st_ino` | VFS inode 编号，与 st_dev 一起标识文件；同一 inode 的硬链接共享编号 |
+| `st_nlink` | 链接数；当前 RootFs 提供真实值，其他后端仍有支持限制 |
+| `st_rdev` | 字符或块设备代表的运行期设备编号；其他对象为 0 |
+| `st_atim/st_mtim/st_ctim` | 标准秒与纳秒时间结构；未实现的数据不因结构存在而视为已支持 |
+| `st_blksize/st_blocks` | 标准 I/O 大小、分配块数；当前后端数据尚未补齐，不能用占位值统计空间 |
 | `st_mtime` | 后端提供的修改时间，沿用现有本地时间转换；无有效时间时为 0 |
 
 VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设备策略。UDF 使用有效的原生 UID/GID/mode；FAT 保留挂载合成的 UID/GID 和基本 mode，并用磁盘只读属性限制写权限，普通可写属性不会额外授予挂载默认值以外的写权限。管道、socket 和设备可以通过有效 fd 查询已有 inode 的基本属性，管道大小沿用 inode 记录值。
@@ -112,13 +116,23 @@ VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设
 
 ## PROP 接口与兼容
 
-`PROP(object, output, query)` 使用第三参数选择查询方式。`LegacyDescriptor` 查询 fd 并输出原 `file_proper_t`；`Descriptor` 查询 fd 并输出包含 UID/GID 的 `file_status_t`；`Path` 查询路径并输出同一扩展结果。旧调用第三参数为 0，对应 `LegacyDescriptor`，内核按原结果长度复制。
+`PROP(object, output, query)` 使用第三参数选择查询方式。`ReadDescriptorLegacy` 查询 fd 并输出原 `file_proper_t`；`ReadDescriptor` 查询 fd 并输出包含 UID/GID 的 `file_status_t`；`ReadPath` 查询路径并输出同一扩展结果。旧调用第三参数为 0，对应 `ReadDescriptorLegacy`，内核按原结果长度复制。
 
 新版共享 `struct stat` 增加 `st_uid/st_gid`，应用与 libc 应使用匹配的头文件和结构布局。MMU 和 noMMU 共用属性查询规则；noMMU 对无效地址的处理能力受现有平台内存访问机制限制。
 
-扩展链接数查询使用 `file_status_links_t`，依次包含原 `file_status_t status`、`uint32 nlink` 和 `byte nlink_valid`。查询类型为 `DescriptorLinks`、`PathLinks`、`PathNoFollowLinks`，分别供新 fstat、stat、lstat 使用。所有旧查询值、结构布局和输出长度保持不变。
+扩展链接数查询使用 `file_status_links_t`，依次包含原 `file_status_t status`、`uint32 nlink` 和 `byte nlink_valid`。查询类型为 `ReadDescriptorLinks`、`ReadPathLinks`、`ReadPathNoFollowLinks`，分别供新 fstat、stat、lstat 使用。各结果结构和输出长度保持不变。查询项按功能重排后，查询编号以共享头文件为准；内核、用户库和应用需同步重建，不能混用旧查询编号。
 
-用户态 `struct stat` 末尾增加 `uint32 st_nlink` 和 `byte st_nlink_valid`；用户库与应用需使用一致布局并同步重建，不能混用按新旧结构编译的对象文件。其他后端暂未提供链接数时，扩展查询仍成功返回已有属性，并将新增两字段置零。
+完整查询 `ReadDescriptorFull/ReadPathFull/ReadPathNoFollowFull` 返回 `file_status_full_t`：所有属性采用固定宽度字段，valid 标记已实现的属性，dev、ino、rdev 为运行期身份，另有时间和空间字段；legacy_modified 仅保留旧时间来源的兼容转换。结构的存在不代表所有后端字段已经实现。旧结果结构的写入长度保持原值。
+
+用户态采用标准 stat 字段和类型，移除 st_nlink_valid；st_atime/st_mtime/st_ctime 是对应 timespec 秒成员的兼容宏。内核、用户库及全部相关应用必须同步重建，不得混用旧结构或旧查询编号。文件系统和 inode 编号在本次运行期有效，不承诺卸载重挂或重启后不变。
+
+## 目录枚举与位置
+
+readdir 返回真实的 d_ino，d_type 标识条目自身的类型，不跟随最后一级符号链接。挂载点目录项的编号可以不同于 stat 跟随挂载后取得的根目录编号。d_off 是实现扩展的枚举位置标记，不是文件字节偏移。
+
+dirfd 返回目录流关联的 fd；telldir 返回当前标记；seekdir 恢复同一目录流先前取得的位置；rewinddir 回到开头。修改目录后，旧标记不保证仍定位同一条目。实现可能通过重放目录项恢复后端游标，远距离恢复不保证常数时间。readdir 返回空指针时，errno 未改变表示结束，非零错误应由调用者另行检查；检查结束前应将 errno 清零。
+
+完整目录读取通过 PROP 的 ReadDirectoryEntries，请求含 entries 地址和 capacity，成功返回条目数，0 表示结束；ControlDirectoryPosition 请求含 Get/Set 操作和 cookie。旧 ENUM 布局保持不变。
 
 ## 文件系统后端权限接口
 
@@ -167,7 +181,7 @@ libc 提供 `chmod(path, mode)`、`fchmod(fd, mode)`、`chown(path, owner, group
 
 命令 `chmod [--] OCTAL_MODE FILE...` 接受八进制权限，例如 `chmod 0755 /home`。命令 `chown [--] OWNER[:GROUP] FILE...` 接受用户名、组名及十进制数字身份，例如 `chown user:user /home`、`chown user:1000 /home`；`:GROUP` 形式只设置属组。全数字 ID 无需存在账户记录，未知名称或格式错误在修改任何文件前报错。命令支持多个路径，逐项输出失败及 errno，任一项失败时退出状态为 1。ls 长格式优先显示用户名和组名，查无记录或查询失败时回退为数字。
 
-PROP 的查询类型追加 `ChangeModeDescriptor`、`ChangeModePath`、`ChangeOwnerDescriptor`、`ChangeOwnerPath`。第二参数指向 `file_permission_request_t` 输入，包含 mode、uid、gid，原有三种属性查询布局保持有效。
+PROP 的查询类型追加 `SetModeDescriptor`、`SetModePath`、`SetOwnerDescriptor`、`SetOwnerPath`。第二参数指向 `file_permission_request_t` 输入，包含 mode、uid、gid，原有三种属性查询布局保持有效。
 
 授权和 `-1` 语义参考 [POSIX chmod](https://man7.org/linux/man-pages/man3/chmod.3p.html) 与 [POSIX chown](https://man7.org/linux/man-pages/man3/chown.3p.html)。当前文件状态查询尚未提供 ctime。
 
@@ -207,9 +221,9 @@ RootFs 支持内存文件和目录创建、文件读写、截断、稀疏写入�
 
 OPEN 的三个参数依次为路径指针、flags、mode；编号仍以 include/syscall.hpp 为准。没有 O_CREAT 时第三参数忽略，可以传 0；有 O_CREAT 时必须传入 mode，0 表示请求 0000 权限，不能作为缺省权限标记。
 
-用户库 open(path, flags, ...) 只在 O_CREAT 时读取可变参数 mode。当前 mode_t 为机器字宽，直接编写可变参数调用时应使用 mode_t 类型，例如 C++ 的 `mode_t(0666)` 或 C 的 `(mode_t)0666`。mkdir(path, mode) 经 O_CREAT|O_EXCL|O_DIRECTORY 传递目录 mode。fopen、shell 输出重定向和文件复制使用普通文件请求权限 0666，mkdir 通常请求 0777。
+用户库 open(path, flags, ...) 只在 O_CREAT 时读取可变参数 mode。当前 mode_t 为 32 位无符号类型，权限宏可直接用于创建调用；显式写数值时也可使用 C++ 的 `mode_t(0666)` 或 C 的 `(mode_t)0666`。mkdir(path, mode) 经 O_CREAT|O_EXCL|O_DIRECTORY 传递目录 mode。fopen、shell 输出重定向和文件复制使用普通文件请求权限 0666，mkdir 通常请求 0777。
 
-FilemanMsg::OPEN 的消息布局为四个机器字：flags、调用线程 TID、路径指针、mode。syscall 与 Devsman 的内部打开请求均使用此布局，mode 不是用户缓冲区指针。Fileman 按调用进程取得 UID/GID 和 umask 的一致快照；创建父目录的搜索、写入权限及只读挂载由 VFS 检查。
+FilemanMsg::OPEN_FILE 的消息布局为四个机器字：flags、调用线程 TID、路径指针、mode。syscall 与 Devsman 的内部打开请求均使用此布局，mode 不是用户缓冲区指针。Fileman 按调用进程取得 UID/GID 和 umask 的一致快照；创建父目录的搜索、写入权限及只读挂载由 VFS 检查。
 
 成功返回非负 fd，失败返回负 errno，用户库转换为 -1 并设置 errno。OPEN 第三参数已启用，依赖此前省略 mode 或传 0 表示默认权限的创建调用必须迁移。需要同步重建内核、Unisym、用户库、COTLAB 和应用；不能只替换内核后继续使用旧创建调用验证。
 
@@ -261,12 +275,15 @@ RootFs 上 private.txt 应为 user:user、0600，private-dir 应为 user:user、
 | MOVE：改名 | 旧路径地址 | 新路径地址 | file_move_operation_t::Rename（0） |
 | MOVE：软链接 | 目标文字地址 | 链接路径地址 | file_move_operation_t::CreateSymlink |
 | MOVE：硬链接 | 源路径地址 | 新名称路径地址 | file_move_operation_t::CreateHardlink |
-| PROP：stat | 路径地址 | file_status_t 输出地址 | file_property_query_t::Path |
-| PROP：lstat | 路径地址 | file_status_t 输出地址 | file_property_query_t::PathNoFollow |
+| PROP：stat | 路径地址 | file_status_t 输出地址 | file_property_query_t::ReadPath |
+| PROP：lstat | 路径地址 | file_status_t 输出地址 | file_property_query_t::ReadPathNoFollow |
 | PROP：readlink | 路径地址 | file_readlink_request_t 输入地址 | file_property_query_t::ReadLink |
-| PROP：扩展 fstat | fd | file_status_links_t 输出地址 | file_property_query_t::DescriptorLinks |
-| PROP：扩展 stat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::PathLinks |
-| PROP：扩展 lstat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::PathNoFollowLinks |
+| PROP：扩展 fstat | fd | file_status_links_t 输出地址 | file_property_query_t::ReadDescriptorLinks |
+| PROP：扩展 stat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::ReadPathLinks |
+| PROP：扩展 lstat | 路径地址 | file_status_links_t 输出地址 | file_property_query_t::ReadPathNoFollowLinks |
+| PROP：完整 fstat | fd | file_status_full_t 输出地址 | file_property_query_t::ReadDescriptorFull |
+| PROP：完整 stat | 路径地址 | file_status_full_t 输出地址 | file_property_query_t::ReadPathFull |
+| PROP：完整 lstat | 路径地址 | file_status_full_t 输出地址 | file_property_query_t::ReadPathNoFollowFull |
 | UMSK | 新掩码 | 0 | 0 |
 
-readlink 请求依次包含 `char* buffer` 和 `stduint capacity`；返回复制字节数，不补 NUL。PROP 属性结果按查询类型使用 file_status_t 或 file_status_links_t，不能拿 struct stat 代替。直接调用程序应使用与内核匹配的共享头文件。
+readlink 请求依次包含 `char* buffer` 和 `stduint capacity`；返回复制字节数，不补 NUL。PROP 属性结果按查询类型使用 file_status_t、file_status_links_t 或 file_status_full_t，不能拿 struct stat 代替。直接调用程序应使用与内核匹配的共享头文件。

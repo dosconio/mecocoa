@@ -5,6 +5,7 @@
 #include <c/ISO_IEC_STD/signal.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include "../../include/syscall.hpp"
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <dirent.h>
@@ -118,10 +119,190 @@ static int TestRename(const char* base) {
 	return passed ? 0 : 1;
 }
 
+static bool QueryFullStatus(stduint object, file_property_query_t query, file_status_full_t& result) {
+	const auto status = stdsint(syscall(syscall_t::PROP, object, _IMM(&result), _IMM(query)));
+	if (status < 0) { errno = int(-status); return false; }
+	return true;
+}
+
+static int TestDirectory(const char* base) {
+	DIR* stream = opendir(base);
+	if (!stream) { outsfmt("directory test failed: open %s (errno=%d)\n\r", base, errno); return 1; }
+	auto* names = static_cast<char*>(malloc(1536));
+	if (!names) { closedir(stream); return 1; }
+	char* first = names;
+	char* second = names + 512;
+	char* path = names + 1024;
+	bool passed = false;
+	const char* step = "initial position";
+	do {
+		if (telldir(stream) != 0) break;
+		errno = 0;
+		auto* entry = readdir(stream);
+		if (!entry) {
+			if (errno) break;
+			rewinddir(stream);
+			passed = telldir(stream) == 0;
+			outsfmt("directory position replay skipped: empty directory.\n\r");
+			break;
+		}
+		snprintf(first, 512, "%s", entry->d_name);
+		const ino_t first_inode = entry->d_ino;
+		if (!first_inode) break;
+		const long cookie = telldir(stream);
+		if (cookie < 0) break;
+		step = "entry identity";
+		if (StrCompare(first, ".") && StrCompare(first, "..")) {
+			struct stat parent{}, child{};
+			snprintf(path, 512, "%s/%s", base, first);
+			if (stat(base, &parent)) break;
+			if (!lstat(path, &child)) {
+				if (parent.st_dev == child.st_dev && first_inode != child.st_ino) break;
+			}
+			else if (errno != EACCES) break;
+		}
+		step = "restore native cursor";
+		errno = 0;
+		entry = readdir(stream);
+		const bool has_second = entry != nullptr;
+		if (!has_second && errno) break;
+		ino_t second_inode = 0;
+		if (has_second) { snprintf(second, 512, "%s", entry->d_name); second_inode = entry->d_ino; }
+		while (entry) { errno = 0; entry = readdir(stream); }
+		if (errno) break;
+		errno = 0;
+		seekdir(stream, cookie);
+		if (errno) break;
+		entry = readdir(stream);
+		if (has_second) {
+			if (!entry || StrCompare(entry->d_name, second) || entry->d_ino != second_inode) break;
+		}
+		else if (entry || errno) break;
+		step = "rewind native cursor";
+		rewinddir(stream);
+		if (telldir(stream) != 0 || !(entry = readdir(stream)) ||
+			StrCompare(entry->d_name, first) || entry->d_ino != first_inode) break;
+		passed = true;
+	} while (false);
+	const int error = errno;
+	closedir(stream);
+	free(names);
+	if (passed) outsfmt("directory test passed\n\r");
+	else outsfmt("directory test failed: %s (errno=%d)\n\r", step, error);
+	return passed ? 0 : 1;
+}
+
+static int TestStatus(const char* base) {
+	if (!base || !*base || StrLength(base) > 380) return 1;
+	auto* paths = static_cast<char*>(malloc(8 * 512));
+	if (!paths) return 1;
+	char* root = paths;
+	char* a = paths + 512;
+	char* b = paths + 1024;
+	char* symbolic = paths + 1536;
+	char* sub = paths + 2048;
+	char* scratch = paths + 2560;
+	char* first_name = paths + 3072;
+	char* second_name = paths + 3584;
+	snprintf(root, 512, "%s/status-%u", base, unsigned(getpid()));
+	snprintf(a, 512, "%s/a", root);
+	snprintf(b, 512, "%s/b", root);
+	snprintf(symbolic, 512, "%s/symbolic", root);
+	snprintf(sub, 512, "%s/sub", root);
+	if (mkdir(root, 0700)) { outsfmt("stat test failed: mkdir %s (errno=%d)\n\r", root, errno); free(paths); return 1; }
+	int fd = -1;
+	DIR* stream = nullptr;
+	byte* guard = nullptr;
+	bool passed = false;
+	const char* step = "identity and hard links";
+	do {
+		fd = open(a, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "DATA", 4) != 4 || link(a, b) || symlink("a", symbolic) || mkdir(sub, 0700)) break;
+		struct stat original{}, alias{};
+		if (stat(a, &original) || stat(b, &alias) || !original.st_dev || !original.st_ino ||
+			original.st_dev != alias.st_dev || original.st_ino != alias.st_ino || alias.st_nlink != 2) break;
+		if (lstat(symbolic, &alias) || !S_ISLNK(alias.st_mode) || alias.st_ino == original.st_ino ||
+			stat(symbolic, &alias) || alias.st_ino != original.st_ino) break;
+		step = "legacy PROP output bounds";
+		const stduint bytes = sizeof(file_status_full_t) + 16;
+		guard = static_cast<byte*>(malloc(bytes));
+		if (!guard) break;
+		const file_property_query_t queries[] = {file_property_query_t::ReadDescriptorLegacy,
+			file_property_query_t::ReadDescriptor, file_property_query_t::ReadDescriptorLinks};
+		const stduint lengths[] = {sizeof(file_proper_t), sizeof(file_status_t), sizeof(file_status_links_t)};
+		bool bounded = true;
+		for (unsigned i = 0; i < 3 && bounded; ++i) {
+			for (stduint j = 0; j < bytes; ++j) guard[j] = 0xA5;
+			const auto status = stdsint(syscall(syscall_t::PROP, stduint(fd), _IMM(guard), _IMM(queries[i])));
+			if (status) { bounded = false; break; }
+			for (stduint j = lengths[i]; j < bytes; ++j) if (guard[j] != 0xA5) bounded = false;
+		}
+		free(guard); guard = nullptr;
+		if (!bounded) break;
+		step = "directory stream position";
+		stream = opendir(root);
+		if (!stream || dirfd(stream) < 0 || telldir(stream) != 0) break;
+		auto* entry = readdir(stream);
+		if (!entry) break;
+		snprintf(first_name, 512, "%s", entry->d_name);
+		const long position = telldir(stream);
+		if (position < 0) break;
+		entry = readdir(stream);
+		if (!entry) break;
+		snprintf(second_name, 512, "%s", entry->d_name);
+		const ino_t second_inode = entry->d_ino;
+		errno = 0;
+		seekdir(stream, position);
+		if (errno || !(entry = readdir(stream)) || StrCompare(entry->d_name, second_name) || entry->d_ino != second_inode) break;
+		rewinddir(stream);
+		if (telldir(stream) != 0 || !(entry = readdir(stream)) || StrCompare(entry->d_name, first_name)) break;
+		rewinddir(stream);
+		unsigned count = 0;
+		bool coherent = true;
+		while (true) {
+			errno = 0;
+			entry = readdir(stream);
+			if (!entry) { if (errno) coherent = false; break; }
+			if (!StrCompare(entry->d_name, ".") || !StrCompare(entry->d_name, "..")) continue;
+			snprintf(scratch, 512, "%s/%s", root, entry->d_name);
+			if (lstat(scratch, &alias) || !entry->d_ino || entry->d_ino != alias.st_ino ||
+				entry->d_type != ((alias.st_mode & S_IFMT) >> 12)) { coherent = false; break; }
+			++count;
+		}
+		closedir(stream); stream = nullptr;
+		if (!coherent || count != 4) break;
+		step = "identity after unlink and replacement";
+		if (unlink(a) || fstat(fd, &alias) || alias.st_ino != original.st_ino || alias.st_nlink != 1 ||
+			unlink(b) || fstat(fd, &alias) || alias.st_ino != original.st_ino || alias.st_dev != original.st_dev || alias.st_nlink) break;
+		const int replacement = open(a, O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (replacement < 0) break;
+		close(replacement);
+		if (stat(a, &alias) || alias.st_ino == original.st_ino) break;
+		step = "device identity";
+		if (stat("/dev/tty", &alias) == 0) {
+			if (!S_ISCHR(alias.st_mode) || !alias.st_rdev) break;
+		}
+		else if (errno == ENOENT || errno == EACCES) outsfmt("device identity check skipped: /dev/tty unavailable.\n\r");
+		else break;
+		passed = true;
+	} while (false);
+	const int failure_errno = errno;
+	if (guard) free(guard);
+	if (stream) closedir(stream);
+	if (fd >= 0) close(fd);
+	unlink(symbolic); unlink(a); unlink(b); rmdir(sub);
+	if (rmdir(root) && passed) { passed = false; step = "cleanup"; }
+	if (passed) outsfmt("stat test passed\n\r");
+	else outsfmt("stat test failed: %s (errno=%d)\n\r", step, failure_errno);
+	free(paths);
+	return passed ? 0 : 1;
+}
+
 static bool HardlinkCount(const char* path, uint32 count, stduint type) {
 	struct stat info{};
-	return lstat(path, &info) == 0 && info.st_nlink_valid &&
-		info.st_nlink == count && (info.st_mode & S_IFMT) == type;
+	file_status_full_t raw{};
+	return lstat(path, &info) == 0 && QueryFullStatus(_IMM(path), file_property_query_t::ReadPathNoFollowFull, raw) &&
+		(raw.valid & uint64(file_status_field_t::LinkCount)) && info.st_nlink == count && (info.st_mode & S_IFMT) == type;
 }
 
 static int TestHardlink(const char* base) {
@@ -254,7 +435,9 @@ static int TestHardlink(const char* base) {
 		else outsfmt("hardlink permission-denial checks skipped for UID 0.\n\r");
 		step = "cross-mount rejection and unknown link counts";
 		if (stat("/md0", &info) == 0 && S_ISDIR(info.st_mode)) {
-			if (info.st_nlink_valid || info.st_nlink) break;
+			file_status_full_t raw{};
+			if (!QueryFullStatus(_IMM("/md0"), file_property_query_t::ReadPathFull, raw) ||
+				(raw.valid & uint64(file_status_field_t::LinkCount))) break;
 			snprintf(cross, 512, "/md0/hardlink-%u", unsigned(getpid()));
 			step = "cross-mount destination lookup";
 			errno = 0;
@@ -298,7 +481,10 @@ static int TestHardlink(const char* base) {
 		step = "unlink each name while retaining fd and mapping";
 		if (unlink(original) || !HardlinkCount(alias, 2, S_IFREG) || !RenameContents(nested, "HARD") ||
 			unlink(alias) || !HardlinkCount(nested, 1, S_IFREG) || unlink(nested) ||
-			fstat(fd, &info) || !info.st_nlink_valid || info.st_nlink != 0) break;
+			fstat(fd, &info) || info.st_nlink != 0) break;
+		file_status_full_t retained{};
+		if (!QueryFullStatus(stduint(fd), file_property_query_t::ReadDescriptorFull, retained) ||
+			!(retained.valid & uint64(file_status_field_t::LinkCount)) || retained.nlink) break;
 		errno = 0;
 		if (stat(original, &info) != -1 || errno != ENOENT) break;
 		if (lseek(fd, 0, SEEK_SET) != 0 || write(fd, "LIVE", 4) != 4) break;
@@ -545,6 +731,8 @@ static int TestOpenDescription(const char* base) {
 
 int main(int argc, char** argv)
 {
+	if (argc == 3 && !StrCompare(argv[1], "--dir")) return TestDirectory(argv[2]);
+	if (argc == 3 && !StrCompare(argv[1], "--stat")) return TestStatus(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--hardlink")) return TestHardlink(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--symlink")) return TestSymlink(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--rename")) return TestRename(argv[2]);

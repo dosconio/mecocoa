@@ -118,6 +118,8 @@ namespace uni {
 	};
 	static constexpr stduint VFSInodeIdentityBucketCount = 256;
 	static uint64 next_inode_identity = 1;
+	static uint64 next_filesystem_identity = 1;
+	static uint64 next_device_identity = 1;
 	static VFSInodeIdentityEntry* inode_identities[VFSInodeIdentityBucketCount] = {};
 	static constexpr uint16 SocketHandleFlagLocalAddressAuto = 0x0001u;
 	static constexpr uint16 SocketHandleFlagReuseAddress = 0x0002u;
@@ -287,9 +289,14 @@ namespace uni {
 		KASSERT(inode);
 		KASSERT(next_inode_identity != 0);
 		inode->identity = next_inode_identity++;
+		inode->i_no = inode->identity;
 		inode->content_version = 1;
 		inode->i_sb = sb;
 		if (sb) {
+			if (sb->mount_state && !sb->mount_state->filesystem_id) {
+				KASSERT(next_filesystem_identity != 0);
+				sb->mount_state->filesystem_id = next_filesystem_identity++;
+			}
 			inode->mount_state = sb->mount_state;
 			inode->i_uid = sb->permissions.uid;
 			inode->i_gid = sb->permissions.gid;
@@ -1150,6 +1157,19 @@ static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_
 			new_inod->internal_handler = new_inod->handle_owner.get();
 		}
 		
+		if (ctx->sb->fs == &global_devfs && (type == I_CHAR_SPECIAL || type == I_BLOCK_SPECIAL)) {
+			if (is_dir == 2) {
+				new_inod->i_rdev = (uint64(1) << 63) | uint64(stduint(handle));
+			}
+			else if (auto* device = DevFs::GetDeviceNode(new_inod->internal_handler)) {
+				if (!device->vfs_device_id) {
+					KASSERT(next_device_identity && next_device_identity < (uint64(1) << 63));
+					device->vfs_device_id = next_device_identity++;
+				}
+				new_inod->i_rdev = device->vfs_device_id;
+			}
+			new_inod->i_rdev_valid = new_inod->i_rdev != 0;
+		}
 		next_d->d_inode = new_inod;
 		AppendDentry(ctx->current, next_d);
 	}
@@ -1572,29 +1592,55 @@ stdsint Filesys::Readlink(const char* path, void* buffer, stduint capacity,
 	return fs->readfl(inode->internal_handler, Slice{0, count}, static_cast<byte*>(buffer)) == count ? stdsint(count) : -EIO;
 }
 
+// All fields are captured under vfs_lock; unsupported backend metadata remains explicitly invalid.
+static int FillStatFullUnlocked(const SharedPtr<vfs_inode>& inode, file_status_full_t& result) {
+	MemSet(&result, 0, sizeof(result));
+	file_status_links_t legacy{};
+	const int status = FillStatUnlocked(inode, legacy.status, &legacy.nlink, &legacy.nlink_valid);
+	if (status < 0) return status;
+	result.size = inode->i_size;
+	result.mode = inode->i_mode;
+	result.uid = inode->i_uid;
+	result.gid = inode->i_gid;
+	result.nlink = legacy.nlink;
+	result.legacy_modified = legacy.status.basic.modified;
+	result.legacy_modified_valid = legacy.status.basic.modified_valid;
+	result.valid = uint64(file_status_field_t::Basic);
+	result.ino = inode->i_no;
+	if (inode->mount_state) result.dev = inode->mount_state->filesystem_id;
+	if (result.ino) result.valid |= uint64(file_status_field_t::Identity);
+	if (inode->i_nlink_valid) result.valid |= uint64(file_status_field_t::LinkCount);
+	if (inode->i_rdev_valid) {
+		result.rdev = inode->i_rdev;
+		result.valid |= uint64(file_status_field_t::Device);
+	}
+	return 0;
+}
+
 // The caller holds vfs_lock; old and extended queries use the same traversal and metadata snapshot.
 static int QueryPathStatusUnlocked(const char* path, const ProcessCredentials& credentials,
-	vfs_dentry* cwd, uint64 cwd_identity, bool follow_final, file_status_t& result,
-	uint32* nlink = nullptr, byte* nlink_valid = nullptr) {
+	vfs_dentry* cwd, uint64 cwd_identity, bool follow_final, file_status_t* result,
+	uint32* nlink = nullptr, byte* nlink_valid = nullptr, file_status_full_t* full = nullptr) {
 	if (!path || !*path) return -ENOENT;
 	if (*path != '/' && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
 	vfs_dentry* entry = nullptr;
 	const int status = ResolvePath(path, cwd, &credentials, entry, follow_final);
 	if (status < 0) return status;
 	// POSIX.1 stat() requires directory search access only (https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html).
-	return FillStatUnlocked(entry->d_inode, result, nlink, nlink_valid);
+	if (full) return FillStatFullUnlocked(entry->d_inode, *full);
+	return FillStatUnlocked(entry->d_inode, *result, nlink, nlink_valid);
 }
 
 int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
 	vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result) {
 	MutexLocal guard(&vfs_lock);
-	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false, result);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false, &result);
 }
 
 int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
 	vfs_dentry* cwd, uint64 cwd_identity, file_status_t& result) {
 	MutexLocal guard(&vfs_lock);
-	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true, result);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true, &result);
 }
 
 int Filesys::StatInode(const SharedPtr<vfs_inode>& inode, file_status_t& result) {
@@ -1607,7 +1653,7 @@ int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
 	MutexLocal guard(&vfs_lock);
 	MemSet(&result, 0, sizeof(result));
 	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false,
-		result.status, &result.nlink, &result.nlink_valid);
+		&result.status, &result.nlink, &result.nlink_valid);
 }
 
 int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
@@ -1615,13 +1661,32 @@ int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
 	MutexLocal guard(&vfs_lock);
 	MemSet(&result, 0, sizeof(result));
 	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true,
-		result.status, &result.nlink, &result.nlink_valid);
+		&result.status, &result.nlink, &result.nlink_valid);
 }
 
 int Filesys::StatInode(const SharedPtr<vfs_inode>& inode, file_status_links_t& result) {
 	MutexLocal guard(&vfs_lock);
 	MemSet(&result, 0, sizeof(result));
 	return FillStatUnlocked(inode, result.status, &result.nlink, &result.nlink_valid);
+}
+
+int Filesys::StatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result) {
+	MutexLocal guard(&vfs_lock);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, true,
+		nullptr, nullptr, nullptr, &result);
+}
+
+int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
+	vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result) {
+	MutexLocal guard(&vfs_lock);
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, false,
+		nullptr, nullptr, nullptr, &result);
+}
+
+int Filesys::StatInode(const SharedPtr<vfs_inode>& inode, file_status_full_t& result) {
+	MutexLocal guard(&vfs_lock);
+	return FillStatFullUnlocked(inode, result);
 }
 
 // Authorize first and update cached metadata only after the backend commits all selected fields.
@@ -2218,6 +2283,7 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		if (type == I_DIRECTORY && parent->d_inode->i_nlink_valid) ++parent->d_inode->i_nlink;
 		file->f_inode = inode;
 	}
+	file->f_directory = (dentry->d_inode->i_mode & I_TYPE_MASK) == I_DIRECTORY ? dentry : nullptr;
 	file->f_mode = flags;
 	
 	// O_APPEND: The file offset shall be set to the end of the file prior to each write.
@@ -2447,6 +2513,102 @@ int Filesys::Enumer(vfs_file* file, void* buf, stduint count, ProcessBlock* pb) 
 		plogwarn("[Enumer] result copy failed pid=%u addr=%[x] filled=%u",
 			pb ? pb->pid : 0, (stduint)buf, g_enum_cxt.filled_count);
 	return g_enum_cxt.copy_failed ? -1 : int(g_enum_cxt.filled_count);
+}
+
+struct FullEnumHarvest {
+	char name[VFS_MAX_FILENAME] = {};
+	int error = 0;
+	bool seen = false;
+};
+static FullEnumHarvest* full_enum_harvest = nullptr;
+
+// Harvest first, then resolve metadata after enumer() returns to avoid re-entering the backend.
+static void HarvestFullEntry(void*, void* value) {
+	auto* result = full_enum_harvest;
+	if (!result || result->seen || result->error) return;
+	const char* name = static_cast<const char*>(value);
+	if (!name || !*name) { result->error = -EIO; return; }
+	if (StrLength(name) >= VFS_MAX_FILENAME) { result->error = -ENAMETOOLONG; return; }
+	StrCopy(result->name, name);
+	result->seen = true;
+}
+
+// The caller holds the open description's position_lock.
+int Filesys::EnumerFull(vfs_file* file, directory_entry_full_t& result) {
+	if (!file || !file->f_inode) return -EBADF;
+	MutexLocal guard(&vfs_lock);
+	auto inode = file->f_inode;
+	if ((inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	if ((file->f_mode & O_ACCMODE) == O_WRONLY) return -EBADF;
+	if (inode->is_unlinked) return 0;
+	if (!inode->i_sb || !file->f_directory || file->f_directory->d_inode.get() != inode.get()) return -ESTALE;
+	auto* fs = GetInodeFilesystem(inode.get());
+	if (!fs) return -EIO;
+	auto saved = uni::make_unique<FilesysEnumState>(file->f_enum_state);
+	auto harvest = uni::make_unique<FullEnumHarvest>();
+	if (!saved || !harvest) return -ENOMEM;
+	file->f_enum_state.begin(1);
+	full_enum_harvest = harvest.get();
+	const bool enumerated = fs->enumer(inode->internal_handler, (_tocall_ft)HarvestFullEntry, &file->f_enum_state);
+	full_enum_harvest = nullptr;
+	if (!enumerated || harvest->error) {
+		file->f_enum_state = *saved;
+		return harvest->error ? harvest->error : -EIO;
+	}
+	if (!harvest->seen) {
+		file->f_pos = file->f_enum_state.position;
+		return 0;
+	}
+	auto* parent = file->f_directory;
+	vfs_dentry* child = nullptr;
+	int status = 0;
+	if (!StrCompare(harvest->name, ".")) child = parent;
+	else if (!StrCompare(harvest->name, "..")) child = parent->d_parent ? parent->d_parent : parent;
+	else status = LookupChild(parent, harvest->name, int(StrLength(harvest->name)), child);
+	if (status < 0 || !child || !child->d_inode) {
+		file->f_enum_state = *saved;
+		return status < 0 ? status : -EIO;
+	}
+	MemSet(&result, 0, sizeof(result));
+	result.ino = child->d_inode->i_no;
+	result.next_cookie = file->f_enum_state.position;
+	result.type = byte((child->d_inode->i_mode & I_TYPE_MASK) >> 12);
+	StrCopy(result.name, harvest->name);
+	file->f_pos = file->f_enum_state.position;
+	return 1;
+}
+
+static void DiscardDirectoryEntry(void*, void*) {}
+
+// Rebuild the backend cursor by replaying entries, not by assigning position to an empty cursor.
+int Filesys::DirectoryPosition(vfs_file* file, bool set, uint64& cookie) {
+	if (!file || !file->f_inode) return -EBADF;
+	MutexLocal guard(&vfs_lock);
+	if ((file->f_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	if ((file->f_mode & O_ACCMODE) == O_WRONLY) return -EBADF;
+	if (set) {
+		if (cookie > uint64(~stduint(0))) return -EOVERFLOW;
+		if (!file->f_inode->is_unlinked && (!file->f_inode->i_sb || !file->f_directory)) return -ESTALE;
+		if (file->f_inode->is_unlinked && cookie) return -EINVAL;
+		auto saved = uni::make_unique<FilesysEnumState>(file->f_enum_state);
+		if (!saved) return -ENOMEM;
+		file->f_enum_state = {};
+		if (cookie) {
+			auto* fs = GetInodeFilesystem(file->f_inode.get());
+			file->f_enum_state.begin(stduint(cookie));
+			if (!fs || !fs->enumer(file->f_inode->internal_handler, (_tocall_ft)DiscardDirectoryEntry, &file->f_enum_state)) {
+				file->f_enum_state = *saved;
+				return -EIO;
+			}
+			if (file->f_enum_state.position != cookie) {
+				file->f_enum_state = *saved;
+				return -EINVAL;
+			}
+		}
+		file->f_pos = stduint(cookie);
+	}
+	else cookie = file->f_enum_state.position;
+	return 0;
 }
 
 bool Filesys::Remove(const char* pathname, vfs_dentry* base,

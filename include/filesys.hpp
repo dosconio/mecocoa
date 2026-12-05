@@ -16,6 +16,8 @@ struct DeviceNode;
 struct ProcessCredentials;
 struct file_status_t;
 struct file_status_links_t;
+struct file_status_full_t;
+struct directory_entry_full_t;
 struct file_permission_request_t;
 
 // VFS Layer for Mecocoa
@@ -40,6 +42,7 @@ struct VFSMountState {
 	StorageTrait* storage = nullptr;
 	VFSMountOwnership ownership = VFSMountOwnership::Borrowed;
 	bool detached = false;
+	uint64 filesystem_id = 0;
 	// Immutable mount restrictions remain available after namespace detachment.
 	bool read_only = false;
 	bool no_execute = false;
@@ -102,8 +105,10 @@ struct vfs_inode {
 	
 	uint64 identity = 0;               // Stable for this inode object's lifetime; never path-derived
 	uint64 content_version = 0;        // Read and advanced while holding vfs_lock
-	stduint i_no = 0;                 // Inode number
+	uint64 i_no = 0;                 // Inode number
 	stduint i_mode = 0;               // File mode (type and permissions)
+	uint64 i_rdev = 0;
+	bool i_rdev_valid = false;
 	uint32 i_uid = 0;
 	uint32 i_gid = 0;
 	stduint i_size = 0;               // File size in bytes
@@ -152,9 +157,10 @@ struct PipeChannel {
 struct vfs_file {
 	Mutex_T<ThreadBlock> position_lock;
 	vfs_file() = default;
-	vfs_file(const vfs_file& other) : f_inode(other.f_inode), f_pos(other.f_pos),
+	vfs_file(const vfs_file& other) : f_inode(other.f_inode), f_directory(other.f_directory), f_pos(other.f_pos),
 		f_mode(other.f_mode.load()), f_enum_state(other.f_enum_state) {}
 	SharedPtr<vfs_inode> f_inode;
+	vfs_dentry* f_directory = nullptr; // Borrowed; validate the retained inode under vfs_lock before dereferencing.
 	stduint f_pos = 0;                // Current read/write position
 	Atomic<stduint> f_mode{0};        // Shared status flags; also read by blocking pipe/socket I/O.
 	FilesysEnumState f_enum_state = {};
@@ -215,6 +221,13 @@ public:
 	static int LstatPath(const char* path, const ProcessCredentials& credentials,
 		vfs_dentry* cwd, uint64 cwd_identity, file_status_links_t& result);
 	static int StatInode(const SharedPtr<vfs_inode>& inode, file_status_links_t& result);
+	static int StatPath(const char* path, const ProcessCredentials& credentials,
+		vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result);
+	static int LstatPath(const char* path, const ProcessCredentials& credentials,
+		vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result);
+	static int StatInode(const SharedPtr<vfs_inode>& inode, file_status_full_t& result);
+	static int EnumerFull(vfs_file* file, directory_entry_full_t& result);
+	static int DirectoryPosition(vfs_file* file, bool set, uint64& cookie);
 	static int SetPermissionsPath(const char* path, const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, const file_permission_request_t& request, bool mode_change);
 	static int SetPermissionsInode(const SharedPtr<vfs_inode>& inode, const ProcessCredentials& credentials, const file_permission_request_t& request, bool mode_change);
 

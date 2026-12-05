@@ -75,33 +75,32 @@ enum class FiledevMsg {
 };// for fileman-hd
 
 enum class FilemanMsg {
-	TEST,
-	RUPT,
-	OPEN,
-	CLOSE,
-	READ,
-	WRITE,
-	REMOVE,
-	ENUMER,
-	SETD,
-	GETD,
+	TEST, // Test the service.
+	RUPT, // Handle a device interrupt.
+	OPEN, // Open or create a file or directory.
+	CLOSE, // Close a descriptor.
+	READ, // Read file contents.
+	WRITE, // Write file contents.
+	REMOVE, // Remove a file or directory entry.
+	ENUMER, // Read directory entries.
+	SETD, // Change the working directory.
+	GETD, // Read the working-directory path.
+	STAT, // Read status; [tid, path, output, query] selects the result layout and symlink handling.
+	PERMIT, // Set file permissions or ownership.
+	RENAME, // Rename a directory entry.
+	SYMLINK, // Create a symbolic link.
+	LINK, // Create a hard link.
+	READLINK, // Read a symbolic-link target.
+	DIRECTORY_POSITION, // Query or set the directory-stream position.
 
-	TEMP,
-	STORAGE_READY,
-	USB_MSC_PROBE,
-	USB_MSC_MOUNT,
-	USB_MSC_UNMOUNT,
-	LOAD_DRIVER_FILE,
-	STAT,
-	PERMIT,
-	RENAME,
-	INITIALIZE_FREETYPE,
-	SYMLINK,
-	READLINK,
-	LSTAT,
-	LINK,
-	STAT_LINKS,
-	LSTAT_LINKS,
+	STORAGE_READY, // Notify that storage is ready.
+	USB_MSC_PROBE, // Probe a USB mass-storage device.
+	USB_MSC_MOUNT, // Mount a USB mass-storage device.
+	USB_MSC_UNMOUNT, // Unmount a USB mass-storage device.
+	LOAD_DRIVER_FILE, // Load a driver image.
+	INITIALIZE_FREETYPE, // Initialize the font library.
+
+	TEMP, // Run temporary diagnostics.
 };
 
 #include <c/API-POSIX/fcntl.h>
