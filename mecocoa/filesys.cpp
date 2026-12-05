@@ -87,15 +87,32 @@ namespace uni {
 		storage = nullptr;
 	}
 
+	struct VFSReclaimRecord {
+		SharedPtr<VFSMountState> mount;
+		SharedPtr<byte> owner;
+		void* handler = nullptr;
+		VFSReclaimRecord* next = nullptr;
+	};
+	static VFSReclaimRecord* pending_reclaims = nullptr;
+
 	vfs_inode::~vfs_inode() {
 		#if CONFIG_ENABLE_MMU
-		if (identity && (i_mode & I_TYPE_MASK) == I_REGULAR)
-			ForgetFileCacheInode(identity);
+		if (identity && (i_mode & I_TYPE_MASK) == I_REGULAR) ForgetFileCacheInode(identity);
 		#endif
-		if (is_unlinked && internal_handler && mount_state && mount_state->filesystem &&
-			mount_state->filesystem->getFaultState() == FilesysFaultState::Healthy)
-			mount_state->filesystem->reclaim(internal_handler);
+		if (is_unlinked && reclaim_record && mount_state && mount_state->filesystem) {
+			auto* fs = mount_state->filesystem;
+			if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->reclaim(internal_handler)) {
+				reclaim_record->mount = mount_state;
+				reclaim_record->owner = handle_owner;
+				reclaim_record->handler = internal_handler;
+				reclaim_record->next = pending_reclaims;
+				pending_reclaims = reclaim_record;
+				reclaim_record = nullptr;
+			}
+		}
+		delete reclaim_record;
 	}
+
 
 	static SharedPtr<VFSMountState> MakeMountState(FilesysTrait* filesystem,
 		VFSMountOwnership ownership) {
@@ -104,12 +121,31 @@ namespace uni {
 			ReleaseMountResources(filesystem, ownership);
 			return {};
 		}
+		SystemTimeInfo info{};
+		Systime::GetSystemTimeInfo(info);
+		state->utc_offset_minutes = info.config.utc_offset_minutes;
 		return SharedPtr<VFSMountState>(state);
 	}
 
 	static vfs_super_block* super_blocks = nullptr;
 	static vfs_dentry* vfs_root = nullptr; // Global root directory
 	Mutex vfs_lock;
+
+	void Filesys::RetryReclaims() {
+		MutexLocal guard(&vfs_lock);
+		auto** link = &pending_reclaims;
+		while (*link) {
+			auto* record = *link;
+			auto* fs = record->mount->filesystem;
+			if (fs && fs->getFaultState() == FilesysFaultState::Healthy && fs->reclaim(record->handler)) {
+				*link = record->next;
+				delete record;
+				return;
+			}
+			link = &record->next;
+		}
+	}
+
 	// The 256 weak-registry buckets use linked collision chains and do not limit the number of live namespace-backed inodes.
 	struct VFSInodeIdentityEntry {
 		uint64 identity = 0;
@@ -372,6 +408,68 @@ namespace uni {
 		return inode->i_sb ? inode->i_sb->fs : nullptr;
 	}
 
+	// Metadata overlays survive unlink and never invalidate cached file contents.
+	static int RefreshInodeMetadataUnlocked(vfs_inode* inode, uint32 selected = ~uint32(0)) {
+		auto* fs = GetInodeFilesystem(inode);
+		if (!fs || !inode->internal_handler) return 0;
+		if (!inode->metadata_offset_valid) {
+			SystemTimeInfo info{};
+			Systime::GetSystemTimeInfo(info);
+			inode->metadata_utc_offset = inode->mount_state ? inode->mount_state->utc_offset_minutes : info.config.utc_offset_minutes;
+			inode->metadata_offset_valid = true;
+		}
+		FilesysMetadataRequest request;
+		request.utc_offset_minutes = inode->metadata_utc_offset;
+		request.fields = selected;
+		if (!fs->proper(inode->internal_handler, stduint(FilesysCmd::FS_CMD_GET_METADATA), &request)) return 0;
+		if (request.status == FilesysMetadataStatus::Unsupported) return 0;
+		if (request.status != FilesysMetadataStatus::Success) return request.status == FilesysMetadataStatus::Overflow ? -EOVERFLOW : -EIO;
+		auto& cached = inode->metadata;
+		const auto& native = request.metadata;
+		const uint32 fields = native.valid & selected & ~inode->metadata_overlay;
+		if (fields & FILESYS_METADATA_ACCESSED) cached.accessed = native.accessed;
+		if (fields & FILESYS_METADATA_MODIFIED) cached.modified = native.modified;
+		if (fields & FILESYS_METADATA_CHANGED) cached.changed = native.changed;
+		if (fields & FILESYS_METADATA_BLOCK_SIZE) cached.io_block_size = native.io_block_size;
+		if (fields & FILESYS_METADATA_ALLOCATION) cached.allocated_bytes = native.allocated_bytes;
+		cached.valid |= fields;
+		return 0;
+	}
+
+	void CommitInodeTimesUnlocked(vfs_inode* inode) {
+		if (!inode || !inode->metadata_overlay || (inode->mount_state && inode->mount_state->read_only)) return;
+		auto* fs = GetInodeFilesystem(inode);
+		if (!fs || !inode->internal_handler) return;
+		FilesysMetadataRequest request;
+		request.utc_offset_minutes = inode->metadata_utc_offset;
+		request.fields = inode->metadata_overlay;
+		request.metadata = inode->metadata;
+		if (fs->proper(inode->internal_handler, stduint(FilesysCmd::FS_CMD_SET_TIMES), &request) &&
+			request.status == FilesysMetadataStatus::Success) {
+			inode->metadata_overlay &= ~request.applied;
+			RefreshInodeMetadataUnlocked(inode, request.applied);
+		}
+	}
+
+	void UpdateInodeTimesUnlocked(vfs_inode* inode, uint32 fields, bool persist) {
+		if (!inode || (inode->mount_state && inode->mount_state->read_only)) return;
+		const stduint type = inode->i_mode & I_TYPE_MASK;
+		if (type != I_REGULAR && type != I_DIRECTORY && type != I_LNK) return;
+		if (!inode->metadata_offset_valid) RefreshInodeMetadataUnlocked(inode);
+		timeval_t now{};
+		if (!Systime::GetSystemTime(now)) return;
+		FilesysTimestamp stamp;
+		stamp.seconds = now.sec;
+		stamp.nanoseconds = uint32(now.mic) * 1000;
+		if (fields & FILESYS_METADATA_MODIFIED) inode->metadata.valid &= ~FILESYS_METADATA_ALLOCATION;
+		if (fields & FILESYS_METADATA_ACCESSED) inode->metadata.accessed = stamp;
+		if (fields & FILESYS_METADATA_MODIFIED) inode->metadata.modified = stamp;
+		if (fields & FILESYS_METADATA_CHANGED) inode->metadata.changed = stamp;
+		inode->metadata.valid |= fields;
+		inode->metadata_overlay |= fields;
+		if (persist) CommitInodeTimesUnlocked(inode);
+	}
+
 	// Caller holds vfs_lock.
 	static bool TruncateInode(vfs_inode* inode, stduint size) {
 		if (!inode || (inode->i_mode & I_TYPE_MASK) != I_REGULAR) return false;
@@ -386,6 +484,7 @@ namespace uni {
 		#endif
 		if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->truncate(inode->internal_handler, size)) return false;
 		inode->i_size = size;
+		UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		#if CONFIG_ENABLE_MMU
 		CompleteSharedFileTruncate(inode, old_size, size);
 		#endif
@@ -403,6 +502,16 @@ namespace uni {
 		byte* data = nullptr;
 		stduint size = 0;
 		stduint capacity = 0;
+		FilesysMetadata metadata;
+		RootFsNode() {
+			timeval_t now{};
+			if (Systime::GetSystemTime(now)) {
+				metadata.accessed.seconds = now.sec;
+				metadata.accessed.nanoseconds = uint32(now.mic) * 1000;
+				metadata.modified = metadata.changed = metadata.accessed;
+				metadata.valid = FILESYS_METADATA_ACCESSED | FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED;
+			}
+		}
 		~RootFsNode() { delete[] data; }
 	};
 
@@ -468,18 +577,19 @@ namespace uni {
 		virtual bool loadfs(void* moreinfo = 0) override { return true; }
 		// Commit initial metadata before VFS makes the new name visible.
 		virtual bool create(rostr fullpath, stduint flags, FilesysCreateParameter& parameter) override {
+			error = FilesysError::Success;
 			const auto* attributes = parameter.attributes;
-			if (!attributes) { error_number = EINVAL; return false; }
+			if (!attributes) { error_number = EINVAL; error = FilesysError::InvalidArgument; return false; }
 			auto* parent = reinterpret_cast<RootFsNode*>(parameter.handler.get());
 			if (!parent || (parent->mode & I_TYPE_MASK) != I_DIRECTORY) return false;
 			auto node = make_shared<RootFsNode>();
-			if (!node) { error_number = ENOMEM; return false; }
+			if (!node) { error_number = ENOMEM; error = FilesysError::NoMemory; return false; }
 			node->uid = attributes->uid;
 			node->gid = attributes->gid;
 			node->mode = (parameter.linkdest ? I_LNK : flags & O_DIRECTORY ? I_DIRECTORY : I_REGULAR) | attributes->mode;
 			if (parameter.linkdest) {
 				const stduint length = StrLength(parameter.linkdest);
-				if (!ReserveRootFs(*node, length)) { error_number = ENOMEM; return false; }
+				if (!ReserveRootFs(*node, length)) { error_number = ENOMEM; error = FilesysError::NoMemory; return false; }
 				MemCopyN(node->data, parameter.linkdest, length);
 				node->size = length;
 			}
@@ -490,7 +600,36 @@ namespace uni {
 		virtual void* search(rostr fullpath, FilesysSearchArgs* args) override { return nullptr; }
 		// Inspection is read-only; callers retain the directory and serialize access through VFS.
 		virtual bool proper(void* handler, stduint cmd, const void* moreinfo = 0) override {
-			if (cmd != stduint(FilesysCmd::FS_CMD_INSPECT_DIRECTORY) || !moreinfo) return false;
+			error = FilesysError::Success;
+			if (!handler || !moreinfo) return false;
+			auto* metadata_node = static_cast<RootFsNode*>(handler);
+			if (cmd == stduint(FilesysCmd::FS_CMD_GET_METADATA)) {
+				auto& request = *static_cast<FilesysMetadataRequest*>(const_cast<void*>(moreinfo));
+				request.metadata = metadata_node->metadata;
+				request.metadata.allocated_bytes = metadata_node->capacity;
+				request.metadata.io_block_size = 4096;
+				request.metadata.valid |= FILESYS_METADATA_ALLOCATION | FILESYS_METADATA_BLOCK_SIZE;
+				request.status = FilesysMetadataStatus::Success;
+				return true;
+			}
+			if (cmd == stduint(FilesysCmd::FS_CMD_SET_TIMES)) {
+				auto& request = *static_cast<FilesysMetadataRequest*>(const_cast<void*>(moreinfo));
+				if (((request.fields & FILESYS_METADATA_ACCESSED) && request.metadata.accessed.nanoseconds >= 1000000000) ||
+					((request.fields & FILESYS_METADATA_MODIFIED) && request.metadata.modified.nanoseconds >= 1000000000) ||
+					((request.fields & FILESYS_METADATA_CHANGED) && request.metadata.changed.nanoseconds >= 1000000000)) {
+					request.applied = 0;
+					request.status = FilesysMetadataStatus::InvalidData;
+					return true;
+				}
+				request.applied = request.fields & (FILESYS_METADATA_ACCESSED | FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
+				if (request.applied & FILESYS_METADATA_ACCESSED) metadata_node->metadata.accessed = request.metadata.accessed;
+				if (request.applied & FILESYS_METADATA_MODIFIED) metadata_node->metadata.modified = request.metadata.modified;
+				if (request.applied & FILESYS_METADATA_CHANGED) metadata_node->metadata.changed = request.metadata.changed;
+				metadata_node->metadata.valid |= request.applied;
+				request.status = FilesysMetadataStatus::Success;
+				return true;
+			}
+			if (cmd != stduint(FilesysCmd::FS_CMD_INSPECT_DIRECTORY)) return false;
 			auto* node = static_cast<RootFsNode*>(handler);
 			auto& result = *static_cast<FilesysDirectoryState*>(const_cast<void*>(moreinfo));
 			if (!node || (node->mode & I_TYPE_MASK) != I_DIRECTORY || !node->entry) result = FilesysDirectoryState::Invalid;
@@ -498,6 +637,7 @@ namespace uni {
 			return true;
 		}
 		virtual bool enumer(void* dir_handler, _tocall_ft _fn, FilesysEnumState* state = nullptr) override {
+			error = FilesysError::Success;
 			// The inode-owned handle links to its directory entry for namespace enumeration.
 			auto* node = static_cast<RootFsNode*>(dir_handler);
 			vfs_dentry* dir = node ? node->entry : nullptr;
@@ -515,6 +655,7 @@ namespace uni {
 		}
 		// VFS holds vfs_lock and owns permission, file-size, executable-pin and page-cache checks.
 		virtual stduint readfl(void* handler, Slice range, byte* dst) override {
+			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || ((node->mode & I_TYPE_MASK) != I_REGULAR && (node->mode & I_TYPE_MASK) != I_LNK) || range.address >= node->size) return 0;
 			const stduint count = minof(range.length, node->size - range.address);
@@ -522,6 +663,7 @@ namespace uni {
 			return count;
 		}
 		virtual stduint writfl(void* handler, Slice range, const byte* src) override {
+			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || !range.length || range.address > ~stduint(0) - range.length) return 0;
 			const stduint end = range.address + range.length;
@@ -531,6 +673,7 @@ namespace uni {
 			return range.length;
 		}
 		virtual bool truncate(void* handler, stduint size) override {
+			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || !ReserveRootFs(*node, size)) return false;
 			if (size < node->size) MemSet(node->data + size, 0, node->size - size);
@@ -539,6 +682,7 @@ namespace uni {
 		}
 		// VFS publishes links after validation; the replaced node retains its inode-owned data.
 		virtual bool rename(rostr source, rostr destination, FilesysRenameParameter& parameter) override {
+			error = FilesysError::Success;
 			(void)source;
 			(void)destination;
 			if (getFaultState() != FilesysFaultState::Healthy) return false;
@@ -567,6 +711,7 @@ namespace uni {
 		}
 		// Remove only the namespace association; inode destruction releases the backing bytes.
 		virtual bool unlink(rostr pathname, void* handler) override {
+			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || ((node->mode & I_TYPE_MASK) != I_REGULAR && (node->mode & I_TYPE_MASK) != I_LNK)) return false;
 			return true;
@@ -808,8 +953,12 @@ namespace uni {
 		virtual bool makefs(rostr vol_label, void* moreinfo = 0) override { return true; }
 		virtual bool loadfs(void* moreinfo = 0) override { return true; }
 		virtual bool create(rostr fullpath, stduint flags, FilesysCreateParameter& parameter) override { return false; }
-		virtual bool remove(rostr pathname) override { return false; }
+		virtual bool remove(rostr pathname) override {
+			error = FilesysError::Success; return false; }
 		virtual void* search(rostr fullpath, FilesysSearchArgs* args) override {
+			error = FilesysError::Success;
+
+			error = FilesysError::Success;
 			if (!fullpath || !*fullpath) return nullptr;
 			if (StrCompare(fullpath, "/") == 0) {
 				return device_tree_set_handle(args ? args->handle_buffer : nullptr, Devsman::Root(), kDeviceTreeRootMarker);
@@ -885,9 +1034,15 @@ namespace uni {
 				}
 				return true;
 			}
+			if (cmd == stduint(FilesysCmd::FS_CMD_GET_HANDLE_SIZE)) {
+				if (!moreinfo) { error = FilesysError::InvalidArgument; return false; }
+				*static_cast<stduint*>(const_cast<void*>(moreinfo)) = sizeof(DeviceTreeHandle);
+				return true;
+			}
 			return false;
 		}
 		virtual bool enumer(void* dir_handler, _tocall_ft _fn, FilesysEnumState* state = nullptr) override {
+			error = FilesysError::Success;
 			if (!_fn) return false;
 			if (state && (state->finished || state->full())) return true;
 			if (device_tree_handle_is_root(dir_handler)) {
@@ -930,6 +1085,7 @@ namespace uni {
 			return true;
 		}
 		virtual stduint readfl(void* fil_handler, Slice file_slice, byte* dst) override {
+			error = FilesysError::Success;
 			if (!device_tree_handle_is_property(fil_handler) || !dst) return 0;
 			char text[128];
 			stduint full_len = device_tree_property_text(
@@ -942,7 +1098,8 @@ namespace uni {
 			MemCopyN(dst, text + file_slice.address, copy_len);
 			return copy_len;
 		}
-		virtual stduint writfl(void* fil_handler, Slice file_slice, const byte* src) override { return 0; }
+		virtual stduint writfl(void* fil_handler, Slice file_slice, const byte* src) override {
+			error = FilesysError::Success; return 0; }
 	};
 
 	static RootFs global_rootfs_driver;
@@ -1081,6 +1238,12 @@ static void AppendDentry(vfs_dentry* parent, vfs_dentry* dentry) {
 }
 
 // Retire one name; open descriptions and mappings retain the inode independently.
+static bool PrepareReclaimUnlocked(vfs_inode& inode) {
+	if (inode.reclaim_record || !inode.mount_state || inode.mount_state->filesystem == &global_rootfs_driver) return true;
+	inode.reclaim_record = new VFSReclaimRecord();
+	return inode.reclaim_record != nullptr;
+}
+
 static void RetireNameUnlocked(vfs_inode& inode) {
 	if (inode.i_nlink_valid) {
 		KASSERT(inode.i_nlink != 0);
@@ -1091,10 +1254,31 @@ static void RetireNameUnlocked(vfs_inode& inode) {
 	inode.i_sb = nullptr;
 }
 
+static constexpr stduint FileHandleSizeMax = floorAlign(16, sizeof(stduint) == sizeof(uint32) ? INT32_MAX : INT64_MAX);
+
+static int QueryHandleSize(FilesysTrait* fs, stduint& size) {
+	size = 0;
+	if (!fs || !fs->proper(nullptr, stduint(FilesysCmd::FS_CMD_GET_HANDLE_SIZE), &size)) return -EOPNOTSUPP;
+	if (!size) return -EIO;
+	if (size > FileHandleSizeMax) return -EOVERFLOW;
+	return 0;
+}
+
+static SharedPtr<byte> AllocateHandle(stduint size) {
+	if (!size || size > FileHandleSizeMax) return {};
+	const stduint capacity = ceilAlign(16, size);
+	auto* data = static_cast<byte*>(::operator new[](capacity, std::align_val_t(16)));
+	if (!data || data == reinterpret_cast<byte*>(~stduint(0))) return {};
+	KASSERT(!(reinterpret_cast<stduint>(data) & 15));
+	MemSet(data, 0, capacity);
+	return SharedPtr<byte>(data, [](byte* buffer) { ::operator delete[](buffer, std::align_val_t(16)); });
+}
+
 struct vfs_lookup_ctx {
 	vfs_dentry* current;
 	vfs_super_block* sb;
 	bool found_mount_point;
+	stduint handle_size;
 	int status = 0; // A backend can return a handle even when this callback stops on error.
 };
 
@@ -1141,19 +1325,13 @@ static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_
 			new_inod->internal_handler = handle;
 		}
 		else {
-			byte* saved_h = new byte[128];
-			if (!saved_h) {
-				delete next_d;
-				ctx->status = -ENOMEM;
-				return 0;
-			}
-			MemCopyN(saved_h, handle, 128);
-			new_inod->handle_owner = SharedPtr<byte>(saved_h, DefaultDelete<byte[]>());
+			new_inod->handle_owner = AllocateHandle(ctx->handle_size);
 			if (!new_inod->handle_owner) {
 				delete next_d;
 				ctx->status = -ENOMEM;
 				return 0;
 			}
+			MemCopyN(new_inod->handle_owner.get(), handle, ctx->handle_size);
 			new_inod->internal_handler = new_inod->handle_owner.get();
 		}
 		
@@ -1230,19 +1408,21 @@ static int LookupChild(vfs_dentry* parent, const char* name, int length, vfs_den
 	if (!sb || !sb->fs || sb->fs == &global_rootfs_driver) return -ENOENT;
 
 	// Pass only one new component to the backend so VFS checks every parent.
-	struct SearchBuffer {
-		char path[256];
-		alignas(stduint) byte handle[128];
-	};
-	auto buffer = uni::make_unique<SearchBuffer>();
-	if (!buffer) return -ENOMEM;
-	if (!BuildMountRelativeChildPath(parent, name, buffer->path, sizeof(buffer->path)))
-		return -ENAMETOOLONG;
-	vfs_lookup_ctx ctx = { sb->s_root, sb, false };
-	FilesysSearchArgs args = { buffer->handle, nullptr, vfs_on_search_segment, &ctx };
+	auto path = uni::make_unique<char[]>(256);
+	if (!path) return -ENOMEM;
+	if (!BuildMountRelativeChildPath(parent, name, path.get(), 256)) return -ENAMETOOLONG;
+	stduint handle_size = 0;
+	const int size_status = QueryHandleSize(sb->fs, handle_size);
+	if (size_status < 0) return size_status;
+	auto handle = AllocateHandle(handle_size);
+	if (!handle) return -ENOMEM;
+	vfs_lookup_ctx ctx = { sb->s_root, sb, false, handle_size };
+	FilesysSearchArgs args = { handle.get(), nullptr, vfs_on_search_segment, &ctx };
 	// DevFs may report a TTY with ID zero through the callback and return nullptr.
-	sb->fs->search(buffer->path, &args);
+	sb->fs->search(path.get(), &args);
+	const auto search_error = sb->fs->error;
 	if (ctx.status) return ctx.status;
+	if (search_error != FilesysError::Success) return -Filesys::GetErrorNumber(search_error);
 	// Translate a mount root back to its anchor before checking that the result is a direct child.
 	child = ctx.found_mount_point ? ctx.current->d_mounted_on : ctx.current;
 	if (!child || child->d_parent != parent || !child->d_inode) return -ENOENT;
@@ -1460,16 +1640,9 @@ static int FillStatUnlocked(const SharedPtr<vfs_inode>& inode, file_status_t& re
 	if (nlink) *nlink = inode->i_nlink_valid ? inode->i_nlink : 0;
 	if (nlink_valid) *nlink_valid = inode->i_nlink_valid ? 1 : 0;
 	#ifdef _FILESYS_DATETIME
-	const stduint type = inode->i_mode & I_TYPE_MASK;
-	auto* fs = GetInodeFilesystem(inode.get());
-	if (fs && !inode->is_unlinked && inode->internal_handler && (type == I_REGULAR || type == I_DIRECTORY)) {
-		FilesysFileInfo info = {};
-		if (fs->proper(inode->internal_handler, (stduint)FilesysCmd::FS_CMD_GET_INFO, &info) &&
-			(info.time_valid & FILESYS_TIME_MODIFIED)) {
-			result.basic.modified = info.modified;
-			result.basic.modified_valid = 1;
-		}
-	}
+	RefreshInodeMetadataUnlocked(inode.get());
+	if ((inode->metadata.valid & FILESYS_METADATA_MODIFIED) &&
+		DecodeFilesysTime(inode->metadata.modified, inode->metadata_utc_offset, result.basic.modified)) result.basic.modified_valid = 1;
 	#endif
 	return 0;
 }
@@ -1512,7 +1685,9 @@ int Filesys::Link(const char* source, const char* destination, vfs_dentry* cwd,
 	if (!entry) return -ENOMEM;
 	entry->d_inode = inode;
 	AppendDentry(parent, entry.release());
+	UpdateInodeTimesUnlocked(parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	++inode->i_nlink;
+	UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_CHANGED);
 	return 0;
 }
 
@@ -1551,7 +1726,7 @@ int Filesys::Symlink(const char* target, const char* path, vfs_dentry* cwd,
 	parameter.handler = parent->d_inode->handle_owner;
 	parameter.linkdest = target;
 	parameter.attributes = &attributes;
-	sb->fs->error_number = EOPNOTSUPP;
+	sb->fs->error = FilesysError::Unsupported;
 	if (!sb->fs->create(name, 0, parameter)) {
 		switch (sb->fs->error_number) {
 		case ENOMEM: return -ENOMEM;
@@ -1573,6 +1748,7 @@ int Filesys::Symlink(const char* target, const char* path, vfs_dentry* cwd,
 	}
 	entry->d_inode = inode;
 	AppendDentry(parent, entry.release());
+	UpdateInodeTimesUnlocked(parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	return 0;
 }
 
@@ -1589,25 +1765,47 @@ stdsint Filesys::Readlink(const char* path, void* buffer, stduint capacity,
 	auto* fs = GetInodeFilesystem(inode.get());
 	if (!fs) return -EIO;
 	const stduint count = minof(capacity, inode->i_size);
-	return fs->readfl(inode->internal_handler, Slice{0, count}, static_cast<byte*>(buffer)) == count ? stdsint(count) : -EIO;
+	const auto read = fs->readfl(inode->internal_handler, Slice{0, count}, static_cast<byte*>(buffer));
+	if (read) UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_ACCESSED);
+	return read == count ? stdsint(count) : -EIO;
 }
 
 // All fields are captured under vfs_lock; unsupported backend metadata remains explicitly invalid.
 static int FillStatFullUnlocked(const SharedPtr<vfs_inode>& inode, file_status_full_t& result) {
 	MemSet(&result, 0, sizeof(result));
-	file_status_links_t legacy{};
-	const int status = FillStatUnlocked(inode, legacy.status, &legacy.nlink, &legacy.nlink_valid);
+	if (!inode) return -EBADF;
+	const int status = RefreshPermissionsUnlocked(*inode);
 	if (status < 0) return status;
 	result.size = inode->i_size;
 	result.mode = inode->i_mode;
 	result.uid = inode->i_uid;
 	result.gid = inode->i_gid;
-	result.nlink = legacy.nlink;
-	result.legacy_modified = legacy.status.basic.modified;
-	result.legacy_modified_valid = legacy.status.basic.modified_valid;
+	result.nlink = inode->i_nlink;
+	const int metadata_status = RefreshInodeMetadataUnlocked(inode.get());
+	if (metadata_status < 0) return metadata_status;
 	result.valid = uint64(file_status_field_t::Basic);
 	result.ino = inode->i_no;
 	if (inode->mount_state) result.dev = inode->mount_state->filesystem_id;
+	const auto& metadata = inode->metadata;
+	if (metadata.valid & FILESYS_METADATA_ACCESSED) {
+		result.atime.seconds = metadata.accessed.seconds; result.atime.nanoseconds = metadata.accessed.nanoseconds;
+		result.valid |= uint64(file_status_field_t::AccessTime);
+	}
+	if (metadata.valid & FILESYS_METADATA_MODIFIED) {
+		result.mtime.seconds = metadata.modified.seconds; result.mtime.nanoseconds = metadata.modified.nanoseconds;
+		result.valid |= uint64(file_status_field_t::ModifyTime);
+	}
+	if (metadata.valid & FILESYS_METADATA_CHANGED) {
+		result.ctime.seconds = metadata.changed.seconds; result.ctime.nanoseconds = metadata.changed.nanoseconds;
+		result.valid |= uint64(file_status_field_t::ChangeTime);
+	}
+	if (metadata.valid & FILESYS_METADATA_BLOCK_SIZE) {
+		result.blksize = metadata.io_block_size; result.valid |= uint64(file_status_field_t::BlockSize);
+	}
+	if (metadata.valid & FILESYS_METADATA_ALLOCATION) {
+		result.blocks = metadata.allocated_bytes / 512 + (metadata.allocated_bytes % 512 != 0);
+		result.valid |= uint64(file_status_field_t::Blocks);
+	}
 	if (result.ino) result.valid |= uint64(file_status_field_t::Identity);
 	if (inode->i_nlink_valid) result.valid |= uint64(file_status_field_t::LinkCount);
 	if (inode->i_rdev_valid) {
@@ -1629,6 +1827,24 @@ static int QueryPathStatusUnlocked(const char* path, const ProcessCredentials& c
 	// POSIX.1 stat() requires directory search access only (https://pubs.opengroup.org/onlinepubs/9799919799/functions/fstatat.html).
 	if (full) return FillStatFullUnlocked(entry->d_inode, *full);
 	return FillStatUnlocked(entry->d_inode, *result, nlink, nlink_valid);
+}
+
+int Filesys::StatAt(const char* path, int flags, const SharedPtr<vfs_file>& directory,
+	const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result) {
+	MutexLocal guard(&vfs_lock);
+	if (flags & ~AT_SYMLINK_NOFOLLOW) return -EINVAL;
+	if (!path || !*path) return -ENOENT;
+	if (*path != '/' && directory) {
+		const auto& inode = directory->f_inode;
+		if (!inode) return -EBADF;
+		if ((inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+		if (inode->is_unlinked || !directory->f_directory ||
+			!IsLinkedWorkingDirectory(directory->f_directory, inode->identity)) return -ENOENT;
+		cwd = directory->f_directory;
+		cwd_identity = cwd == vfs_root ? 0 : inode->identity;
+	}
+	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, !(flags & AT_SYMLINK_NOFOLLOW),
+		nullptr, nullptr, nullptr, &result);
 }
 
 int Filesys::LstatPath(const char* path, const ProcessCredentials& credentials,
@@ -1729,6 +1945,7 @@ static int SetPermissionsUnlocked(const SharedPtr<vfs_inode>& inode, const Proce
 	if (applied.fields.uid) inode->i_uid = applied.uid;
 	if (applied.fields.gid) inode->i_gid = applied.gid;
 	if (applied.fields.mode) inode->i_mode = (inode->i_mode & ~applied.mode_mask) | (applied.mode & applied.mode_mask);
+	UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_CHANGED);
 	return 0;
 }
 
@@ -1805,6 +2022,7 @@ static vfs_dentry* _Create_unlocked(const char* pathname, stduint mode, vfs_dent
 			if (!InitializeRootFsInode(*inod, next_d)) { KASSERT(DetachDentry(next_d)); delete next_d; return nullptr; } // RootFs: retain the directory entry through its handle.
 			next_d->d_inode = inod;
 			++current->d_inode->i_nlink;
+			UpdateInodeTimesUnlocked(current->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		}
 
 		// Crossing mount points if we are traversing
@@ -1870,18 +2088,16 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	s_root->d_inode = alloc_inode(sb);
 	s_root->d_inode->i_mode = InodeMode(*sb, I_DIRECTORY);
 
-	// Fetch the physical FS root directory handle and heap-copy it for persistence
-	// (same pattern as vfs_on_search_segment: copy 128-byte handle buffer to heap)
-	byte root_h_buf[128];
-	FilesysSearchArgs root_args = { root_h_buf, nullptr, nullptr, nullptr };
+	// Fetch the physical FS root directory handle into aligned storage
+	stduint handle_size = 0;
+	if (QueryHandleSize(fs, handle_size) < 0) { delete s_root; delete sb; return false; }
+	auto root_handle = AllocateHandle(handle_size);
+	if (!root_handle) { delete s_root; delete sb; return false; }
+	FilesysSearchArgs root_args = { root_handle.get(), nullptr, nullptr, nullptr };
 	void* root_handler = fs->search("/", &root_args);
 	if (root_handler) {
-		byte* saved_handler = new byte[128];
-		if (!saved_handler) { delete s_root; delete sb; return false; }
-		MemCopyN(saved_handler, root_h_buf, 128);
-		s_root->d_inode->handle_owner = SharedPtr<byte>(saved_handler, DefaultDelete<byte[]>());
-		if (!s_root->d_inode->handle_owner) { delete s_root; delete sb; return false; }
-		s_root->d_inode->internal_handler = s_root->d_inode->handle_owner.get();
+		s_root->d_inode->handle_owner = root_handle;
+		s_root->d_inode->internal_handler = root_handle.get();
 	}
 	
 	sb->s_root = s_root;
@@ -2047,9 +2263,11 @@ void vfs_tree_physical(FilesysTrait* fs, const char* path, int depth) {
 	PathHarvest** old_tail = g_harvest_tail;
 	g_harvest_tail = &head;
 
-	// Use temporary stack buffer for search handle to avoid persistent memory leak
-	byte h_buf[128];
-	FilesysSearchArgs args = { h_buf, nullptr, nullptr, nullptr };
+	stduint handle_size = 0;
+	if (QueryHandleSize(fs, handle_size) < 0) { g_harvest_tail = old_tail; return; }
+	auto handle = AllocateHandle(handle_size);
+	if (!handle) { g_harvest_tail = old_tail; return; }
+	FilesysSearchArgs args = { handle.get(), nullptr, nullptr, nullptr };
 	void* handler = fs->search(path, &args);
 	if (handler) {
 		fs->enumer(handler, (_tocall_ft)tree_callback);
@@ -2265,7 +2483,7 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		parameter.attributes = &attributes;
 		if (!sb->fs->create(name, flags, parameter)) {
 			delete dentry;
-			return -EIO;
+			return -(sb->fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(sb->fs->error));
 		}
 		inode->handle_owner = parameter.handler;
 		inode->internal_handler = inode->handle_owner.get();
@@ -2280,7 +2498,9 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		}
 		dentry->d_inode = inode;
 		AppendDentry(parent, dentry);
+		UpdateInodeTimesUnlocked(parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		if (type == I_DIRECTORY && parent->d_inode->i_nlink_valid) ++parent->d_inode->i_nlink;
+		UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_ACCESSED | FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		file->f_inode = inode;
 	}
 	file->f_directory = (dentry->d_inode->i_mode & I_TYPE_MASK) == I_DIRECTORY ? dentry : nullptr;
@@ -2324,7 +2544,10 @@ int Filesys::Read(vfs_file* file, void* buf, stduint count) {
 	}
 	
 	stduint bytes = fs->readfl(file->f_inode->internal_handler, Slice{ file->f_pos, count }, (byte*)buf);
+	const auto read_error = fs->error;
+	if (!bytes && read_error != FilesysError::Success) return -Filesys::GetErrorNumber(read_error);
 	file->f_pos += bytes;
+	if (bytes) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_ACCESSED);
 	return bytes;
 }
 
@@ -2377,6 +2600,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 				Slice { filled_end, chunk }, zeroes);
 			if (filled > chunk) return -1;
 			filled_end += filled;
+			if (filled) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 			if (filled != chunk) {
 				if (filled_end != old_size) {
 					#if CONFIG_ENABLE_MMU
@@ -2396,6 +2620,9 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 		file->f_inode->i_size = write_position;
 	}
 	stduint bytes = fs->writfl(file->f_inode->internal_handler, Slice{ file->f_pos, count }, (const byte*)buf);
+	const auto write_error = fs->error;
+	if (!bytes && write_error != FilesysError::Success) return -Filesys::GetErrorNumber(write_error);
+	if (bytes) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	if (!bytes && fs->getFaultState() != FilesysFaultState::Healthy) {
 		if (fill_gap) AdvanceContentVersion(file->f_inode.get());
 		return -EIO;
@@ -2506,7 +2733,8 @@ int Filesys::Enumer(vfs_file* file, void* buf, stduint count, ProcessBlock* pb) 
 	g_enum_cxt.filled_count = 0;
 	g_enum_cxt.copy_failed = false;
 
-	fs->enumer(file->f_inode->internal_handler, (_tocall_ft)enumer_buffer_callback, &file->f_enum_state);
+	if (fs->enumer(file->f_inode->internal_handler, (_tocall_ft)enumer_buffer_callback, &file->f_enum_state))
+		UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_ACCESSED);
 
 	file->f_pos = file->f_enum_state.position;
 	if (g_enum_cxt.copy_failed)
@@ -2550,6 +2778,7 @@ int Filesys::EnumerFull(vfs_file* file, directory_entry_full_t& result) {
 	file->f_enum_state.begin(1);
 	full_enum_harvest = harvest.get();
 	const bool enumerated = fs->enumer(inode->internal_handler, (_tocall_ft)HarvestFullEntry, &file->f_enum_state);
+	if (enumerated) UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_ACCESSED);
 	full_enum_harvest = nullptr;
 	if (!enumerated || harvest->error) {
 		file->f_enum_state = *saved;
@@ -2643,10 +2872,16 @@ int Filesys::Unlink(const char* pathname, vfs_dentry* base,
 	char relative_path[256];
 	if (!fs) return -EIO;
 	if (!BuildMountRelativePath(dentry, relative_path, sizeof(relative_path))) return -ENAMETOOLONG;
-	if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->unlink(relative_path, inode->internal_handler)) return -EIO;
+	const int metadata_status = RefreshInodeMetadataUnlocked(inode.get());
+	if (metadata_status < 0) return metadata_status;
+	if (fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
+	if (!PrepareReclaimUnlocked(*inode)) return -ENOMEM;
+	if (!fs->unlink(relative_path, inode->internal_handler)) return -(fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error));
+	UpdateInodeTimesUnlocked(dentry->d_parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 
 	KASSERT(DetachDentry(dentry));
 	RetireNameUnlocked(*inode);
+	UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_CHANGED);
 	dentry->d_inode.reset();
 	delete dentry;
 	return 0;
@@ -2694,6 +2929,9 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	if (!relative) return -ENOMEM;
 	if (!BuildMountRelativePath(entry, relative.get(), 256)) return -ENAMETOOLONG;
 	if (fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
+	const int metadata_status = RefreshInodeMetadataUnlocked(inode.get());
+	if (metadata_status < 0) return metadata_status;
+	if (!PrepareReclaimUnlocked(*inode)) return -ENOMEM;
 	switch (fs->rmdir(relative.get(), inode->internal_handler)) {
 	case FilesysDirectoryRemoveResult::Success: break;
 	case FilesysDirectoryRemoveResult::NotEmpty: return -ENOTEMPTY;
@@ -2701,11 +2939,13 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	default: return -EIO;
 	}
 	KASSERT(DetachDentry(entry));
+	UpdateInodeTimesUnlocked(parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	if (parent->d_inode->i_nlink_valid) {
 		KASSERT(parent->d_inode->i_nlink > 2);
 		--parent->d_inode->i_nlink;
 	}
 	RetireNameUnlocked(*inode);
+	UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_CHANGED);
 	entry->d_inode.reset();
 	delete entry;
 	return 0;
@@ -2800,7 +3040,12 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	FilesysRenameParameter parameter;
 	parameter.handler = source_inode->internal_handler;
 	parameter.replaced_handler = target_inode ? target_inode->internal_handler : nullptr;
-	if (!fs->rename(source_path, destination_path, parameter)) return -EIO;
+	if (target_inode) {
+		const int metadata_status = RefreshInodeMetadataUnlocked(target_inode.get());
+		if (metadata_status < 0) return metadata_status;
+	}
+	if (target_inode && !PrepareReclaimUnlocked(*target_inode)) return -ENOMEM;
+	if (!fs->rename(source_path, destination_path, parameter)) return -(fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error));
 	// Backend commit is complete; publish links without reallocating or transferring either inode's identity.
 	if (target_inode) {
 		KASSERT(DetachDentry(existing_destination));
@@ -2809,6 +3054,7 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 			--destination_parent->d_inode->i_nlink;
 		}
 		RetireNameUnlocked(*target_inode);
+		UpdateInodeTimesUnlocked(target_inode.get(), FILESYS_METADATA_CHANGED);
 		existing_destination->d_inode.reset();
 		delete existing_destination;
 	}
@@ -2824,6 +3070,9 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 		}
 	}
 	StrCopy(source_dentry->d_name, final_name);
+	UpdateInodeTimesUnlocked(source_inode.get(), FILESYS_METADATA_CHANGED);
+	UpdateInodeTimesUnlocked(source_parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
+	if (source_parent != destination_parent) UpdateInodeTimesUnlocked(destination_parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	return 0;
 }
 
@@ -2936,6 +3185,8 @@ bool DevFs::create(rostr fullpath, stduint flags, FilesysCreateParameter& parame
 bool DevFs::remove(rostr pathname) { return false; }
 
 void* DevFs::search(rostr fullpath, FilesysSearchArgs* args) {
+
+	error = FilesysError::Success;
 	if (StrCompare(fullpath, "/tty") == 0) {
 		if (args->on_segment) args->on_segment((void*)~0, "tty", 2, 0, args->user_data);
 		return (void*)~0; // Special handler for /dev/tty
@@ -3002,6 +3253,11 @@ bool DevFs::proper(void* handler, stduint cmd, const void* moreinfo) {
 		if (auto* p_size = (stduint*)moreinfo) {
 			*p_size = devfs_device_size(devfs_device_node(handler));
 		}
+		return true;
+	}
+	if (cmd == stduint(FilesysCmd::FS_CMD_GET_HANDLE_SIZE)) {
+		if (!moreinfo) { error = FilesysError::InvalidArgument; return false; }
+		*static_cast<stduint*>(const_cast<void*>(moreinfo)) = sizeof(DevFsDeviceHandle);
 		return true;
 	}
 	return false;
@@ -4656,4 +4912,26 @@ int Filesys::CloseSocket(vfs_file* file) {
 		inode->internal_handler = nullptr;
 	}
 	return 0;
+}
+
+
+int Filesys::GetErrorNumber(FilesysError error) {
+	switch (error) {
+	case FilesysError::Success: return 0;
+	case FilesysError::NotFound: return ENOENT;
+	case FilesysError::AlreadyExists: return EEXIST;
+	case FilesysError::NotDirectory: return ENOTDIR;
+	case FilesysError::IsDirectory: return EISDIR;
+	case FilesysError::DirectoryNotEmpty: return ENOTEMPTY;
+	case FilesysError::AccessDenied: return EACCES;
+	case FilesysError::OperationNotPermitted: return EPERM;
+	case FilesysError::ReadOnly: return EROFS;
+	case FilesysError::NoSpace: return ENOSPC;
+	case FilesysError::QuotaExceeded: return EDQUOT;
+	case FilesysError::NoMemory: return ENOMEM;
+	case FilesysError::InvalidArgument: return EINVAL;
+	case FilesysError::Unsupported: return EOPNOTSUPP;
+	case FilesysError::Overflow: return EOVERFLOW;
+	default: return EIO;
+	}
 }

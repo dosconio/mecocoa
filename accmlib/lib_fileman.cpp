@@ -174,17 +174,6 @@ static int QueryFileStatus(stduint object, file_property_query_t query, struct s
 	converted.st_uid = owner;
 	converted.st_gid = group;
 	converted.st_nlink = snapshot->nlink;
-	if (result.legacy_modified_valid) {
-		struct tm date = {};
-		date.tm_year = result.legacy_modified.year - 1900;
-		date.tm_mon = result.legacy_modified.month;
-		date.tm_mday = result.legacy_modified.mday;
-		date.tm_hour = result.legacy_modified.hour;
-		date.tm_min = result.legacy_modified.minute;
-		date.tm_sec = result.legacy_modified.second;
-		date.tm_isdst = 0;
-		converted.st_mtime = mktime(&date);
-	}
 	const file_timestamp_t* times[] = {&snapshot->atime, &snapshot->mtime, &snapshot->ctime};
 	struct timespec* output[] = {&converted.st_atim, &converted.st_mtim, &converted.st_ctim};
 	const uint64 bits[] = {uint64(file_status_field_t::AccessTime), uint64(file_status_field_t::ModifyTime), uint64(file_status_field_t::ChangeTime)};
@@ -197,6 +186,11 @@ static int QueryFileStatus(stduint object, file_property_query_t query, struct s
 	free(snapshot);
 	*buf = converted;
 	return 0;
+}
+
+int fstatat(int dirfd, const char* path, struct stat* buf, int flags) {
+	file_status_at_request_t request{dirfd, path, flags};
+	return QueryFileStatus(_IMM(&request), file_property_query_t::ReadPathAt, buf);
 }
 
 int fstat(int fd, struct stat* buf) {

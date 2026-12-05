@@ -44,6 +44,7 @@ namespace {
 	};
 
 	struct FileCacheEntry {
+		uni::FilesysError error = uni::FilesysError::IoError;
 		FileCacheKey key;
 		// The filler holds completion until state and physical ownership are final.
 		Mutex completion;
@@ -354,6 +355,8 @@ namespace {
 				filled = fs && fs->readfl(inode->internal_handler,
 					Slice { stduint(key.file_offset), length },
 					(byte*)physical) == length;
+				result->error = fs ? fs->error : uni::FilesysError::IoError;
+				if (result->error != uni::FilesysError::Success) filled = false;
 			}
 		}
 		if (!filled) {
@@ -398,6 +401,7 @@ namespace {
 	};
 
 	struct SharedFilePage {
+		uni::FilesysError error = uni::FilesysError::IoError;
 		SharedFilePageKey key;
 		Mutex completion;
 		Mutex lock;
@@ -679,6 +683,8 @@ namespace {
 				filled = !length || (fs && fs->readfl(inode->internal_handler,
 					Slice { stduint(key.file_offset), length },
 					(byte*)physical) == length);
+				page->error = !length ? uni::FilesysError::Success : fs ? fs->error : uni::FilesysError::IoError;
+				if (page->error != uni::FilesysError::Success) filled = false;
 			}
 			if (!filled) {
 				mempool.deallocate(physical, PAGE_SIZE);
@@ -1029,6 +1035,10 @@ namespace uni {
 		if (!page || !Memory::RetainManagedPageMapping(page->physical_address))
 			return false;
 		physical_address = page->physical_address;
+		{
+			MutexLocal guard(&vfs_lock);
+			UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_ACCESSED);
+		}
 		return true;
 	}
 
@@ -1198,6 +1208,7 @@ namespace uni {
 			page->dirty = true;
 			leaf->raw = writable.raw;
 		}
+		UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED, false);
 		Memory::InvalidateProcessPage(process, address);
 		return (void*)page->physical_address;
 	}
@@ -1227,12 +1238,16 @@ namespace uni {
 			const stduint written = fs->writfl(inode->internal_handler,
 				Slice { file_offset, length },
 				(const byte*)page->physical_address);
+			page->error = fs->error;
 			if (written) {
+				inode->metadata.valid &= ~FILESYS_METADATA_ALLOCATION;
+				inode->metadata_overlay |= inode->metadata.valid & (FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
+				CommitInodeTimesUnlocked(inode.get());
 				KASSERT(inode->content_version != ~(uint64)0);
 				inode->content_version++;
 				file_cache.InvalidateVersions(identity, inode->content_version);
 			}
-			if (written != length) return false;
+			if (written != length || page->error != FilesysError::Success) return false;
 			page->dirty = false;
 			page->dirty_inode = {};
 		}
@@ -1274,6 +1289,7 @@ namespace uni {
 				current = inode->identity == key.identity &&
 					inode->content_version == key.content_version &&
 					file_offset < inode->i_size;
+				if (current) UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_ACCESSED);
 			}
 			if (!current) {
 				const bool released = Memory::ReleaseManagedPageMapping(candidate);
@@ -1290,6 +1306,15 @@ namespace uni {
 		if (!file || !file->f_inode || (!buffer && count)) return -1;
 		byte* destination = (byte*)buffer;
 		stduint total = 0;
+		struct AccessCompletion {
+			vfs_inode* inode;
+			stduint& bytes;
+			~AccessCompletion() {
+				if (!bytes) return;
+				MutexLocal guard(&vfs_lock);
+				UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_ACCESSED);
+			}
+		} completion { file->f_inode.get(), total };
 		stduint expected_position = 0;
 		uint64 read_version = 0;
 		while (total < count) {
@@ -1322,7 +1347,8 @@ namespace uni {
 			FileCacheEntryOwner entry;
 			const FileCachePageResult page = GetCachedPage(file->f_inode.get(), key, entry);
 			if (page == FileCachePageResult::Retry) continue;
-			if (page == FileCachePageResult::Error) return total ? int(total) : -1;
+			if (page == FileCachePageResult::Error) return total ? int(total) :
+				-(entry ? (entry->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(entry->error)) : ENOMEM);
 			{
 				MutexLocal guard(&vfs_lock);
 				vfs_inode* inode = file->f_inode.get();

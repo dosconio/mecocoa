@@ -17,6 +17,7 @@ struct ProcessCredentials;
 struct file_status_t;
 struct file_status_links_t;
 struct file_status_full_t;
+struct file_status_at_request_t;
 struct directory_entry_full_t;
 struct file_permission_request_t;
 
@@ -27,6 +28,7 @@ struct file_permission_request_t;
 namespace uni {
 	extern Mutex_T<ThreadBlock> file_write_request_lock;
 
+struct VFSReclaimRecord;
 struct vfs_inode;
 struct vfs_super_block;
 struct vfs_dentry;
@@ -43,6 +45,7 @@ struct VFSMountState {
 	VFSMountOwnership ownership = VFSMountOwnership::Borrowed;
 	bool detached = false;
 	uint64 filesystem_id = 0;
+	sint32 utc_offset_minutes = 0;
 	// Immutable mount restrictions remain available after namespace detachment.
 	bool read_only = false;
 	bool no_execute = false;
@@ -114,11 +117,20 @@ struct vfs_inode {
 	stduint i_size = 0;               // File size in bytes
 	uint32 i_nlink = 0;
 	bool i_nlink_valid = false;
+	VFSReclaimRecord* reclaim_record = nullptr;
+	FilesysMetadata metadata;
+	uint32 metadata_overlay = 0;
+	sint32 metadata_utc_offset = 0;
+	bool metadata_offset_valid = false;
 	bool is_unlinked = false;          // Backend data remains until the last inode reference is released
 	
 	SharedPtr<byte> handle_owner; // Owns backend handle memory; released before mount_state.
 	void* internal_handler = nullptr; // Borrowed backend view, or a non-owning device/pipe/socket handle.
 };
+
+// Callers hold vfs_lock; deferred mapping changes remain visible before backend writeback.
+void UpdateInodeTimesUnlocked(vfs_inode* inode, uint32 fields, bool persist = true);
+void CommitInodeTimesUnlocked(vfs_inode* inode);
 
 #define VFS_MAX_FILENAME 64
 
@@ -226,10 +238,14 @@ public:
 	static int LstatPath(const char* path, const ProcessCredentials& credentials,
 		vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result);
 	static int StatInode(const SharedPtr<vfs_inode>& inode, file_status_full_t& result);
+	static void RetryReclaims();
+	static int StatAt(const char* path, int flags, const SharedPtr<vfs_file>& directory,
+		const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result);
 	static int EnumerFull(vfs_file* file, directory_entry_full_t& result);
 	static int DirectoryPosition(vfs_file* file, bool set, uint64& cookie);
 	static int SetPermissionsPath(const char* path, const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, const file_permission_request_t& request, bool mode_change);
 	static int SetPermissionsInode(const SharedPtr<vfs_inode>& inode, const ProcessCredentials& credentials, const file_permission_request_t& request, bool mode_change);
+	static int GetErrorNumber(FilesysError error);
 
 public:
 	// Explicitly mount an instantiated FS to a path (used by DevFs and RootFs)

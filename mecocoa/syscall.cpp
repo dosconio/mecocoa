@@ -1203,7 +1203,7 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 		Filesys::ReleaseInode(inode);
 		return status;
 	}
-	const bool full = type == file_property_query_t::ReadDescriptorFull || type == file_property_query_t::ReadPathFull ||
+	const bool full = type == file_property_query_t::ReadPathAt || type == file_property_query_t::ReadDescriptorFull || type == file_property_query_t::ReadPathFull ||
 		type == file_property_query_t::ReadPathNoFollowFull;
 	const bool links = type == file_property_query_t::ReadDescriptorLinks || type == file_property_query_t::ReadPathLinks ||
 		type == file_property_query_t::ReadPathNoFollowLinks;
@@ -1212,7 +1212,7 @@ DEFSYSC sysc_PROP(stduint object, stduint usr_proper, stduint query) {
 	if (!usr_proper) return -EFAULT;
 	if (type == file_property_query_t::ReadPath || type == file_property_query_t::ReadPathNoFollow ||
 		type == file_property_query_t::ReadPathLinks || type == file_property_query_t::ReadPathNoFollowLinks ||
-		type == file_property_query_t::ReadPathFull || type == file_property_query_t::ReadPathNoFollowFull) {
+		type == file_property_query_t::ReadPathFull || type == file_property_query_t::ReadPathNoFollowFull || type == file_property_query_t::ReadPathAt) {
 		stduint request[4] = { th->getID(), object, usr_proper, query };
 		const auto sent = stdsint(syssend(Task_FileSys, request, sizeof(request), _IMM(FilemanMsg::STAT)));
 		if (sent) return sent < 0 ? sent : -EIO;

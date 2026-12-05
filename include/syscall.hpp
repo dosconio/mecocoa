@@ -266,6 +266,7 @@ enum class file_property_query_t : stduint {
 	ReadPathNoFollowLinks, // Read file_status_links_t without following the final symbolic link.
 	ReadPathFull, // Read file_status_full_t through the final symbolic link.
 	ReadPathNoFollowFull, // Read file_status_full_t without following the final symbolic link.
+	ReadPathAt, // Read file_status_full_t relative to a directory descriptor.
 
 	ReadLink, // Read the stored symbolic-link target.
 	ReadDirectoryEntries, // Read directory_entry_full_t records.
@@ -275,6 +276,12 @@ enum class file_property_query_t : stduint {
 	SetModePath, // Set mode through a path.
 	SetOwnerDescriptor, // Set ownership through a descriptor.
 	SetOwnerPath, // Set ownership through a path.
+};
+
+struct file_status_at_request_t {
+	int directory_fd;
+	const char* path;
+	int flags;
 };
 
 struct file_permission_request_t {

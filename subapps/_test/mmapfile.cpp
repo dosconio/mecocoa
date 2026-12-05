@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <c/ISO_IEC_STD/signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1244,7 +1245,15 @@ int main(int argc, char** argv)
 			outsfmt("Error: Mutable shared mapping setup failed!\n\r");
 			return -1;
 		}
+		struct stat shared_before{}, shared_after{};
+		if (fstat(fd, &shared_before)) return -1;
 		((char*)shared_writer)[0] = 'S';
+		if (fstat(fd, &shared_after) || shared_after.st_mtim.tv_nsec < 0 || shared_after.st_mtim.tv_nsec >= 1000000000 ||
+			shared_after.st_ctim.tv_nsec < 0 || shared_after.st_ctim.tv_nsec >= 1000000000 ||
+			(shared_before.st_mtim.tv_sec && !shared_after.st_mtim.tv_sec)) {
+			outsfmt("Error: Shared mapping timestamp snapshot failed before writeback!\n\r");
+			return -1;
+		}
 		char shared_readback = 0;
 		if (((char*)shared_reader)[0] != 'S' ||
 			lseek(fd, 0, SEEK_SET) != 0 ||

@@ -90,13 +90,24 @@ dup、fork、open 和 mmap 增加对象引用，不增加名称数量。未知�
 | `st_ino` | VFS inode 编号，与 st_dev 一起标识文件；同一 inode 的硬链接共享编号 |
 | `st_nlink` | 链接数；当前 RootFs 提供真实值，其他后端仍有支持限制 |
 | `st_rdev` | 字符或块设备代表的运行期设备编号；其他对象为 0 |
-| `st_atim/st_mtim/st_ctim` | 标准秒与纳秒时间结构；未实现的数据不因结构存在而视为已支持 |
-| `st_blksize/st_blocks` | 标准 I/O 大小、分配块数；当前后端数据尚未补齐，不能用占位值统计空间 |
-| `st_mtime` | 后端提供的修改时间，沿用现有本地时间转换；无有效时间时为 0 |
+| `st_atim/st_mtim/st_ctim` | 访问、内容修改、状态变更的 UTC 秒与纳秒；ctime 不是创建时间 |
+| `st_blksize/st_blocks` | 建议 I/O 大小、按 512 字节计的实际数据分配量；不等同于文件长度 |
+| `st_mtime` | `st_mtim.tv_sec` 的兼容名称；无有效修改时间时为 0 |
 
 VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设备策略。UDF 使用有效的原生 UID/GID/mode；FAT 保留挂载合成的 UID/GID 和基本 mode，并用磁盘只读属性限制写权限，普通可写属性不会额外授予挂载默认值以外的写权限。管道、socket 和设备可以通过有效 fd 查询已有 inode 的基本属性，管道大小沿用 inode 记录值。
 
-修改时间属于可选后端信息。后端不支持、已无法取得有效时间或时间查询失败时，基本属性查询仍可成功，`st_mtime` 为 0。当前后端路径查找和时间接口尚未完整区分设备 I/O 错误与其他失败。
+未支持或尚无有效时钟的时间字段返回 0。完整属性查询遇到后端元数据读取错误返回 EIO，数值超出范围返回 EOVERFLOW；旧基本属性查询保留可选时间的兼容行为。stat、fstat、lstat 不因查询本身更新时间。
+
+| 后端 | 时间与空间支持 |
+| --- | --- |
+| RootFs | 三种时间来自系统 UTC，当前精度为微秒；空间按数据缓冲容量统计，不含分配器开销和页缓存，缩短文件不保证立即释放容量 |
+| FAT | 访问时间精度为一天，修改时间为两秒；按挂载时的本地时间偏移转换 UTC；空间按实际簇链统计 |
+| ISO9660 | 提供有效的记录修改时间；单区段文件按逻辑块统计数据分配量，多区段分配量暂不报告 |
+| UDF | 提供有效的原生访问、修改、状态变更时间及秒以下部分；空间使用记录的逻辑块分配量 |
+
+FAT 没有原生 Unix ctime，仅保留本次挂载期间观察到的状态变更，重挂后不保证恢复。解除链接后，有效 fd 仍保留原对象时间，并继续反映读写操作。只读挂载不写回访问时间。共享映射按脏页处理批次更新时间，fstat 可在解除映射前观察修改；私有映射写入不修改原文件的 mtime、ctime。
+
+`fstatat(dirfd, path, &info, flags)` 查询指定目录中的相对路径。`AT_FDCWD` 表示当前工作目录，绝对路径忽略 dirfd；flags 为 0 时跟随最后一个符号链接，`AT_SYMLINK_NOFOLLOW` 查询链接自身。无效目录 fd 返回 EBADF，普通文件 fd 作为相对路径起点返回 ENOTDIR，非法 flags 返回 EINVAL，空路径返回 ENOENT。
 
 ## 常见错误
 
@@ -122,7 +133,7 @@ VFS 通过后端 `permit` 读取原生权限，缺少的字段保留挂载或设
 
 扩展链接数查询使用 `file_status_links_t`，依次包含原 `file_status_t status`、`uint32 nlink` 和 `byte nlink_valid`。查询类型为 `ReadDescriptorLinks`、`ReadPathLinks`、`ReadPathNoFollowLinks`，分别供新 fstat、stat、lstat 使用。各结果结构和输出长度保持不变。查询项按功能重排后，查询编号以共享头文件为准；内核、用户库和应用需同步重建，不能混用旧查询编号。
 
-完整查询 `ReadDescriptorFull/ReadPathFull/ReadPathNoFollowFull` 返回 `file_status_full_t`：所有属性采用固定宽度字段，valid 标记已实现的属性，dev、ino、rdev 为运行期身份，另有时间和空间字段；legacy_modified 仅保留旧时间来源的兼容转换。结构的存在不代表所有后端字段已经实现。旧结果结构的写入长度保持原值。
+完整查询 `ReadDescriptorFull/ReadPathFull/ReadPathNoFollowFull` 返回 `file_status_full_t`：所有属性采用固定宽度字段，valid 标记已实现的属性，dev、ino、rdev 为运行期身份，另有时间和空间字段；legacy_modified 保留结构位置，完整查询直接提供 UTC 时间。结构的存在不代表所有后端字段已经实现。旧结果结构的写入长度保持原值。
 
 用户态采用标准 stat 字段和类型，移除 st_nlink_valid；st_atime/st_mtime/st_ctime 是对应 timespec 秒成员的兼容宏。内核、用户库及全部相关应用必须同步重建，不得混用旧结构或旧查询编号。文件系统和 inode 编号在本次运行期有效，不承诺卸载重挂或重启后不变。
 
@@ -284,6 +295,9 @@ RootFs 上 private.txt 应为 user:user、0600，private-dir 应为 user:user、
 | PROP：完整 fstat | fd | file_status_full_t 输出地址 | file_property_query_t::ReadDescriptorFull |
 | PROP：完整 stat | 路径地址 | file_status_full_t 输出地址 | file_property_query_t::ReadPathFull |
 | PROP：完整 lstat | 路径地址 | file_status_full_t 输出地址 | file_property_query_t::ReadPathNoFollowFull |
+| PROP：fstatat | file_status_at_request_t 输入地址 | file_status_full_t 输出地址 | file_property_query_t::ReadPathAt |
 | UMSK | 新掩码 | 0 | 0 |
+
+fstatat 请求依次包含 `int directory_fd`、`const char* path`、`int flags`；字段布局按目标平台共享头文件使用。
 
 readlink 请求依次包含 `char* buffer` 和 `stduint capacity`；返回复制字节数，不补 NUL。PROP 属性结果按查询类型使用 file_status_t、file_status_links_t 或 file_status_full_t，不能拿 struct stat 代替。直接调用程序应使用与内核匹配的共享头文件。

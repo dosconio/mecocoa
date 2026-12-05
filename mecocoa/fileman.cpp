@@ -445,7 +445,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 				buffer, nullptr, true,
 				(void*)curr_addr, pb, false,
 				chunk) != stduint(chunk)) {
-				io_error = -1;
+				io_error = -EFAULT;
 				break;
 			}
 			if (is_pipe) {
@@ -475,7 +475,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 					(void*)curr_addr, pb, false,
 					buffer, nullptr, true,
 					bytes_processed) != stduint(bytes_processed)) {
-					io_error = -1;
+					io_error = -EFAULT;
 					break;
 				}
 			}
@@ -740,6 +740,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 	::ThreadBlock* tb;
 
 	while (true) {
+		Filesys::RetryReclaims();
 		switch ((FilemanMsg)sig_type)
 		{
 		case FilemanMsg::TEST:// (no-feedback)
@@ -1039,7 +1040,8 @@ void serv_file_loop()// for IDE 0:0, 0:1
 		case FilemanMsg::STAT:
 		{
 			const auto query = file_property_query_t(to_args[3]);
-			const bool full = query == file_property_query_t::ReadPathFull || query == file_property_query_t::ReadPathNoFollowFull;
+			const bool at = query == file_property_query_t::ReadPathAt;
+			const bool full = at || query == file_property_query_t::ReadPathFull || query == file_property_query_t::ReadPathNoFollowFull;
 			const bool links = query == file_property_query_t::ReadPathLinks ||
 				query == file_property_query_t::ReadPathNoFollowLinks;
 			const bool nofollow = query == file_property_query_t::ReadPathNoFollow ||
@@ -1050,8 +1052,13 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			auto* caller = supported && to_args[0] == sig_src ? ProcessBlock::AcquireActive(sig_src) : nullptr;
 			if (caller) {
 				// Copy user paths before entering VFS; user memory preparation can fault.
-				const bool copied = MccaStrCopyP((char*)pathbuf, pathbuf_size,
-					(rostr)to_args[1], caller, nullptr, &status);
+				file_status_at_request_t request{};
+				bool copied = true;
+				if (at && (!to_args[1] || MccaMemCopyP(&request, nullptr, true, (void*)to_args[1],
+					caller, caller->ring == RING_M, sizeof(request)) != sizeof(request))) { status = -EFAULT; copied = false; }
+				if (copied && at && (request.flags & ~AT_SYMLINK_NOFOLLOW)) { status = -EINVAL; copied = false; }
+				if (copied) copied = MccaStrCopyP((char*)pathbuf, pathbuf_size,
+					at ? request.path : (rostr)to_args[1], caller, nullptr, &status);
 				uni::UniquePtr<file_status_full_t> result;
 				if (full) result = uni::make_unique<file_status_full_t>();
 				file_status_links_t legacy{};
@@ -1065,7 +1072,18 @@ void serv_file_loop()// for IDE 0:0, 0:1
 				if (copied) {
 					{
 						auto files = caller->fileman.Lock();
-						if (full) status = nofollow ?
+						uni::SharedPtr<uni::vfs_file> directory;
+						if (at && pathbuf[0] != '/' && request.directory_fd != AT_FDCWD) {
+							const int fd = request.directory_fd;
+							if (fd < 0 || stduint(fd) >= files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->owner) status = -EBADF;
+							else directory = files->pfiles[fd]->owner;
+						}
+						if (at) {
+							if (pathbuf[0] == '/' || request.directory_fd == AT_FDCWD || directory)
+								status = Filesys::StatAt((const char*)pathbuf, request.flags, directory,
+									credentials, files->cwd, files->cwd_identity, *result);
+						}
+						else if (full) status = nofollow ?
 							Filesys::LstatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, *result) :
 							Filesys::StatPath((const char*)pathbuf, credentials, files->cwd, files->cwd_identity, *result);
 						else status = nofollow ?

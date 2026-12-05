@@ -192,6 +192,60 @@ static int TestDirectory(const char* base) {
 	return passed ? 0 : 1;
 }
 
+static bool ValidStatTimes(const struct stat& value) {
+	return value.st_atim.tv_nsec >= 0 && value.st_atim.tv_nsec < 1000000000 &&
+		value.st_mtim.tv_nsec >= 0 && value.st_mtim.tv_nsec < 1000000000 &&
+		value.st_ctim.tv_nsec >= 0 && value.st_ctim.tv_nsec < 1000000000;
+}
+
+static int TestMetadata(const char* base) {
+	if (!base || !*base || StrLength(base) > 380) return 1;
+	auto* path = static_cast<char*>(malloc(512));
+	if (!path) return 1;
+	snprintf(path, 512, "%s/metadata-%u", base, unsigned(getpid()));
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	if (fd < 0) { outsfmt("metadata test failed: open (errno=%d)\n\r", errno); free(path); return 1; }
+	bool passed = false;
+	const char* step = "allocation and timestamp representation";
+	do {
+		struct stat before{}, after{}, unchanged{};
+		if (fstat(fd, &before) || !ValidStatTimes(before) || before.st_blksize <= 0 || before.st_blocks < 0) break;
+		if (write(fd, "METADATA", 8) != 8 || fstat(fd, &after) || !ValidStatTimes(after) || after.st_size != 8 || after.st_blocks <= 0) break;
+		step = "stat does not change timestamps";
+		if (fstat(fd, &unchanged) || after.st_atim.tv_sec != unchanged.st_atim.tv_sec || after.st_atim.tv_nsec != unchanged.st_atim.tv_nsec ||
+			after.st_mtim.tv_sec != unchanged.st_mtim.tv_sec || after.st_mtim.tv_nsec != unchanged.st_mtim.tv_nsec ||
+			after.st_ctim.tv_sec != unchanged.st_ctim.tv_sec || after.st_ctim.tv_nsec != unchanged.st_ctim.tv_nsec) break;
+		step = "cached reads preserve modification time";
+		char buffer[8];
+		for (unsigned i = 0; i < 2; ++i) {
+			if (lseek(fd, 0, SEEK_SET) || read(fd, buffer, sizeof(buffer)) != sizeof(buffer)) break;
+			if (i == 1) passed = true;
+		}
+		if (!passed || fstat(fd, &unchanged) || !ValidStatTimes(unchanged) || after.st_mtim.tv_sec != unchanged.st_mtim.tv_sec || after.st_mtim.tv_nsec != unchanged.st_mtim.tv_nsec) { passed = false; break; }
+		passed = false;
+		step = "truncate updates actual allocation";
+		const int truncated = open(path, O_WRONLY | O_TRUNC);
+		if (truncated < 0) break;
+		close(truncated);
+		if (fstat(fd, &unchanged) || unchanged.st_size || unchanged.st_blocks < 0 || !ValidStatTimes(unchanged) ||
+			lseek(fd, 0, SEEK_SET) || write(fd, "METADATA", 8) != 8 || fstat(fd, &after)) break;
+		step = "unlink retains timestamps and allocation";
+		if (unlink(path) || fstat(fd, &unchanged) || unchanged.st_ino != after.st_ino || unchanged.st_blocks != after.st_blocks ||
+			unchanged.st_mtim.tv_sec != after.st_mtim.tv_sec || unchanged.st_mtim.tv_nsec != after.st_mtim.tv_nsec) break;
+		step = "unlinked descriptor writes";
+		if (write(fd, "!", 1) != 1 || fstat(fd, &unchanged) || unchanged.st_size != 9 || !ValidStatTimes(unchanged)) break;
+		if (!after.st_mtim.tv_sec) outsfmt("metadata clock checks skipped: no valid modification time.\n\r");
+		passed = true;
+	} while (false);
+	const int error = errno;
+	close(fd);
+	unlink(path);
+	free(path);
+	if (passed) outsfmt("metadata test passed\n\r");
+	else outsfmt("metadata test failed: %s (errno=%d)\n\r", step, error);
+	return passed ? 0 : 1;
+}
+
 static int TestStatus(const char* base) {
 	if (!base || !*base || StrLength(base) > 380) return 1;
 	auto* paths = static_cast<char*>(malloc(8 * 512));
@@ -220,7 +274,11 @@ static int TestStatus(const char* base) {
 		if (fd < 0 || write(fd, "DATA", 4) != 4 || link(a, b) || symlink("a", symbolic) || mkdir(sub, 0700)) break;
 		struct stat original{}, alias{};
 		if (stat(a, &original) || stat(b, &alias) || !original.st_dev || !original.st_ino ||
-			original.st_dev != alias.st_dev || original.st_ino != alias.st_ino || alias.st_nlink != 2) break;
+			original.st_dev != alias.st_dev || original.st_ino != alias.st_ino || alias.st_nlink != 2 ||
+			original.st_atim.tv_sec != alias.st_atim.tv_sec || original.st_atim.tv_nsec != alias.st_atim.tv_nsec ||
+			original.st_mtim.tv_sec != alias.st_mtim.tv_sec || original.st_mtim.tv_nsec != alias.st_mtim.tv_nsec ||
+			original.st_ctim.tv_sec != alias.st_ctim.tv_sec || original.st_ctim.tv_nsec != alias.st_ctim.tv_nsec ||
+			original.st_blocks != alias.st_blocks) break;
 		if (lstat(symbolic, &alias) || !S_ISLNK(alias.st_mode) || alias.st_ino == original.st_ino ||
 			stat(symbolic, &alias) || alias.st_ino != original.st_ino) break;
 		step = "legacy PROP output bounds";
@@ -242,6 +300,23 @@ static int TestStatus(const char* base) {
 		step = "directory stream position";
 		stream = opendir(root);
 		if (!stream || dirfd(stream) < 0 || telldir(stream) != 0) break;
+		step = "fstatat directory anchor and symbolic links";
+		const int directory_fd = dirfd(stream);
+		if (fstatat(directory_fd, "a", &alias, 0) || alias.st_ino != original.st_ino || alias.st_dev != original.st_dev ||
+			fstatat(directory_fd, "symbolic", &alias, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(alias.st_mode) ||
+			fstatat(directory_fd, "symbolic", &alias, 0) || alias.st_ino != original.st_ino) break;
+		if (a[0] == '/' && (fstatat(-1, a, &alias, 0) || alias.st_ino != original.st_ino ||
+			fstatat(AT_FDCWD, a, &alias, 0) || alias.st_ino != original.st_ino)) break;
+		step = "fstatat invalid descriptor, flags and empty path";
+		errno = 0;
+		if (fstatat(-1, "a", &alias, 0) != -1 || errno != EBADF) break;
+		errno = 0;
+		if (fstatat(fd, "a", &alias, 0) != -1 || errno != ENOTDIR) break;
+		errno = 0;
+		if (fstatat(directory_fd, "a", &alias, -1) != -1 || errno != EINVAL) break;
+		errno = 0;
+		if (fstatat(directory_fd, "", &alias, 0) != -1 || errno != ENOENT) break;
+		step = "directory stream position";
 		auto* entry = readdir(stream);
 		if (!entry) break;
 		snprintf(first_name, 512, "%s", entry->d_name);
@@ -732,6 +807,7 @@ static int TestOpenDescription(const char* base) {
 int main(int argc, char** argv)
 {
 	if (argc == 3 && !StrCompare(argv[1], "--dir")) return TestDirectory(argv[2]);
+	if (argc == 3 && !StrCompare(argv[1], "--metadata")) return TestMetadata(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--stat")) return TestStatus(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--hardlink")) return TestHardlink(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--symlink")) return TestSymlink(argv[2]);
