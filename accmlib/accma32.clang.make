@@ -23,7 +23,9 @@ cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) \
 cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 
 # Exclude the Lango compiler frontends and backends from the user library.
-accm_lango_end_cpp := $(wildcard $(ulibpath)/cpp/Lango/*end/*.cpp) \
+accm_lango_end_cpp := \
+	$(wildcard $(ulibpath)/cpp/MCU/*.cpp) \
+	$(wildcard $(ulibpath)/cpp/Lango/*end/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/Lango/*end/**/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/Lango/*end/**/**/*.cpp)
 cppfile := $(filter-out $(accm_lango_end_cpp),$(cppfile))

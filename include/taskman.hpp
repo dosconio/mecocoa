@@ -283,6 +283,9 @@ struct VirtualMemoryArea {
 
 // Stack metadata from the main ELF that was actually loaded, including when PT_INTERP overrides IP.
 struct ELFLoadInfo {
+	ProcessCredentials credentials;
+	uint64 content_version = 0;
+	bool identity_change = false;
 	stduint entry = 0;
 	stduint phdr = 0;
 	stduint phnum = 0;

@@ -47,6 +47,8 @@ namespace {
 	}
 
 #if CONFIG_ENABLE_AUDIOSYS
+	static_assert(BoardConfig::Sai::OutputInstance == 1 ||
+		BoardConfig::Sai::OutputInstance == 2);
 	static_assert(BoardConfig::Sai::DmaBufferCount == 2);
 	static_assert(BoardConfig::Sai::DmaBufferBytes != 0);
 	static_assert((BoardConfig::Sai::DmaBufferBase & 31U) == 0);
@@ -61,7 +63,9 @@ namespace {
 		DeviceI2cBusRuntime*& bus_runtime) {
 		bus_runtime = nullptr;
 		probe_completed = true;
-		if (!BoardConfig::AudioCodec::Enabled ||
+		if (BoardConfig::AudioCodec::Mode == AudioCodecControlMode::None)
+			return nullptr;
+		if (BoardConfig::AudioCodec::Mode != AudioCodecControlMode::I2CProbe ||
 			!BoardConfig::AudioCodec::ControlBus ||
 			!BoardConfig::AudioCodec::CandidateCount)
 			return nullptr;
@@ -75,16 +79,16 @@ namespace {
 		auto& bus = bus_runtime->Bus();
 		for (stduint index = 0; index < BoardConfig::AudioCodec::CandidateCount; ++index) {
 			const auto& candidate = BoardConfig::AudioCodec::Candidates[index];
-			if (!candidate.Driver || !candidate.Driver->NodeName ||
-				!candidate.Driver->DriverName || !candidate.Driver->ProbeInitialize)
+			if (!candidate.Probe || !candidate.Probe->NodeName ||
+				!candidate.Probe->DriverName || !candidate.Probe->ProbeInitialize)
 				continue;
 			DeviceI2cBusLock guard(*bus_runtime);
-			auto* codec = candidate.Driver->ProbeInitialize(bus, candidate.Address);
+			auto* codec = candidate.Probe->ProbeInitialize(bus, candidate.Address);
 			if (!codec || !codec->isReady()) continue;
 			const auto name = String::newFormat("%s@%02X",
-				candidate.Driver->NodeName, unsigned(candidate.Address));
+				candidate.Probe->NodeName, unsigned(candidate.Address));
 			auto* node = Devsman::RegisterDevice(bus_node, DeviceNodeType::I2cDevice,
-				DeviceBusType::I2C, name.reference(), candidate.Driver->DriverName, codec);
+				DeviceBusType::I2C, name.reference(), candidate.Probe->DriverName, codec);
 			if (!node) return nullptr;
 			if (!Devsman::AddAddressResource(node, 0, candidate.Address, 7)) {
 				Devsman::UnregisterDevice(node);
@@ -134,6 +138,10 @@ namespace {
 		}
 
 		AudioHardwareProbeResult ProbeHardware() {
+			if (BoardConfig::AudioCodec::Mode == AudioCodecControlMode::None)
+				return AudioHardwareProbeResult::Ready;
+			if (BoardConfig::AudioCodec::Mode != AudioCodecControlMode::I2CProbe)
+				return AudioHardwareProbeResult::Unavailable;
 			if (codec && codec->isReady()) return AudioHardwareProbeResult::Ready;
 			if (codec_probe_completed) return AudioHardwareProbeResult::Unavailable;
 			bool probe_completed = false;
@@ -188,6 +196,15 @@ namespace {
 			for (uint32 frame = 0; frame < frames; ++frame) {
 				int32 left = (int32(sai_conversion_buffer[frame * 2]) - 128) << 8;
 				int32 right = (int32(sai_conversion_buffer[frame * 2 + 1]) - 128) << 8;
+				if (BoardConfig::AudioCodec::Mode == AudioCodecControlMode::None) {
+					if (muted) {
+						left = 0;
+						right = 0;
+					} else {
+						left = left * int32(volume_percent) / 100;
+						right = right * int32(volume_percent) / 100;
+					}
+				}
 				destination[frame * 2] = int16(left);
 				destination[frame * 2 + 1] = int16(right);
 			}
@@ -200,7 +217,7 @@ namespace {
 		bool ConfigureSai() {
 			block->enAble(false);
 			block->setAudioMode(uni::SAIAudioMode_E::MasterTx)
-				.setProtocol(uni::SAIProtocol_E::I2S)
+				.setProtocol(BoardConfig::Sai::Protocol)
 				.setDataSize(uni::SAIDataSize_E::Data16)
 				.setOutputDrive(uni::SAIOutputDrive_E::Enable)
 				.setNoDivider(uni::SAINoDivider_E::Divider)
@@ -256,14 +273,15 @@ namespace {
 				format.channels != 2 ||
 				format.sample_rate != BoardConfig::Sai::OutputSampleRate)
 				return false;
-			if (!EnsureCodec()) return false;
+			if (BoardConfig::AudioCodec::Mode != AudioCodecControlMode::None &&
+				!EnsureCodec()) return false;
 			if (running && !StopStream()) return false;
-			const uni::AudioFormat wire_format{
-				.sample_format = uni::AudioSampleFormat::S16LE,
-				.channels = 2,
-				.sample_rate = BoardConfig::Sai::OutputSampleRate,
-			};
-			{
+			if (codec) {
+				const uni::AudioFormat wire_format{
+					.sample_format = uni::AudioSampleFormat::S16LE,
+					.channels = 2,
+					.sample_rate = BoardConfig::Sai::OutputSampleRate,
+				};
 				DeviceI2cBusLock guard(*codec_bus_runtime);
 				if (!codec->setFormat(wire_format) || !codec->ConfigI2S(0, 16))
 					return false;
@@ -360,7 +378,8 @@ namespace {
 		void setVolume(uint32 percent) override {
 			volume_percent = percent > 100 ? 100 : percent;
 			muted = volume_percent == 0;
-			if (EnsureCodec()) {
+			if (BoardConfig::AudioCodec::Mode == AudioCodecControlMode::I2CProbe &&
+				EnsureCodec()) {
 				SetCodecVolume(volume_percent);
 				SetCodecMute(muted);
 			}
@@ -372,7 +391,9 @@ namespace {
 
 		void setMute(bool value = true) override {
 			muted = value;
-			if (EnsureCodec()) SetCodecMute(value);
+			if (BoardConfig::AudioCodec::Mode == AudioCodecControlMode::I2CProbe &&
+				EnsureCodec())
+				SetCodecMute(value);
 		}
 	};
 
@@ -445,7 +466,7 @@ void R_SAI_INIT() {
 		BoardConfig::Sai::SAI1TxDmaStream,
 		BoardConfig::Sai::SAI1RxDmaController,
 		BoardConfig::Sai::SAI1RxDmaStream);
-	RegisterSaiDevice("sai2", uni::SAI2, BoardConfig::Sai::SAI2Pins,
+	const bool sai2_ready = RegisterSaiDevice("sai2", uni::SAI2, BoardConfig::Sai::SAI2Pins,
 		uni::QrsDeviceList::SAI2, BoardConfig::Sai::SAI2Enabled,
 		BoardConfig::Sai::SAI2TxDmaController,
 		BoardConfig::Sai::SAI2TxDmaStream,
@@ -453,14 +474,21 @@ void R_SAI_INIT() {
 		BoardConfig::Sai::SAI2RxDmaStream);
 
 #if CONFIG_ENABLE_AUDIOSYS
+	constexpr bool output_sai1 = BoardConfig::Sai::OutputInstance == 1;
+	auto& output_sai = output_sai1 ? uni::SAI1 : uni::SAI2;
+	const char* output_name = output_sai1 ? "sai1" : "sai2";
+	const bool output_ready = output_sai1 ? sai1_ready : sai2_ready;
+	const unsigned tx_controller = output_sai1
+		? BoardConfig::Sai::SAI1TxDmaController : BoardConfig::Sai::SAI2TxDmaController;
+	const unsigned tx_stream_index = output_sai1
+		? BoardConfig::Sai::SAI1TxDmaStream : BoardConfig::Sai::SAI2TxDmaStream;
 	const uni::DMAStream* tx_stream = nullptr;
-	if (sai1_ready && ResolveDmaStream(
-		BoardConfig::Sai::SAI1TxDmaController,
-		BoardConfig::Sai::SAI1TxDmaStream, tx_stream) && tx_stream &&
+	if (output_ready && ResolveDmaStream(tx_controller, tx_stream_index, tx_stream) &&
+		tx_stream &&
 		sai_audio_device.Initialize(
-			uni::SAI1[BoardConfig::Sai::OutputBlock], *tx_stream) &&
-		!audio_manager.AppendCard("sai1", &sai_audio_device))
-		plogerro("[SAI] cannot register sai1 audio backend");
+			output_sai[BoardConfig::Sai::OutputBlock], *tx_stream) &&
+		!audio_manager.AppendCard(output_name, &sai_audio_device))
+		plogerro("[SAI] cannot register %s audio backend", output_name);
 #endif
 }
 

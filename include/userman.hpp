@@ -5,6 +5,9 @@
 #include <cpp/vector>
 #include <cpp/ISO_IEC_STD/memory>
 
+#define UID_MAX 0x7FFFFFFFu
+#define GID_MAX 0x7FFFFFFFu
+
 // Published sets expose values only; Userman builds and normalizes replacements before publication.
 class SupplementaryGroups {
 	friend class Userman;
@@ -16,9 +19,15 @@ public:
 };
 
 // Numeric credentials are independent of account names, storage, and authentication.
-struct ProcessCredentials {
+struct UserCredential {
 	uint32 uid = 0;
 	uint32 gid = 0;
+};
+
+struct ProcessCredentials {
+	UserCredential real;
+	UserCredential efct;// effective
+	UserCredential save;
 	uni::SharedPtr<const SupplementaryGroups> groups;
 };
 
@@ -60,9 +69,12 @@ public:
 	// The destination must be unpublished; initialization never acquires a second process lock.
 	static void InitializeCredentials(ProcessBlock& process, const ProcessCredentials& credentials);
 	static void InheritCredentials(ProcessBlock& process, ProcessBlock& parent);
-	// Root may change numeric IDs; an unprivileged process may only retain its current ID.
+	// Effective root may replace all IDs; unprivileged changes follow real and saved IDs.
 	static int SetUserID(ProcessBlock& process, uint32 uid);
 	static int SetGroupID(ProcessBlock& process, uint32 gid);
+	static int SetEffectiveUserID(ProcessBlock& process, uint32 uid);
+	static int SetEffectiveGroupID(ProcessBlock& process, uint32 gid);
+	static void CommitExecCredentials(ProcessBlock& process, const ProcessCredentials& credentials);
 	// User arrays are copied before entry; only root may replace its current process group set.
 	static int SetGroups(ProcessBlock& process, const stdsint* groups, stduint count);
 	// Resolve explicit account memberships plus the supplied base GID without changing any process.

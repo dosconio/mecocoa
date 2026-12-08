@@ -49,6 +49,7 @@ struct VFSMountState {
 	// Immutable mount restrictions remain available after namespace detachment.
 	bool read_only = false;
 	bool no_execute = false;
+	bool no_set_id = true;
 
 	VFSMountState(FilesysTrait* filesystem, VFSMountOwnership ownership);
 	VFSMountState(const VFSMountState&) = delete;
@@ -74,6 +75,7 @@ struct VFSMountPermissions {
 	// Mount-wide write restriction, including for UID 0.
 	bool read_only = false;
 	bool no_execute = false;
+	bool no_set_id = true;
 };
 
 // Represents an active mounted file system
@@ -291,13 +293,15 @@ public:
 		const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0, const FilesysCreateAttributes* creation = nullptr);
 	// Authorize execution and retain the file; the ELF loader parses and installs the authorized image.
 	static int OpenExecutable(const char* pathname, vfs_file** out_file,
-		const ProcessCredentials& credentials, vfs_dentry* base = nullptr, uint64 cwd_identity = 0);
+		const ProcessCredentials& credentials, vfs_dentry* base = nullptr, uint64 cwd_identity = 0, ProcessCredentials* next_credentials = nullptr, uint64* content_version = nullptr);
 	// POSIX mmap() requires readable files and writable access for shared writes (https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html).
 	static int GetMappingPermissions(vfs_file* file, int open_mode, bool shared, stduint& allowed);
 	static int Read(vfs_file* file, void* buf, stduint count);
 	// request_locked is reserved for Fileman's multi-chunk writes holding file_write_request_lock.
-	static int Write(vfs_file* file, const void* buf, stduint count, bool request_locked = false);
-	static bool Truncate(vfs_file* file, stduint size);
+	static int Write(vfs_file* file, const void* buf, stduint count, bool request_locked = false, const ProcessCredentials* credentials = nullptr);
+	static bool Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials = nullptr);
+	static int ClearSetIdForWrite(vfs_inode* inode);
+	static bool PrepareCredentialChange(ProcessBlock& process);
 	#ifdef _FILESYS_DATETIME
 	static bool GetInfo(vfs_file* file, FilesysFileInfo& info);
 	#endif

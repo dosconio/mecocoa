@@ -379,16 +379,16 @@ namespace uni {
 	static bool MayAccess(const vfs_inode& inode, const ProcessCredentials* credentials,
 		stduint access) {
 		// UID 0 and trusted kernel callers bypass mode bits. Callers enforce read-only mounts separately.
-		if (!credentials || credentials->uid == 0) return true;
-		const unsigned shift = credentials->uid == inode.i_uid ? 6 :
+		if (!credentials || credentials->efct.uid == 0) return true;
+		const unsigned shift = credentials->efct.uid == inode.i_uid ? 6 :
 			Userman::HasGroup(*credentials, inode.i_gid) ? 3 : 0;
 		return ((inode.i_mode >> shift) & access) == access;
 	}
 
 	// POSIX unlink/rename: with vfs_lock held, sticky removal requires root or ownership of the directory or entry.
 	static bool MayRemoveStickyEntry(const vfs_inode& parent, const vfs_inode& entry, const ProcessCredentials* credentials) {
-		if (!credentials || credentials->uid == 0 || !(parent.i_mode & 01000)) return true;
-		return credentials->uid == parent.i_uid || credentials->uid == entry.i_uid;
+		if (!credentials || credentials->efct.uid == 0 || !(parent.i_mode & 01000)) return true;
+		return credentials->efct.uid == parent.i_uid || credentials->efct.uid == entry.i_uid;
 	}
 
 	// Caller holds vfs_lock.
@@ -471,7 +471,7 @@ namespace uni {
 	}
 
 	// Caller holds vfs_lock.
-	static bool TruncateInode(vfs_inode* inode, stduint size) {
+	static bool TruncateInode(vfs_inode* inode, stduint size, const ProcessCredentials* credentials = nullptr) {
 		if (!inode || (inode->i_mode & I_TYPE_MASK) != I_REGULAR) return false;
 		#if CONFIG_ENABLE_MMU
 		if (ExecutableFilePinned(inode)) return false;
@@ -482,7 +482,9 @@ namespace uni {
 		if (!PrepareSharedFileTruncate(inode)) return false;
 		const stduint old_size = inode->i_size;
 		#endif
-		if (fs->getFaultState() != FilesysFaultState::Healthy || !fs->truncate(inode->internal_handler, size)) return false;
+		if (fs->getFaultState() != FilesysFaultState::Healthy) return false;
+		if (credentials && credentials->efct.uid && Filesys::ClearSetIdForWrite(inode) < 0) return false;
+		if (!fs->truncate(inode->internal_handler, size)) return false;
 		inode->i_size = size;
 		UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		#if CONFIG_ENABLE_MMU
@@ -1126,6 +1128,8 @@ void Filesys::Initialize() {
 	root_sb->mount_state = MakeMountState(&global_rootfs_driver,
 		VFSMountOwnership::Borrowed);
 	KASSERT(root_sb->mount_state);
+	root_sb->permissions.no_set_id = false;
+	root_sb->mount_state->no_set_id = false;
 	root_sb->fs = &global_rootfs_driver;
 	root_sb->s_root = vfs_root;
 	root_sb->type = nullptr;
@@ -1718,9 +1722,9 @@ int Filesys::Symlink(const char* target, const char* path, vfs_dentry* cwd,
 	auto entry = uni::UniquePtr<vfs_dentry>(alloc_dentry(nullptr, name));
 	if (!entry) return -ENOMEM;
 	FilesysCreateAttributes attributes;
-	attributes.uid = credentials ? credentials->uid : sb->permissions.uid;
+	attributes.uid = credentials ? credentials->efct.uid : sb->permissions.uid;
 	attributes.gid = parent->d_inode->i_mode & 02000 ? parent->d_inode->i_gid :
-		credentials ? credentials->gid : sb->permissions.gid;
+		credentials ? credentials->efct.gid : sb->permissions.gid;
 	attributes.mode = 0777;
 	FilesysCreateParameter parameter;
 	parameter.handler = parent->d_inode->handle_owner;
@@ -1910,13 +1914,13 @@ static int SetPermissionsUnlocked(const SharedPtr<vfs_inode>& inode, const Proce
 	if (!inode) return -EBADF;
 	if (mode_change && (request.mode & ~stduint(07777))) return -EINVAL;
 	if (!mode_change && (request.uid < -1 || request.gid < -1 ||
-		(request.uid != -1 && uint64(request.uid) > 0x7FFFFFFFu) ||
-		(request.gid != -1 && uint64(request.gid) > 0x7FFFFFFFu))) return -EINVAL;
+		(request.uid != -1 && uint64(request.uid) > UID_MAX) ||
+		(request.gid != -1 && uint64(request.gid) > GID_MAX))) return -EINVAL;
 	const int status = RefreshPermissionsUnlocked(*inode);
 	if (status < 0) return status;
 	if (inode->mount_state && inode->mount_state->read_only) return -EROFS;
-	if (credentials.uid != 0 && credentials.uid != inode->i_uid) return -EPERM;
-	if (!mode_change && credentials.uid != 0 &&
+	if (credentials.efct.uid != 0 && credentials.efct.uid != inode->i_uid) return -EPERM;
+	if (!mode_change && credentials.efct.uid != 0 &&
 		((request.uid != -1 && uint32(request.uid) != inode->i_uid) ||
 		(request.gid != -1 && uint32(request.gid) != inode->i_gid && !Userman::HasGroup(credentials, uint32(request.gid))))) return -EPERM;
 	if (!mode_change && request.uid == -1 && request.gid == -1) return 0;
@@ -1927,19 +1931,22 @@ static int SetPermissionsUnlocked(const SharedPtr<vfs_inode>& inode, const Proce
 	if (mode_change) {
 		update.fields.mode = true;
 		update.mode = request.mode;
-		if (credentials.uid != 0 && !Userman::HasGroup(credentials, inode->i_gid)) update.mode &= ~stduint(02000);
+		if (credentials.efct.uid != 0 && !Userman::HasGroup(credentials, inode->i_gid)) update.mode &= ~stduint(02000);
 	}
 	else {
 		update.fields.uid = request.uid != -1;
 		update.fields.gid = request.gid != -1;
 		update.uid = uint32(request.uid);
 		update.gid = uint32(request.gid);
-		// Ownership changes remove set-ID bits before any future set-ID execution support is enabled.
+		// Ownership changes remove set-ID bits.
 		if (inode->i_mode & 06000) {
 			update.fields.mode = true;
 			update.mode_mask = 06000;
 		}
 	}
+	#if CONFIG_ENABLE_MMU
+	if (update.fields.mode && (update.mode & 06000) && !PrepareSharedFileTruncate(inode.get())) return -EIO;
+	#endif
 	const auto applied = update;
 	if (!fs->permit(inode->internal_handler, update, true)) return PermissionError(update.status);
 	if (applied.fields.uid) inode->i_uid = applied.uid;
@@ -1949,8 +1956,23 @@ static int SetPermissionsUnlocked(const SharedPtr<vfs_inode>& inode, const Proce
 	return 0;
 }
 
+// Caller holds vfs_lock; shared-page callers also hold shared_file_copy_lock.
+int Filesys::ClearSetIdForWrite(vfs_inode* inode) {
+	if (!inode || (inode->i_mode & I_TYPE_MASK) != I_REGULAR || !(inode->i_mode & 06000)) return 0;
+	auto* fs = GetInodeFilesystem(inode);
+	if (!fs || !inode->internal_handler) return -EIO;
+	FilesysPermissionResult update;
+	update.fields.mode = true;
+	update.mode_mask = 06000;
+	if (!fs->permit(inode->internal_handler, update, true)) return PermissionError(update.status);
+	inode->i_mode &= ~stduint(06000);
+	UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_CHANGED);
+	return 0;
+}
+
 int Filesys::SetPermissionsPath(const char* path, const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, const file_permission_request_t& request, bool mode_change) {
 	if (!path || !*path) return -ENOENT;
+	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
 	if (*path != '/' && !IsLinkedWorkingDirectory(cwd, cwd_identity)) return -ESTALE;
 	vfs_dentry* entry = nullptr;
@@ -1959,6 +1981,7 @@ int Filesys::SetPermissionsPath(const char* path, const ProcessCredentials& cred
 }
 
 int Filesys::SetPermissionsInode(const SharedPtr<vfs_inode>& inode, const ProcessCredentials& credentials, const file_permission_request_t& request, bool mode_change) {
+	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
 	return SetPermissionsUnlocked(inode, credentials, request, mode_change);
 }
@@ -2082,6 +2105,7 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	sb->permissions = permissions;
 	mount_state->read_only = permissions.read_only;
 	mount_state->no_execute = permissions.no_execute;
+	mount_state->no_set_id = permissions.no_set_id;
 	// Create new root dentry for this mount
 	vfs_dentry* s_root = alloc_dentry(nullptr, target->d_name);
 	if (!s_root) { delete sb; return false; }
@@ -2360,7 +2384,8 @@ void Filesys::Tree(uni::OstreamTrait& os, bool mount_expand) {
 
 // Hold vfs_lock until the authorized inode is retained, so later loading uses the same file.
 int Filesys::OpenExecutable(const char* pathname, vfs_file** out_file,
-	const ProcessCredentials& credentials, vfs_dentry* base, uint64 cwd_identity) {
+	const ProcessCredentials& credentials, vfs_dentry* base, uint64 cwd_identity,
+	ProcessCredentials* next_credentials, uint64* content_version) {
 	if (!out_file) return -EINVAL;
 	*out_file = nullptr;
 	MutexLocal guard(&vfs_lock);
@@ -2379,6 +2404,21 @@ int Filesys::OpenExecutable(const char* pathname, vfs_file** out_file,
 	if (!file) return -ENOMEM;
 	file->f_inode = entry->d_inode;
 	file->f_mode = O_RDONLY;
+	if (next_credentials) {
+		*next_credentials = credentials;
+		if (entry->d_inode->mount_state && !entry->d_inode->mount_state->no_set_id) {
+			if (entry->d_inode->i_mode & 04000) {
+				if (entry->d_inode->i_uid > UID_MAX) { delete file; return -EOVERFLOW; }
+				next_credentials->efct.uid = entry->d_inode->i_uid;
+			}
+			if (entry->d_inode->i_mode & 02000) {
+				if (entry->d_inode->i_gid > GID_MAX) { delete file; return -EOVERFLOW; }
+				next_credentials->efct.gid = entry->d_inode->i_gid;
+			}
+		}
+		next_credentials->save = next_credentials->efct;
+	}
+	if (content_version) *content_version = entry->d_inode->content_version;
 	*out_file = file;
 	return 0;
 }
@@ -2442,7 +2482,7 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		if (!MayAccess(inode, credentials, access)) return -EACCES;
 		// O_TRUNC only applies to regular files, never device nodes or FIFOs.
 		if ((flags & O_TRUNC) && (access & AccessWrite) && type == I_REGULAR &&
-			!TruncateInode(&inode, 0)) return -EIO;
+			!TruncateInode(&inode, 0, credentials)) return -EIO;
 		file->f_inode = dentry->d_inode;
 	}
 	else {
@@ -2466,8 +2506,8 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		auto inode = alloc_inode(sb);
 		// Parent permissions authorize creation; the new mode applies to later opens, not the initial fd.
 		FilesysCreateAttributes attributes;
-		attributes.uid = credentials ? credentials->uid : sb->permissions.uid;
-		attributes.gid = credentials ? credentials->gid : sb->permissions.gid;
+		attributes.uid = credentials ? credentials->efct.uid : sb->permissions.uid;
+		attributes.gid = credentials ? credentials->efct.gid : sb->permissions.gid;
 		attributes.mode = creation ? creation->mode & 0777 : InodeMode(*sb, type) & 0777;
 		if (parent->d_inode->i_mode & 02000) {
 			attributes.gid = parent->d_inode->i_gid;
@@ -2551,7 +2591,7 @@ int Filesys::Read(vfs_file* file, void* buf, stduint count) {
 	return bytes;
 }
 
-int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_locked) {
+int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_locked, const ProcessCredentials* credentials) {
 	if (!file || !file->f_inode) return -1;
 	if ((file->f_inode->i_mode & I_TYPE_MASK) == I_NAMED_PIPE) {
 		return Filesys::WritePipe(file, buf, count);
@@ -2578,6 +2618,11 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 			if (bytes > 0) file->f_pos += stduint(bytes);
 			return bytes;
 		}
+	}
+
+	if (regular && count && credentials && credentials->efct.uid) {
+		const int cleared = ClearSetIdForWrite(file->f_inode.get());
+		if (cleared < 0) return cleared;
 	}
 
 	if (regular && (file->f_mode & O_APPEND)) file->f_pos = file->f_inode->i_size;
@@ -2650,14 +2695,14 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	return bytes;
 }
 
-bool Filesys::Truncate(vfs_file* file, stduint size) {
+bool Filesys::Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials) {
 	if (!file || !file->f_inode) return false;
 	OptionalWriteRequestLock request_guard(true);
 	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
 	int mode = file->f_mode & O_ACCMODE;
 	if (mode != O_WRONLY && mode != O_RDWR) return false;
-	return TruncateInode(file->f_inode.get(), size);
+	return TruncateInode(file->f_inode.get(), size, credentials);
 }
 
 #ifdef _FILESYS_DATETIME

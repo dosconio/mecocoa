@@ -146,13 +146,13 @@ namespace {
 	}
 }
 
-const AudioCodecDriver AudioCodecES8388{
+const AudioI2cCodecProbe AudioCodecES8388{
 	"es8388",
 	"saiback-es8388",
 	ProbeInitializeES8388,
 };
 #else
-const AudioCodecDriver AudioCodecES8388{
+const AudioI2cCodecProbe AudioCodecES8388{
 	"es8388",
 	"saiback-es8388",
 	nullptr,

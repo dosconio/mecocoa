@@ -33,6 +33,7 @@ cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) \
 cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 
 accm_lango_end_cpp := \
+	$(wildcard $(ulibpath)/cpp/MCU/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/Lango/*end/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/Lango/*end/**/*.cpp) \
 	$(wildcard $(ulibpath)/cpp/Lango/*end/**/**/*.cpp)

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <errno.h>
 
 #define printf(...)
 
@@ -44,6 +45,58 @@ namespace {
 		// The process VMA owns a successful image after this call.
 		void Release() { address = nullptr; length = 0; }
 	};
+
+	// Addresses and lengths must fit one loaded segment with the required permissions.
+	bool ImageRange(const ELF_PHT_t* headers, unsigned int count,
+		unsigned int bias, unsigned int address, unsigned int length,
+		unsigned int flags = PF_R) {
+		if (length > ~0u - address) return false;
+		for (unsigned int i = 0; i < count; i++) {
+			const auto& ph = headers[i];
+			if (ph.p_type != PT_LOAD || (ph.p_flags & flags) != flags ||
+				ph.p_vaddr > ~0u - bias) continue;
+			const unsigned int begin = bias + ph.p_vaddr;
+			if (address >= begin && address - begin <= ph.p_memsz &&
+				length <= ph.p_memsz - (address - begin)) return true;
+		}
+		return false;
+	}
+
+	const char* ImageString(unsigned int table, unsigned int size, unsigned int index) {
+		if (index >= size) return nullptr;
+		const char* text = (const char*)(table + index);
+		for (unsigned int i = 0; i < size - index; i++)
+			if (!text[i]) return text;
+		return nullptr;
+	}
+
+	const Elf32_Sym* ImageSymbol(const ELF_PHT_t* headers, unsigned int count,
+		unsigned int bias, unsigned int table, unsigned int index) {
+		if (index > (~0u - table) / sizeof(Elf32_Sym)) return nullptr;
+		const unsigned int address = table + index * sizeof(Elf32_Sym);
+		return ImageRange(headers, count, bias, address, sizeof(Elf32_Sym)) ?
+			(const Elf32_Sym*)address : nullptr;
+	}
+
+	bool ImageDynamic(const ELF_PHT_t* headers, unsigned int count,
+		unsigned int bias, Elf32_Dyn*& table, unsigned int& entries) {
+		table = nullptr;
+		entries = 0;
+		for (unsigned int i = 0; i < count; i++) {
+			const auto& ph = headers[i];
+			if (ph.p_type != PT_DYNAMIC) continue;
+			if (table || ph.p_vaddr > ~0u - bias || !ph.p_filesz ||
+				ph.p_filesz % sizeof(Elf32_Dyn) ||
+				!ImageRange(headers, count, bias, bias + ph.p_vaddr, ph.p_filesz)) return false;
+			table = (Elf32_Dyn*)(bias + ph.p_vaddr);
+			bool terminated = false;
+			for (unsigned int j = 0; j < ph.p_filesz / sizeof(Elf32_Dyn); j++) {
+				if (table[j].d_tag == DT_NULL) { entries = j; terminated = true; break; }
+			}
+			if (!terminated) return false;
+		}
+		return table != nullptr;
+	}
 
 	bool ReadLibraryBytes(int fd, unsigned int offset, void* target,
 		unsigned int length, unsigned int file_size) {
@@ -397,6 +450,8 @@ int main(int argc, char* argv[], char* envp[]) {
 	unsigned int at_phent = 0;
 	unsigned int at_phnum = 0;
 	unsigned int at_entry = 0;
+	unsigned int at_uid = ~0u, at_euid = ~0u, at_gid = ~0u, at_egid = ~0u;
+	unsigned int at_secure = 0;
 	
 	while (*auxv != AT_NULL) {
 		unsigned int type = *auxv++;
@@ -405,23 +460,35 @@ int main(int argc, char* argv[], char* envp[]) {
 		if (type == AT_PHENT) at_phent = val;
 		if (type == AT_PHNUM) at_phnum = val;
 		if (type == AT_ENTRY) at_entry = val;
+		if (type == AT_UID) at_uid = val;
+		if (type == AT_EUID) at_euid = val;
+		if (type == AT_GID) at_gid = val;
+		if (type == AT_EGID) at_egid = val;
+		if (type == AT_SECURE) at_secure = val;
 	}
 	
 	printf("[LD-MCCA] Extracted AT_PHDR: 0x%08x (ENT:%d, NUM:%d)\n", at_phdr, at_phent, at_phnum);
 	printf("[LD-MCCA] Extracted AT_ENTRY: 0x%08x\n", at_entry);
 	
-	// Parse Program Headers to find PT_DYNAMIC
-	unsigned int dynamic_addr = 0;
-	for (unsigned int i = 0; i < at_phnum; i++) {
-		ELF_PHT_t* ph = (ELF_PHT_t*)(at_phdr + i * at_phent);
-		
-		if (ph->p_type == PT_DYNAMIC) {
-			dynamic_addr = ph->p_vaddr;
-			printf("[LD-MCCA] Found PT_DYNAMIC at 0x%08x\n", dynamic_addr);
-			break;
-		}
+	if (at_uid != (unsigned int)getuid() || at_euid != (unsigned int)geteuid() ||
+		at_gid != (unsigned int)getgid() || at_egid != (unsigned int)getegid() ||
+		((at_uid != at_euid || at_gid != at_egid) && !at_secure)) {
+		plogerro("[LD-MCCA] inconsistent execution credentials");
+		return 1;
 	}
-	
+	if (!at_phdr || !at_phnum || at_phent != sizeof(ELF_PHT_t) ||
+		at_phnum > ~0u / sizeof(ELF_PHT_t)) return 1;
+	const auto* main_headers = (const ELF_PHT_t*)at_phdr;
+	const unsigned int main_bias = 0;
+	if (!ImageRange(main_headers, at_phnum, main_bias, at_phdr,
+		at_phnum * sizeof(ELF_PHT_t)) ||
+		!ImageRange(main_headers, at_phnum, main_bias, at_entry, 1, PF_X)) return 1;
+	Elf32_Dyn* main_dynamic = nullptr;
+	unsigned int main_dynamic_count = 0;
+	if (!ImageDynamic(main_headers, at_phnum, main_bias, main_dynamic,
+		main_dynamic_count)) return 1;
+	const unsigned int dynamic_addr = (unsigned int)main_dynamic;
+
 	// Parse the .dynamic section
 	unsigned int dt_strtab = 0;
 	unsigned int dt_symtab = 0;
@@ -429,17 +496,26 @@ int main(int argc, char* argv[], char* envp[]) {
 	unsigned int dt_pltrelsz = 0;
 	unsigned int dt_rel = 0;
 	unsigned int dt_relsz = 0;
+	unsigned int dt_strsz = 0;
+	unsigned int dt_hash = 0, dt_symcount = ~0u;
+	unsigned int dt_syment = sizeof(Elf32_Sym);
+	unsigned int dt_relent = sizeof(Elf32_Rel), dt_pltrel = DT_REL;
 	
 	if (dynamic_addr) {
 		Elf32_Dyn* dyn = (Elf32_Dyn*)dynamic_addr;
-		while (dyn->d_tag != DT_NULL) {
+		for (unsigned int entry = 0; entry < main_dynamic_count; entry++, dyn++) {
 			if (dyn->d_tag == DT_STRTAB) dt_strtab = dyn->d_un.d_ptr;
 			else if (dyn->d_tag == DT_SYMTAB) dt_symtab = dyn->d_un.d_ptr;
 			else if (dyn->d_tag == DT_JMPREL) dt_jmprel = dyn->d_un.d_ptr;
 			else if (dyn->d_tag == DT_PLTRELSZ) dt_pltrelsz = dyn->d_un.d_val;
 			else if (dyn->d_tag == DT_REL) dt_rel = dyn->d_un.d_ptr;
 			else if (dyn->d_tag == DT_RELSZ) dt_relsz = dyn->d_un.d_val;
-			dyn++;
+			else if (dyn->d_tag == DT_STRSZ) dt_strsz = dyn->d_un.d_val;
+			else if (dyn->d_tag == DT_HASH) dt_hash = dyn->d_un.d_ptr;
+			else if (dyn->d_tag == DT_SYMENT) dt_syment = dyn->d_un.d_val;
+			else if (dyn->d_tag == DT_RELENT) dt_relent = dyn->d_un.d_val;
+			else if (dyn->d_tag == DT_PLTREL) dt_pltrel = dyn->d_un.d_val;
+			else if (dyn->d_tag == DT_RELA || dyn->d_tag == DT_RELASZ || dyn->d_tag == DT_TEXTREL) return 1;
 		}
 		
 		printf("[LD-MCCA] DT_STRTAB: 0x%08x\n", dt_strtab);
@@ -447,24 +523,23 @@ int main(int argc, char* argv[], char* envp[]) {
 		printf("[LD-MCCA] DT_JMPREL: 0x%08x (Size: %d bytes)\n", dt_jmprel, dt_pltrelsz);
 		printf("[LD-MCCA] DT_REL: 0x%08x (Size: %d bytes)\n", dt_rel, dt_relsz);
 		
-		// The image is normally mapped at its link addresses, so the bias is zero unless the auxv says otherwise
-		unsigned int main_bias = 0;
-		bool phdr_mapped = false;
-		for (unsigned int i = 0; at_phdr && i < at_phnum; i++) {
-			ELF_PHT_t* ph = (ELF_PHT_t*)(at_phdr + i * at_phent);
-			if (ph->p_type == PT_LOAD && at_phdr >= ph->p_vaddr && at_phdr < ph->p_vaddr + ph->p_memsz) {
-				phdr_mapped = true;
-				break;
-			}
+		if (dt_syment != sizeof(Elf32_Sym) || dt_relent != sizeof(Elf32_Rel) ||
+			dt_pltrel != DT_REL || !dt_strsz ||
+			!ImageRange(main_headers, at_phnum, main_bias, dt_strtab, dt_strsz) ||
+			!ImageRange(main_headers, at_phnum, main_bias, dt_symtab, sizeof(Elf32_Sym))) return 1;
+
+		if (dt_hash) {
+			if (!ImageRange(main_headers, at_phnum, main_bias, dt_hash, 2 * sizeof(unsigned int))) return 1;
+			dt_symcount = ((const unsigned int*)dt_hash)[1];
+			if (!dt_symcount || dt_symcount > ~0u / sizeof(Elf32_Sym) ||
+				!ImageRange(main_headers, at_phnum, main_bias, dt_symtab, dt_symcount * sizeof(Elf32_Sym))) return 1;
 		}
-		if (at_phdr && !phdr_mapped) {
-			printf("[LD-MCCA] Warning: AT_PHDR is outside every PT_LOAD, relocation addresses may be wrong\n");
-		}
-		
+
 		dyn = (Elf32_Dyn*)dynamic_addr;
-		while (dyn->d_tag != DT_NULL) {
+		for (unsigned int entry = 0; entry < main_dynamic_count; entry++, dyn++) {
 			if (dyn->d_tag == DT_NEEDED) {
-				const char* lib_name = (const char*)(dt_strtab + dyn->d_un.d_val);
+				const char* lib_name = ImageString(dt_strtab, dt_strsz, dyn->d_un.d_val);
+				if (!lib_name || !*lib_name) return 1;
 				printf("[LD-MCCA] Raw NEEDED library path from ELF: %s\n", lib_name);
 				
 				// The linker might have embedded the full host path (e.g., accmlib/sysroot/...)
@@ -476,24 +551,43 @@ int main(int argc, char* argv[], char* envp[]) {
 					base_name = lib_name;
 				}
 				
+				if (!*base_name) return 1;
 				printf("[LD-MCCA] Truncated to base name: %s\n", base_name);
 				
 				// Try to open it from the system library path
 				char target_path[256];
-				// Prefer the virtual root injected by the kernel, the probes below stay as fallback
+				// VRPATH remains caller-controlled, including during set-ID execution.
 				const char* vroot = getenv("VRPATH");
-				if (vroot && *vroot) sprintf(target_path, "%s/lib/%s", vroot, base_name);
-				else sprintf(target_path, "/mnt/ide2.0/%s/lib/%s", runtime_arch_dir, base_name);
+				// Measure before formatting; outsfmtbufn returns the number of bytes actually written.
+				int path_length = vroot && *vroot ?
+					lensfmt("%s/lib/%s", vroot, base_name) :
+					lensfmt("/mnt/ide2.0/%s/lib/%s", runtime_arch_dir, base_name);
+				if (path_length < 0 || (unsigned int)path_length >= sizeof(target_path)) {
+					plogerro("[LD-MCCA] library path is too long");
+					return ENAMETOOLONG;
+				}
+				if (vroot && *vroot) snprintf(target_path, sizeof(target_path), "%s/lib/%s", vroot, base_name);
+				else snprintf(target_path, sizeof(target_path), "/mnt/ide2.0/%s/lib/%s", runtime_arch_dir, base_name);
 				
 				int lib_fd = open(target_path, O_RDONLY);
 				if (lib_fd < 0) {
 					// Fallback to /lib/
-					sprintf(target_path, "/mnt/ahci1.0/%s/lib/%s", runtime_arch_dir, base_name);
+					path_length = lensfmt("/mnt/ahci1.0/%s/lib/%s", runtime_arch_dir, base_name);
+					if (path_length < 0 || (unsigned int)path_length >= sizeof(target_path)) {
+						plogerro("[LD-MCCA] library path is too long");
+						return ENAMETOOLONG;
+					}
+					snprintf(target_path, sizeof(target_path), "/mnt/ahci1.0/%s/lib/%s", runtime_arch_dir, base_name);
 					lib_fd = open(target_path, O_RDONLY);
 				}
 				if (lib_fd < 0) {
 					// Fallback to /lib/
-					sprintf(target_path, "/lib/%s", base_name);
+					path_length = lensfmt("/lib/%s", base_name);
+					if (path_length < 0 || (unsigned int)path_length >= sizeof(target_path)) {
+						plogerro("[LD-MCCA] library path is too long");
+						return ENAMETOOLONG;
+					}
+					snprintf(target_path, sizeof(target_path), "/lib/%s", base_name);
 					lib_fd = open(target_path, O_RDONLY);
 				}
 				
@@ -629,29 +723,49 @@ int main(int argc, char* argv[], char* envp[]) {
 						unsigned int libc_relsz = 0;
 						unsigned int libc_jmprel = 0;
 						unsigned int libc_pltrelsz = 0;
+						unsigned int libc_strsz = 0;
+						unsigned int libc_syment = sizeof(Elf32_Sym);
 						
-						for (int k = 0; k < lib_header.e_phnum; k++) {
-							if (ph_table[k].p_type == PT_DYNAMIC) {
-								Elf32_Dyn* libc_dyn = (Elf32_Dyn*)(lib_base + ph_table[k].p_vaddr);
-								while (libc_dyn->d_tag != DT_NULL) {
-									if (libc_dyn->d_tag == DT_STRTAB) libc_strtab = (unsigned int)lib_base + libc_dyn->d_un.d_ptr;
-									if (libc_dyn->d_tag == DT_SYMTAB) libc_symtab = (unsigned int)lib_base + libc_dyn->d_un.d_ptr;
-									if (libc_dyn->d_tag == DT_REL) libc_rel = (unsigned int)lib_base + libc_dyn->d_un.d_ptr;
-									if (libc_dyn->d_tag == DT_RELSZ) libc_relsz = libc_dyn->d_un.d_val;
-									if (libc_dyn->d_tag == DT_JMPREL) libc_jmprel = (unsigned int)lib_base + libc_dyn->d_un.d_ptr;
-									if (libc_dyn->d_tag == DT_PLTRELSZ) libc_pltrelsz = libc_dyn->d_un.d_val;
-									libc_dyn++;
-								}
-								break;
-							}
+						Elf32_Dyn* libc_dynamic = nullptr;
+						unsigned int libc_dynamic_count = 0;
+						if (!ImageDynamic(ph_table, lib_header.e_phnum, (unsigned int)lib_base,
+							libc_dynamic, libc_dynamic_count)) {
+							delete[] ph_table; delete[] sh_table; return 1;
 						}
-						
+						for (unsigned int k = 0; k < libc_dynamic_count; k++) {
+							const auto& item = libc_dynamic[k];
+							const unsigned int value = item.d_un.d_ptr;
+							if ((item.d_tag == DT_STRTAB || item.d_tag == DT_SYMTAB ||
+								item.d_tag == DT_REL || item.d_tag == DT_JMPREL) &&
+								value > ~0u - (unsigned int)lib_base) {
+								delete[] ph_table; delete[] sh_table; return 1;
+							}
+							if (item.d_tag == DT_STRTAB) libc_strtab = (unsigned int)lib_base + value;
+							if (item.d_tag == DT_SYMTAB) libc_symtab = (unsigned int)lib_base + value;
+							if (item.d_tag == DT_REL) libc_rel = (unsigned int)lib_base + value;
+							if (item.d_tag == DT_RELSZ) libc_relsz = value;
+							if (item.d_tag == DT_JMPREL) libc_jmprel = (unsigned int)lib_base + value;
+							if (item.d_tag == DT_PLTRELSZ) libc_pltrelsz = value;
+							if (item.d_tag == DT_STRSZ) libc_strsz = value;
+							if (item.d_tag == DT_SYMENT) libc_syment = value;
+						}
+						if (libc_syment != sizeof(Elf32_Sym) || !libc_strsz ||
+							libc_sym_count > ~0u / sizeof(Elf32_Sym) ||
+							!ImageRange(ph_table, lib_header.e_phnum, (unsigned int)lib_base,
+								libc_strtab, libc_strsz) ||
+							!ImageRange(ph_table, lib_header.e_phnum, (unsigned int)lib_base,
+								libc_symtab, libc_sym_count * sizeof(Elf32_Sym))) {
+							delete[] ph_table; delete[] sh_table; return 1;
+						}
+
 						printf("[LD-MCCA] libc SYMTAB: 0x%08x, STRTAB: 0x%08x\n", libc_symtab, libc_strtab);
 						
 						// Apply only relocations that the validated library plan accepted.
 						auto process_relocs = [&](unsigned int rel_addr, unsigned int rel_sz) -> bool {
 							if (!rel_sz) return true;
-							if (!rel_addr || rel_sz % sizeof(Elf32_Rel)) return false;
+							if (!rel_addr || rel_sz % sizeof(Elf32_Rel) ||
+								!ImageRange(ph_table, lib_header.e_phnum, (unsigned int)lib_base,
+									rel_addr, rel_sz)) return false;
 							int rel_count = rel_sz / sizeof(Elf32_Rel);
 							Elf32_Rel* rel_table = (Elf32_Rel*)rel_addr;
 							int processed = 0;
@@ -670,6 +784,10 @@ int main(int argc, char* argv[], char* envp[]) {
 									target_page.kind == LibraryPageKind::Hole ||
 									(rel_table[i].r_offset & (LibraryPageSize - 1)) >
 										LibraryPageSize - sizeof(unsigned int)) return false;
+								if (rel_table[i].r_offset > ~0u - (unsigned int)lib_base ||
+									!ImageRange(ph_table, lib_header.e_phnum, (unsigned int)lib_base,
+										(unsigned int)lib_base + rel_table[i].r_offset,
+										sizeof(unsigned int), PF_R | PF_W)) return false;
 								unsigned int* ptr = (unsigned int*)((unsigned int)lib_base + rel_table[i].r_offset);
 								
 								if (rtype == R_386_RELATIVE) { // 8
@@ -680,6 +798,7 @@ int main(int argc, char* argv[], char* envp[]) {
 									unsigned int resolved_addr = 0;
 									
 									if (libc_syms[sym_idx].st_shndx != SHN_UNDEF) {
+										if (libc_syms[sym_idx].st_value > ~0u - (unsigned int)lib_base) return false;
 										resolved_addr = (unsigned int)lib_base + libc_syms[sym_idx].st_value;
 									}
 									
@@ -710,13 +829,16 @@ int main(int argc, char* argv[], char* envp[]) {
 						
 						// Resolve one imported name against libc's dynamic symbol table
 						Elf32_Sym* libc_syms = (Elf32_Sym*)libc_symtab;
-						auto resolve_name = [&](const char* sym_name) -> unsigned int {
+						auto resolve_name = [&](const char* sym_name, unsigned int& symbol_size) -> unsigned int {
 							if (!sym_name || !libc_syms || !libc_strtab) return 0;
 							for (unsigned int s = 1; s < libc_sym_count; s++) {
 								if (libc_syms[s].st_name == 0) continue; // Skip unnamed
-								const char* l_name = (const char*)(libc_strtab + libc_syms[s].st_name);
+								const char* l_name = ImageString(libc_strtab, libc_strsz, libc_syms[s].st_name);
+								if (!l_name) return 0;
 								if (libc_syms[s].st_shndx != SHN_UNDEF &&
 									strcmp(sym_name, l_name) == 0) {
+									if (libc_syms[s].st_value > ~0u - (unsigned int)lib_base) return 0;
+									symbol_size = libc_syms[s].st_size;
 									return (unsigned int)lib_base + libc_syms[s].st_value;
 								}
 							}
@@ -726,31 +848,41 @@ int main(int argc, char* argv[], char* envp[]) {
 						// .rel.dyn and .rel.plt of the main executable both land here
 						auto apply_main_relocs = [&](unsigned int rel_addr, unsigned int rel_sz, const char* what) -> bool {
 							if (!rel_sz) return true;
-							if (!rel_addr || rel_sz % sizeof(Elf32_Rel)) return false;
+							if (!rel_addr || rel_sz % sizeof(Elf32_Rel) ||
+								!ImageRange(main_headers, at_phnum, main_bias, rel_addr, rel_sz)) return false;
 							Elf32_Rel* rel_table = (Elf32_Rel*)rel_addr;
-							Elf32_Sym* main_symtab = (Elf32_Sym*)dt_symtab;
-							const char* main_strtab = (const char*)dt_strtab;
 							int rel_count = rel_sz / sizeof(Elf32_Rel);
 							int applied = 0, failed = 0;
 							printf("[LD-MCCA] Processing %d %s relocations...\n", rel_count, what);
 							for (int i = 0; i < rel_count; i++) {
 								int rtype = ELF32_R_TYPE(rel_table[i].r_info);
-								int sym_idx = ELF32_R_SYM(rel_table[i].r_info);
+								const unsigned int sym_idx = ELF32_R_SYM(rel_table[i].r_info);
+								if (rel_table[i].r_offset > ~0u - main_bias ||
+									!ImageRange(main_headers, at_phnum, main_bias,
+										rel_table[i].r_offset + main_bias, sizeof(unsigned int), PF_R | PF_W)) return false;
 								unsigned int* field = (unsigned int*)(rel_table[i].r_offset + main_bias);
 								if (rtype == R_386_RELATIVE) {
 									*field += main_bias;
 									applied++;
 									continue;
 								}
-								const char* sym_name = (main_strtab && main_symtab) ? (main_strtab + main_symtab[sym_idx].st_name) : "";
-								unsigned int target = resolve_name(sym_name);
+								if (sym_idx >= dt_symcount) return false;
+								const auto* symbol = ImageSymbol(main_headers, at_phnum, main_bias, dt_symtab, sym_idx);
+								if (!symbol) return false;
+								const char* sym_name = ImageString(dt_strtab, dt_strsz, symbol->st_name);
+								if (!sym_name) return false;
+								unsigned int symbol_size = 0;
+								unsigned int target = resolve_name(sym_name, symbol_size);
 								if (!target) {
 									failed++;
 									plogerro("[LD-MCCA] symbol %s not found in libc", sym_name);
 									continue;
 								}
 								if (rtype == R_386_COPY) {
-									memcpy(field, (const void*)target, main_symtab[sym_idx].st_size);
+									if (symbol->st_size > symbol_size ||
+										!ImageRange(main_headers, at_phnum, main_bias, (unsigned int)field, symbol->st_size, PF_R | PF_W) ||
+										!ImageRange(ph_table, lib_header.e_phnum, (unsigned int)lib_base, target, symbol->st_size)) return false;
+									memcpy(field, (const void*)target, symbol->st_size);
 								} else if (rtype == R_386_PC32) {
 									*field = target + *field - (unsigned int)field;
 								} else if (rtype == R_386_32) {
@@ -789,7 +921,6 @@ int main(int argc, char* argv[], char* envp[]) {
 					return 1;
 				}
 			}
-			dyn++;
 		}
 	}
 	

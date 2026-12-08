@@ -33,6 +33,15 @@ bool Sysinfo::echo_applife_trace() {
 	}
 	return true;
 }
+bool Sysinfo::GetMemoryUsage(syscall_stat_memory_t& stat) {
+	stat.total = Memory::total_memsize;
+	mempool0.dump_available(stat.used);
+	stat.free = stat.total - stat.used;
+	return true;
+}
+bool Sysinfo::GetCoreTemperature(stduint core_id, stdsint& milli_celsius) {
+	return false; // TODO
+}
 
 void mecfetch() {
 	#if ((_MCCA & 0xFF00) == 0x8600)

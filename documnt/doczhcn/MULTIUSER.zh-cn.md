@@ -42,24 +42,26 @@ chown 的全数字参数按十进制 ID 解释，有效范围为 `0..2147483647`
 
 ## 内核接口与授权
 
-`ProcessCredentials` 定义在 `include/userman.hpp`，包含数字 UID/GID 和附加组只读快照，不依赖账户文件、Taskman 数据结构或认证实现。ProcessBlock 私有保存凭据和对应 Mutex，外部模块通过 Userman 读取快照、初始化、继承或修改身份。读取完成后释放凭据锁，再进入文件系统、映射或其他子系统。
+`ProcessCredentials` 定义在 `include/userman.hpp`，分别保存真实（real）、有效（efct）、保存（save）三组 UID/GID 和附加组只读快照，不依赖账户文件、Taskman 数据结构或认证实现。ProcessBlock 私有保存凭据和对应 Mutex，外部模块通过 Userman 读取快照、初始化、继承或修改身份。读取完成后释放凭据锁，再进入文件系统、映射或其他子系统。
 
 | 接口 | 行为 |
 | --- | --- |
 | `GetCredentials` | 返回同一次持锁期间取得的 UID/GID 和附加组快照 |
 | `InitializeCredentials` | 仅用于尚未发布的进程，初始化不再获取目标进程锁 |
 | `InheritCredentials` | 先读取父进程快照，再初始化尚未发布的子进程 |
-| `SetUserID` | root 可以设置合法数字 UID；普通用户只允许保持当前 UID |
-| `SetGroupID` | 根据当前 UID 判断权限；root 可以设置合法数字 GID，普通用户只允许保持当前 GID |
+| `SetUserID` / `SetGroupID` | 有效 UID 为 0 时修改对应的真实、有效、保存 ID；其他调用者只能将有效 ID 设为对应的真实或保存 ID |
+| `SetEffectiveUserID` / `SetEffectiveGroupID` | 只修改有效 ID；有效 UID 为 0 时可选择任意合法值，其他调用者只能选择对应的真实、有效或保存 ID |
 | `Login` | root 直接选择账户，其他调用者验证固定密码；成功后在同一把锁内提交目标 UID/GID 和完整账户组集合 |
 | `SetGroups` | root 为当前进程替换整个附加组列表；先分配、排序、去重，提交时再次检查 UID，失败保留原列表 |
 | `AccountGroups` | 查询目标账户的显式组成员关系，并加入指定基础 GID，返回排序去重的只读集合 |
 | `HasGroup` | 匹配主 GID 或附加组，不查询账户表 |
-| `MayControl` | 提供 root 或相同 UID 的进程操作身份规则；信号入口继续保留服务进程保护 |
+| `MayControl` | 有效 UID 为 0，或调用者真实/有效 UID 与目标真实/保存 UID 匹配时允许；信号入口继续保留服务进程保护 |
 
-GETI/SETI 保留现有 ABI，ID 有效范围仍为 `0..0x7FFFFFFF`。当前没有分别实现 real/effective/saved UID/GID，GETI 的有效身份查询与普通身份查询对应同一份凭据。单独 setuid 降权后不能直接 setuid 恢复 root；再次提升必须经过认证入口。setuid/setgid 与 chown 接受合法数字身份，不要求数字一定存在于账户表。
+GETI/SETI 保留现有 ABI；UID/GID 的上限分别由 `UID_MAX`、`GID_MAX` 定义，当前均为 `0x7FFFFFFF`。`getuid/getgid` 返回真实身份，`geteuid/getegid` 返回有效身份；`seteuid/setegid` 仅改变有效身份。文件访问、特权检查及新文件属主使用有效身份。setuid/setgid 与 chown 接受合法数字身份，不要求账户表中存在对应记录。
 
-fork 和 EXEC 继承凭据快照，EXET 保留当前进程身份；主 ELF 与解释器执行授权使用同一份加载凭据。已经开始的授权操作使用其取得的快照，后续操作重新取得身份。MANA 的关机和重启操作要求 UID 0。
+set-ID 程序可用 `seteuid(getuid())` 暂时放弃有效 root，再用 `seteuid(0)` 从保存 UID 恢复；真实 UID 保持不变。有效 root 调用 `setuid(非零 UID)` 会同时替换三组 UID，不能再通过保存 UID 恢复。永久降权时应先处理附加组和 GID，再修改 UID。
+
+fork 继承三组身份和附加组。EXEC/EXET 先用当前有效身份授权源文件，成功执行时按文件和挂载策略形成新有效身份，并将其复制到保存身份；真实身份和附加组不变。执行失败保留原凭据。普通 exec 同样刷新保存身份；UserLogin 则同时替换三组身份和账户附加组。已经开始的授权操作使用其取得的快照，后续操作重新取得身份。MANA 的关机和重启操作要求有效 UID 为 0。
 
 ## 用户库和 syscall
 
@@ -88,7 +90,7 @@ Login 的 key 为用户名指针，argument 改为密码字符串指针。成功
 | `initgroups(user, base)` | 动态取得完整账户组列表后调用 setgroups；包含 base，不能绕过 root 授权 |
 | `UserLogin` / `su` | 认证成功后同时替换 UID、主 GID 和目标账户组集合；不保留来源账户的附加组，umask 保留 |
 | `setuid` / `setgid` | 保留附加组；普通用户仍不能通过属于某个附加组直接 setgid 到该组 |
-| fork / EXEC / EXET | fork、EXEC 继承整个凭据快照，EXET 保留原进程身份和附加组 |
+| fork / EXEC / EXET | fork 继承整个凭据快照；成功执行保留真实身份和附加组，按执行策略更新有效及保存身份 |
 | `id` | groups 显示主 GID 与附加组的并集，主组不重复；未知 GID 保留数字 |
 
 USER 在现有子操作之后追加 GetGroups、SetGroups、AccountGroups、GroupByNameMembers、GroupByIDMembers，原 syscall 编号和原子操作顺序不变，枚举项不手写编号。GetGroups 的 key 为容量、argument 为 gid_t 数组；SetGroups 的 key 为条目数、argument 为输入数组。AccountGroups 的 key 为用户名，argument 指向 `syscall_group_list_t { data, size, base, count }`：size 按条目计、count 回写所需数量，容量不足返回 -ERANGE。gid_t 当前是本机有符号机器字，内部 GID 是 uint32，x86/x64 分别转换复制，不能把两种数组直接强转复用。
@@ -137,4 +139,4 @@ noMMU 的账户记录不会自动启动 `/md0/cot`。后续支持指定用户直
 
 ## 后续扩展
 
-账户文件读写、持久化密码、启动登录界面、账户工具自动创建家目录以及完整 real/effective/saved 身份模型尚待实现。未来可以由 Userman 工作线程处理账户文件更新和认证请求；凭据快照和文件权限检查继续在本地完成，不能让 VFS 授权依赖向 Userman 发起同步 IPC，也不能在持有凭据锁或 VFS 锁时等待该线程。
+账户文件读写、持久化密码、启动登录界面、账户工具自动创建家目录以及 setreuid/setregid/setresuid/setresgid 等身份接口尚待实现。未来可以由 Userman 工作线程处理账户文件更新和认证请求；凭据快照和文件权限检查继续在本地完成，不能让 VFS 授权依赖向 Userman 发起同步 IPC，也不能在持有凭据锁或 VFS 锁时等待该线程。

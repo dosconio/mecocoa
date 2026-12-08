@@ -3,6 +3,7 @@
 // ModuTitle: Syscalls
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
+#include "../include/sysinfo.hpp"
 
 #include <cpp/Device/UART>
 #include <c/driver/timer.h>
@@ -59,7 +60,7 @@ extern "C" stdsint sysc_DBUG(stduint);
 extern "C" void check_and_deliver_signals(void* context);
 
 // Syscall Wrappers
-constexpr stduint SyscallTableSize = _IMM(syscall_t::UMSK) + 1;
+constexpr stduint SyscallTableSize = _IMM(syscall_t::STAT) + 1;
 extern stduint SYSCALL_TABLE[SyscallTableSize];
 
 void Syscall::Initialize() {
@@ -1380,11 +1381,13 @@ DEFSYSC sysc_GETI(stduint type, stduint, stduint) {
 	case syscall_id_type_t::Thread:
 		return th ? stdsint(th->tid) : -ESRCH;
 	case syscall_id_type_t::User:
+		return pb ? stdsint(Userman::GetCredentials(*pb).real.uid) : -ESRCH;
 	case syscall_id_type_t::EffectiveUser:
-		return pb ? stdsint(Userman::GetCredentials(*pb).uid) : -ESRCH;
+		return pb ? stdsint(Userman::GetCredentials(*pb).efct.uid) : -ESRCH;
 	case syscall_id_type_t::UserGroup:
+		return pb ? stdsint(Userman::GetCredentials(*pb).real.gid) : -ESRCH;
 	case syscall_id_type_t::EffectiveUserGroup:
-		return pb ? stdsint(Userman::GetCredentials(*pb).gid) : -ESRCH;
+		return pb ? stdsint(Userman::GetCredentials(*pb).efct.gid) : -ESRCH;
 	default:
 		return -EINVAL;
 	}
@@ -1394,17 +1397,21 @@ DEFSYSC sysc_SETI(stduint type, stduint id, stduint) {
 	auto* pb = Taskman::CurrentPB();
 	if (!pb) return -ESRCH;
 	// Validate the full syscall word before narrowing it on 64-bit targets.
-	if (id > 0x7FFFFFFFu) return -EINVAL;
+	const auto id_type = syscall_id_type_t(type);
+	const uint32 maximum = id_type == syscall_id_type_t::UserGroup || id_type == syscall_id_type_t::EffectiveUserGroup ? GID_MAX : UID_MAX;
+	if (id > maximum) return -EINVAL;
 	switch (syscall_id_type_t(type)) {
 	case syscall_id_type_t::User:
 		return Userman::SetUserID(*pb, uint32(id));
 	case syscall_id_type_t::UserGroup:
 		return Userman::SetGroupID(*pb, uint32(id));
+	case syscall_id_type_t::EffectiveUser:
+		return Userman::SetEffectiveUserID(*pb, uint32(id));
+	case syscall_id_type_t::EffectiveUserGroup:
+		return Userman::SetEffectiveGroupID(*pb, uint32(id));
 	case syscall_id_type_t::Core:
 	case syscall_id_type_t::Process:
 	case syscall_id_type_t::Thread:
-	case syscall_id_type_t::EffectiveUser:
-	case syscall_id_type_t::EffectiveUserGroup:
 		return -EPERM;
 	default:
 		return -EINVAL;
@@ -1415,6 +1422,33 @@ DEFSYSC sysc_SETI(stduint type, stduint id, stduint) {
 DEFSYSC sysc_UMSK(stduint mask, stduint, stduint) {
 	auto* process = Taskman::CurrentPB();
 	return process ? stdsint(Userman::ExchangeCreationMask(*process, uint32(mask & 0777))) : -ESRCH;
+}
+
+DEFSYSC sysc_STAT(stduint query, stduint selector, stduint argument) {
+	auto* pb = Taskman::CurrentPB();
+	if (!pb) return -ESRCH;
+	if (!argument) return -EFAULT;
+	const bool kernel = pb->ring == RING_M;
+	auto copy_result = [&](const void* result, stduint size) -> stdsint {
+		if (argument > ~stduint(0) - size) return -EFAULT;
+		return MccaMemCopyP((void*)argument, kernel ? nullptr : pb, kernel,
+			result, nullptr, true, size) == size ? 0 : -EFAULT;
+	};
+
+	switch (syscall_stat_query_t(query)) {
+	case syscall_stat_query_t::Memory: {
+		syscall_stat_memory_t stat{};
+		if (!Sysinfo::GetMemoryUsage(stat)) return -EIO;
+		return copy_result(&stat, sizeof(stat));
+	}
+	case syscall_stat_query_t::Temperature: {
+		syscall_stat_temperature_t stat{};
+		if (!Sysinfo::GetCoreTemperature(selector, stat.milli_celsius)) return -ENOTSUP;
+		return copy_result(&stat, sizeof(stat));
+	}
+	default:
+		return -EINVAL;
+	}
 }
 
 // Snapshot ownership remains with the caller; copy native-width ABI GIDs without holding identity locks.
@@ -1487,12 +1521,12 @@ DEFSYSC sysc_USER(stduint operation, stduint key, stduint argument) {
 	case syscall_user_query_t::GroupByName:
 	case syscall_user_query_t::GroupByNameMembers: group = Userman::FindGroup(name); break;
 	case syscall_user_query_t::UserByID:
-		if (key > 0x7FFFFFFFu) return -EINVAL;
+		if (key > UID_MAX) return -EINVAL;
 		user = Userman::FindUser(uint32(key));
 		break;
 	case syscall_user_query_t::GroupByIDMembers:
 	case syscall_user_query_t::GroupByID:
-		if (key > 0x7FFFFFFFu) return -EINVAL;
+		if (key > GID_MAX) return -EINVAL;
 		group = Userman::FindGroup(uint32(key));
 		break;
 	default: return -EINVAL;
@@ -1988,6 +2022,7 @@ stduint SYSCALL_TABLE[] = {
 	mglb(sysc_IOCT),
 	mglb(sysc_USER),
 	mglb(sysc_UMSK),
+	mglb(sysc_STAT),
 };
 #endif
 
@@ -2035,6 +2070,9 @@ void syscall_body(NormalTaskContext* cxt)
 		break;
 	case syscall_t::MANA:
 		cxt->a0 = sysc_MANA(cxt->a0, cxt->a1, cxt->a2);
+		break;
+	case syscall_t::STAT:
+		cxt->a0 = sysc_STAT(cxt->a0, cxt->a1, cxt->a2);
 		break;
 	case syscall_t::SETI:
 		cxt->a0 = sysc_SETI(cxt->a0, cxt->a1, 0);

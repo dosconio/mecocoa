@@ -6,6 +6,7 @@
 #include "../../../../include/mecocoa.hpp"
 #include <cpp/Device/GPIO>
 #include <cpp/Device/RCC/RCC>
+#include <cpp/Device/SAI>
 #include <cpp/Device/FMC>
 #include <cpp/Device/SD.hpp>
 #include <c/driver/RealtimeClock.h>
@@ -49,16 +50,17 @@ namespace BoardConfig {
 		static constexpr unsigned ResetDelayMs = 100, ResetIicDelayLoops = 500;
 	};
 	namespace AudioCodec {
-		constexpr bool Enabled = true;
+		constexpr AudioCodecControlMode Mode = AudioCodecControlMode::I2CProbe;
 		constexpr const char* ControlBus = "i2c-soft@PH4-PH5";
 		constexpr unsigned InitialVolumePercent = 40;
-		inline constexpr AudioCodecCandidate Candidates[] = {
+		inline constexpr AudioI2cCodecCandidate Candidates[] = {
 			{ &AudioCodecES8388, 0x10 },
 			{ &AudioCodecWM8978, 0x1A },
 		};
 		constexpr stduint CandidateCount = numsof(Candidates);
 	}
 	namespace Sai {
+		constexpr uni::SAIProtocol_E Protocol = uni::SAIProtocol_E::I2S;
 		constexpr bool SAI1Enabled = true;
 		constexpr bool SAI2Enabled = false;
 		constexpr unsigned SAI1TxDmaController = 1;
@@ -87,6 +89,7 @@ namespace BoardConfig {
 		constexpr uni::ClockSource SAI2ClockSource = uni::ClockSource::PLL2;
 		constexpr unsigned OutputSampleRate = 44100;
 		constexpr unsigned OutputMckDivider = 12;
+		constexpr byte OutputInstance = 1;
 		constexpr byte OutputBlock = 1;
 		constexpr stduint DmaBufferBase = 0x30000000;
 		constexpr stduint DmaBufferBytes = 8192;

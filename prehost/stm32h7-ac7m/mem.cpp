@@ -10,7 +10,9 @@
 #define ITCM_ADDR   ((stduint)0x00000000)
 
 constexpr stduint SAI_DMA_RESERVED =
-	CONFIG_ENABLE_AUDIOSYS && BoardConfig::Sai::SAI1Enabled
+	CONFIG_ENABLE_AUDIOSYS &&
+		(BoardConfig::Sai::OutputInstance == 1
+			? BoardConfig::Sai::SAI1Enabled : BoardConfig::Sai::SAI2Enabled)
 		? BoardConfig::Sai::DmaReservedBytes : 0;
 static_assert(SAI_DMA_RESERVED <= 64U * 1024U);
 

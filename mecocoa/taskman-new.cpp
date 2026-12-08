@@ -115,7 +115,7 @@ stduint Taskman::SetupStack(ProcessBlock* pb, ProcessBlock* parent, char** usr_a
 		if (!count_and_size(usr_envp, envc)) return 0;
 	}
 
-	constexpr stduint auxc = 6; // PHDR, PHENT, PHNUM, PAGESZ, ENTRY, NULL
+	constexpr stduint auxc = 11; // PHDR, PHENT, PHNUM, PAGESZ, ENTRY, UID, EUID, GID, EGID, SECURE, NULL
 	const stduint max_ptrs = pb->main_thread->stack_size / sizeof(stduint);
 	const stduint fixed_ptrs = 1 + 1 + 1 + auxc * 2;
 	if (max_ptrs < fixed_ptrs || argc > max_ptrs - fixed_ptrs ||
@@ -194,6 +194,12 @@ stduint Taskman::SetupStack(ProcessBlock* pb, ProcessBlock* parent, char** usr_a
 	add_aux(AT_PHNUM, phnum);
 	add_aux(AT_PAGESZ, 4096);
 	add_aux(AT_ENTRY, entry);
+	const auto identity = Userman::GetCredentials(*pb);
+	add_aux(AT_UID, identity.real.uid);
+	add_aux(AT_EUID, identity.efct.uid);
+	add_aux(AT_GID, identity.real.gid);
+	add_aux(AT_EGID, identity.efct.gid);
+	add_aux(AT_SECURE, identity.real.uid != identity.efct.uid || identity.real.gid != identity.efct.gid);
 	add_aux(AT_NULL, 0);
 
 	const stduint copied = MemCopyP((void*)new_sp, pb->paging,
@@ -931,9 +937,13 @@ public:
 static ProcessBlock* LoadProgramFile(const char* path, byte ring,
 	const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, ELFLoadInfo* info) {
 	vfs_file* opened = nullptr;
-	const int status = Filesys::OpenExecutable(path, &opened, credentials, cwd, cwd_identity);
+	ELFLoadInfo local_info{};
+	if (!info) info = &local_info;
+	const int status = Filesys::OpenExecutable(path, &opened, credentials, cwd, cwd_identity,
+		&info->credentials, &info->content_version);
+	info->identity_change = info->credentials.efct.uid != credentials.efct.uid || info->credentials.efct.gid != credentials.efct.gid;
 	if (status) {
-		plogwarn("[exec] authorization failed path=%s uid=%u gid=%u error=%d", path, credentials.uid, credentials.gid, status);
+		plogwarn("[exec] authorization failed path=%s uid=%u gid=%u error=%d", path, credentials.efct.uid, credentials.efct.gid, status);
 		return nullptr;
 	}
 	ProcessBlock* task;
@@ -1050,6 +1060,7 @@ ProcessBlock* Taskman::Exec(ProcessBlock* parent_pb, rostr usr_fullpath, char** 
 	auto* new_pb = LoadProgramFile(buf_fullpath, RING_U, credentials,
 		parent_cwd, cwd_identity, &info);
 	if (!new_pb) return nullptr;
+	Userman::InitializeCredentials(*new_pb, info.credentials);
 	Userman::InitializeCreationMask(*new_pb, context.mask);
 	new_pb->parent_id = parent;
 	stduint new_sp = Taskman::SetupStack(new_pb, parent_pb, usr_argv, usr_envp,
@@ -1178,6 +1189,7 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 	auto* replacement = LoadProgramFile(buf_fullpath, current_pb->ring,
 		credentials, current_cwd, cwd_identity, &info);
 	if (!replacement) return nullptr;
+	Userman::InitializeCredentials(*replacement, info.credentials);
 	const stduint new_sp = Taskman::SetupStack(replacement, current_pb,
 		usr_argv, usr_envp, info.entry, info.phdr, info.phnum, info.phent);
 	if (!new_sp) {
@@ -1195,7 +1207,7 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 	{
 		MutexLocal mapping_guard(&current_pb->mutex_mapping);
 		// The replacement is complete; this is the only destructive commit point.
-		// The current process keeps its credentials across the image replacement.
+		// Credentials are published only after the replacement image commits.
 		if (current_pb->ReleaseAllVmas()) {
 			current_pb->ReleaseLoadslices();
 
@@ -1242,6 +1254,7 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 			const bool pin_transferred =
 				uni::TransferExecutableImagePin(replacement, current_pb);
 			KASSERT(pin_transferred);
+			Userman::CommitExecCredentials(*current_pb, info.credentials);
 			old_image_released = true;
 		}
 	}

@@ -408,6 +408,7 @@ namespace {
 		FileCacheEntryState state = FileCacheEntryState::Loading;
 		stduint physical_address = 0;
 		bool dirty = false;
+		bool unprivileged_write = false;
 		uni::SharedPtr<uni::vfs_inode> dirty_inode;
 		SharedFileAlias* aliases = nullptr;
 
@@ -1009,6 +1010,18 @@ namespace uni {
 		return true;
 	}
 
+	// Caller holds process.mutex_mapping; revoke shared writes before publishing a new effective UID.
+	bool Filesys::PrepareCredentialChange(ProcessBlock& process) {
+		MutexLocal copy_guard(&shared_file_copy_lock);
+		MutexLocal file_guard(&vfs_lock);
+		for (stduint i = 0; i < process.vmas.Count(); ++i) {
+			const auto& vma = process.vmas[i];
+			if (vma.vm_type == VirtualMemoryAreaType::File && vma.vm_mode == VirtualMemoryAreaMode::Shared &&
+				vma.vfile && vma.vfile->f_inode && !PrepareSharedFileTruncate(vma.vfile->f_inode.get())) return false;
+		}
+		return true;
+	}
+
 	// Caller holds shared_file_copy_lock, then vfs_lock.
 	void CompleteSharedFileTruncate(vfs_inode* inode, stduint old_size,
 		stduint new_size) {
@@ -1160,6 +1173,7 @@ namespace uni {
 	// The caller holds process->mutex_mapping. Only registered shared pages
 	// reach this path; private COW and legacy mappings retain their own path.
 	void* ResolveSharedFileWrite(ProcessBlock* process, stduint address) {
+		const auto credentials = Userman::GetCredentials(*process);
 		MutexLocal copy_guard(&shared_file_copy_lock);
 		SharedFilePageKey key = {};
 		SharedPtr<vfs_inode> inode;
@@ -1187,6 +1201,7 @@ namespace uni {
 		if (!fs || fs->getFaultState() != FilesysFaultState::Healthy) return nullptr;
 		if (ExecutableFilePinned(inode.get())) return nullptr;
 		if (key.file_offset >= inode->i_size) return nullptr;
+		if (credentials.efct.uid && Filesys::ClearSetIdForWrite(inode.get()) < 0) return nullptr;
 		{
 			MutexLocal guard(&page->lock);
 			bool registered = false;
@@ -1206,6 +1221,7 @@ namespace uni {
 				properties | PGPROP_writable)) return nullptr;
 			page->dirty_inode = inode;
 			page->dirty = true;
+			page->unprivileged_write |= credentials.efct.uid != 0;
 			leaf->raw = writable.raw;
 		}
 		UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED, false);
@@ -1235,6 +1251,7 @@ namespace uni {
 				inode->mount_state->filesystem :
 				(inode->i_sb ? inode->i_sb->fs : nullptr);
 			if (!fs || fs->getFaultState() != FilesysFaultState::Healthy) return false;
+			if (page->unprivileged_write && Filesys::ClearSetIdForWrite(inode.get()) < 0) return false;
 			const stduint written = fs->writfl(inode->internal_handler,
 				Slice { file_offset, length },
 				(const byte*)page->physical_address);
@@ -1249,6 +1266,7 @@ namespace uni {
 			}
 			if (written != length || page->error != FilesysError::Success) return false;
 			page->dirty = false;
+			page->unprivileged_write = false;
 			page->dirty_inode = {};
 		}
 		return true;

@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <c/ISO_IEC_STD/errno.h>
@@ -802,10 +803,206 @@ static int TestOpenDescription(const char* base) {
 	return passed ? 0 : 1;
 }
 
+static bool WaitSetIdChild(pid_t child, int expected_status = 0) {
+	siginfo_t status{};
+	if (child <= 0 || waitid(P_PID, child, &status, WEXITED) || status.si_pid != child) return false;
+	if (status.si_status != expected_status) outsfmt("set-ID child exited with status %d (expected %d)\n\r", status.si_status, expected_status);
+	return status.si_status == expected_status;
+}
+
+static bool DropSetIdTestUser() {
+	return !setgroups(0, nullptr) && !setgid(1000) && !setuid(1000);
+}
+
+static int TestSetIdProbe() {
+	if (getuid() != 1000 || geteuid() != 0 || getgid() != 1000 || getegid() != 1001 || getgroups(0, nullptr) != 0) return 1;
+	if (seteuid(1000) || setegid(1000) || setegid(1001)) return 2;
+	errno = 0;
+	if (setuid(1234) != -1 || errno != EPERM) return 3;
+	if (seteuid(0) || geteuid() != 0 || getuid() != 1000) return 4;
+	if (setgid(1000) || setuid(1000)) return 5;
+	errno = 0;
+	if (seteuid(0) != -1 || errno != EPERM) return 6;
+	errno = 0;
+	if (setegid(1001) != -1 || errno != EPERM) return 7;
+	return getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000 ? 0 : 8;
+}
+
+static bool RunSetIdWrite(const char* path, int operation) {
+	const pid_t child = fork();
+	if (!child) {
+		if (operation != 3 && !DropSetIdTestUser()) _exit(10);
+		const int fd = open(path, operation == 1 ? O_WRONLY | O_TRUNC : O_RDWR);
+		if (fd < 0) _exit(11);
+		if (operation < 2) {
+			const bool ok = operation == 1 || write(fd, "X", 1) == 1;
+			close(fd);
+			_exit(ok ? 0 : 12);
+		}
+		void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (mapped == MAP_FAILED) _exit(13);
+		if (operation == 3) {
+			static_cast<volatile char*>(mapped)[0] = 'R';
+			if (!DropSetIdTestUser()) _exit(14);
+		}
+		static_cast<volatile char*>(mapped)[1] = 'U';
+		const bool ok = !munmap(mapped, 4096);
+		close(fd);
+		_exit(ok ? 0 : 15);
+	}
+	return WaitSetIdChild(child);
+}
+
+static int TestSetId(const char* base, const char* source, bool dynamic = false) {
+	#if _ACCM != 0x8632
+	if (dynamic) { outsfmt("dynamic set-ID test currently requires x86.\n\r"); return 1; }
+	#endif
+	if (geteuid() != 0) { outsfmt("set-ID test requires root for fixture creation.\n\r"); return 1; }
+	if (!base || StrLength(base) > 360) { outsfmt("set-ID test failed: invalid base directory path\n\r"); return 1; }
+	char program[512];
+	if (!source) {
+		const char* vroot = getenv("VRPATH");
+		const int length = vroot && *vroot ? snprintf(program, sizeof(program), "%s/apps/%s", vroot, dynamic ? "testso" : "test_fileop") : -1;
+		if (length < 0 || stduint(length) >= sizeof(program)) {
+			outsfmt("set-ID test cannot resolve %s through VRPATH; supply its full path.\n\r", dynamic ? "testso" : "test_fileop");
+			return 1;
+		}
+		source = program;
+	}
+	auto* paths = static_cast<char*>(malloc(3 * 512));
+	auto* buffer = static_cast<char*>(malloc(4096));
+	if (!paths || !buffer) { outsfmt("set-ID test failed: allocation\n\r"); free(paths); free(buffer); return 1; }
+	char* root = paths;
+	char* image = paths + 512;
+	char* data = paths + 1024;
+	snprintf(root, 512, "%s/%s-%u", base, dynamic ? "setid-dynamic" : "setid", unsigned(getpid()));
+	snprintf(image, 512, "%s/image", root);
+	snprintf(data, 512, "%s/data", root);
+	if (mkdir(root, 0755)) {
+		outsfmt("set-ID test failed: mkdir %s (errno=%d)\n\r", root, errno);
+		free(paths); free(buffer); return 1;
+	}
+	int input = -1, output = -1;
+	bool passed = false;
+	const char* step = "prepare test directory";
+	do {
+		if (chmod(root, 0755)) break;
+		step = "open source executable";
+		input = open(source, O_RDONLY);
+		if (input < 0) { outsfmt("set-ID source: %s\n\r", source); break; }
+		step = "create executable copy";
+		output = open(image, O_CREAT | O_EXCL | O_WRONLY, 0700);
+		if (output < 0) break;
+		bool copied = true;
+		for (;;) {
+			const auto bytes = read(input, buffer, 4096);
+			if (bytes < 0) { step = "read source executable"; copied = false; break; }
+			if (!bytes) break;
+			if (write(output, buffer, bytes) != bytes) { step = "write executable copy"; copied = false; break; }
+		}
+		close(input); input = -1;
+		close(output); output = -1;
+		if (!copied) break;
+		step = "set executable owner and mode";
+		if (chown(image, 0, 1001) || chmod(image, 06755)) break;
+		step = dynamic ? "dynamic plain/setuid/setgid exec and saved IDs" : "static setuid/setgid exec, temporary and permanent drops";
+		const mode_t modes[] = {0755, 04755, 02755, 06755};
+		bool executed = true;
+		for (unsigned int index = dynamic ? 0 : 3; index < 4; index++) {
+			if (chmod(image, modes[index])) { executed = false; break; }
+			int result_pipe[2] = {-1, -1};
+			if (dynamic && pipe(result_pipe)) { executed = false; break; }
+			const pid_t child = fork();
+			if (child < 0) {
+				if (dynamic) { close(result_pipe[0]); close(result_pipe[1]); }
+				executed = false; break;
+			}
+			if (!child) {
+				if (dynamic) close(result_pipe[0]);
+				char result_argument[16];
+				snprintf(result_argument, sizeof(result_argument), "%d", result_pipe[1]);
+				if (!DropSetIdTestUser()) _exit(20);
+				char* arguments[] = {image, const_cast<char*>("--setid-probe"),
+					dynamic ? const_cast<char*>(modes[index] & 04000 ? "0" : "1000") : nullptr,
+					dynamic ? const_cast<char*>(modes[index] & 02000 ? "1001" : "1000") : nullptr,
+					dynamic ? result_argument : nullptr, nullptr};
+				execv(image, arguments);
+				_exit(21);
+			}
+			bool confirmed = true;
+			if (dynamic) {
+				close(result_pipe[1]);
+				char result = 0;
+				confirmed = read(result_pipe[0], &result, 1) == 1 && result == 'S';
+				close(result_pipe[0]);
+			}
+			if (!WaitSetIdChild(child) || !confirmed) {
+				if (dynamic) outsfmt("dynamic set-ID case failed: mode=%o, probe_confirmed=%d\n\r", unsigned(modes[index]), int(confirmed));
+				executed = false; break;
+			}
+		}
+		if (!executed) break;
+		if (dynamic) {
+			step = "dynamic loader failure terminates the committed image";
+			const pid_t child = fork();
+			if (!child) {
+				if (!DropSetIdTestUser()) _exit(24);
+				char long_path[300];
+				MemSet(long_path, 'x', sizeof(long_path) - 1);
+				long_path[sizeof(long_path) - 1] = 0;
+				MemCopyN(long_path, "VRPATH=", 7);
+				char* environment[] = {long_path, nullptr};
+				char* arguments[] = {image, const_cast<char*>("--setid-probe"),
+					const_cast<char*>("0"), const_cast<char*>("1001"), nullptr};
+				execve(image, arguments, environment);
+				_exit(26);
+			}
+			if (!WaitSetIdChild(child, ENAMETOOLONG)) break;
+		}
+		step = "failed set-ID exec preserves the caller identity";
+		output = open(data, O_CREAT | O_EXCL | O_WRONLY, 0700);
+		if (output < 0 || write(output, "invalid ELF", 11) != 11) break;
+		close(output); output = -1;
+		if (chown(data, 0, 1001) || chmod(data, 06755)) break;
+		const pid_t failed_exec = fork();
+		if (!failed_exec) {
+			if (!DropSetIdTestUser()) _exit(22);
+			char* arguments[] = {data, nullptr};
+			const int result = execv(data, arguments);
+			_exit(result == -1 && getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000 ? 0 : 23);
+		}
+		if (!WaitSetIdChild(failed_exec)) break;
+		step = "write, truncate, shared mapping and write after dropping root clear set-ID";
+		bool cleared = true;
+		for (int operation = 0; operation < 4; ++operation) {
+			output = open(data, O_WRONLY | O_TRUNC);
+			if (output < 0) { cleared = false; break; }
+			MemSet(buffer, 0, 4096);
+			const bool filled = write(output, buffer, 4096) == 4096;
+			close(output); output = -1;
+			struct stat info{};
+			if (!filled || chmod(data, 06777) || !RunSetIdWrite(data, operation) || stat(data, &info) || (info.st_mode & 06000)) { cleared = false; break; }
+		}
+		if (!cleared) break;
+		passed = true;
+	} while (false);
+	const int error = errno;
+	if (input >= 0) close(input);
+	if (output >= 0) close(output);
+	unlink(image); unlink(data); rmdir(root);
+	if (passed) outsfmt("%sset-ID test passed\n\r", dynamic ? "dynamic " : "");
+	else outsfmt("%sset-ID test failed: %s (errno=%d)\n\r", dynamic ? "dynamic " : "", step, error);
+	free(buffer); free(paths);
+	return passed ? 0 : 1;
+}
+
 // mnt34 fat32
 
 int main(int argc, char** argv)
 {
+	if (argc == 2 && !StrCompare(argv[1], "--setid-probe")) return TestSetIdProbe();
+	if ((argc == 3 || argc == 4) && !StrCompare(argv[1], "--setid")) return TestSetId(argv[2], argc == 4 ? argv[3] : nullptr);
+	if ((argc == 3 || argc == 4) && !StrCompare(argv[1], "--setid-dynamic")) return TestSetId(argv[2], argc == 4 ? argv[3] : nullptr, true);
 	if (argc == 3 && !StrCompare(argv[1], "--dir")) return TestDirectory(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--metadata")) return TestMetadata(argv[2]);
 	if (argc == 3 && !StrCompare(argv[1], "--stat")) return TestStatus(argv[2]);

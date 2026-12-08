@@ -12,18 +12,23 @@ namespace uni {
 	class AudioDeviceInterface;
 }
 
-struct AudioCodecDriver {
+enum class AudioCodecControlMode : byte {
+	None,
+	I2CProbe,
+};
+
+struct AudioI2cCodecProbe {
 	const char* NodeName;
 	const char* DriverName;
 	uni::AudioDeviceInterface* (*ProbeInitialize)(uni::IIC_t& bus, byte address);
 };
 
-struct AudioCodecCandidate {
-	const AudioCodecDriver* Driver;
+struct AudioI2cCodecCandidate {
+	const AudioI2cCodecProbe* Probe;
 	byte Address;
 };
 
-extern const AudioCodecDriver AudioCodecES8388;
-extern const AudioCodecDriver AudioCodecWM8978;
+extern const AudioI2cCodecProbe AudioCodecES8388;
+extern const AudioI2cCodecProbe AudioCodecWM8978;
 
 #endif

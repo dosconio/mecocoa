@@ -128,6 +128,9 @@ enum
 	// [Management Extend]
 	USER, // account lookup or authenticated identity switch
 	UMSK, // replace process creation mask and return its previous value
+	STAT, // get current environment status
+
+	FILE = 0xF0, // fextend(op,arg0,&arg)->status [Fileops Extend 2]
 
 	DBUG = 0xFE, // sysinfo_classic to stdout(func)
 	TEST = 0xFF, // getpid (T,E,S)->0 | x86
@@ -200,6 +203,22 @@ enum
 	GroupByNameMembers,
 	GroupByIDMembers,
 };
+
+// STAT
+#ifdef _INC_CPP // only c++
+enum class syscall_stat_query_t : stduint {
+	Memory,
+	Temperature,
+};
+struct syscall_stat_memory_t {
+	stduint total;
+	stduint used;
+	stduint free;
+};
+struct syscall_stat_temperature_t {
+	stdsint milli_celsius;
+};
+#endif
 
 // AccountGroups counts native signed-word GIDs; size is capacity and count reports the required entries.
 typedef struct syscall_group_list_t {

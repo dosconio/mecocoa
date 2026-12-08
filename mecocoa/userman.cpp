@@ -74,22 +74,62 @@ void Userman::InheritCredentials(ProcessBlock& process, ProcessBlock& parent) {
 }
 
 int Userman::SetUserID(ProcessBlock& process, uint32 uid) {
-	if (uid > 0x7FFFFFFFu) return -EINVAL;
+	if (uid > UID_MAX) return -EINVAL;
+	#if CONFIG_ENABLE_MMU
+	MutexLocal mapping_guard(&process.mutex_mapping);
+	const auto current = GetCredentials(process);
+	if (current.efct.uid && uid != current.real.uid && uid != current.save.uid) return -EPERM;
+	if (uid != current.efct.uid && !uni::Filesys::PrepareCredentialChange(process)) return -EIO;
+	#endif
 	MutexLocal guard(&process.mutex_credentials);
-	auto* credentials = &process.credentials;
-	if (credentials->uid != 0 && credentials->uid != uid) return -EPERM;
-	credentials->uid = uid;
+	auto& credentials = process.credentials;
+	if (credentials.efct.uid == 0) credentials.real.uid = credentials.efct.uid = credentials.save.uid = uid;
+	else {
+		if (uid != credentials.real.uid && uid != credentials.save.uid) return -EPERM;
+		credentials.efct.uid = uid;
+	}
 	return 0;
 }
 
-// Group changes are authorized by UID, including when an unprivileged process still has GID zero.
 int Userman::SetGroupID(ProcessBlock& process, uint32 gid) {
-	if (gid > 0x7FFFFFFFu) return -EINVAL;
+	if (gid > GID_MAX) return -EINVAL;
 	MutexLocal guard(&process.mutex_credentials);
-	auto* credentials = &process.credentials;
-	if (credentials->uid != 0 && credentials->gid != gid) return -EPERM;
-	credentials->gid = gid;
+	auto& credentials = process.credentials;
+	if (credentials.efct.uid == 0) credentials.real.gid = credentials.efct.gid = credentials.save.gid = gid;
+	else {
+		if (gid != credentials.real.gid && gid != credentials.save.gid) return -EPERM;
+		credentials.efct.gid = gid;
+	}
 	return 0;
+}
+
+int Userman::SetEffectiveUserID(ProcessBlock& process, uint32 uid) {
+	if (uid > UID_MAX) return -EINVAL;
+	#if CONFIG_ENABLE_MMU
+	MutexLocal mapping_guard(&process.mutex_mapping);
+	const auto current = GetCredentials(process);
+	if (current.efct.uid && uid != current.real.uid && uid != current.efct.uid && uid != current.save.uid) return -EPERM;
+	if (uid != current.efct.uid && !uni::Filesys::PrepareCredentialChange(process)) return -EIO;
+	#endif
+	MutexLocal guard(&process.mutex_credentials);
+	auto& credentials = process.credentials;
+	if (credentials.efct.uid && uid != credentials.real.uid && uid != credentials.efct.uid && uid != credentials.save.uid) return -EPERM;
+	credentials.efct.uid = uid;
+	return 0;
+}
+
+int Userman::SetEffectiveGroupID(ProcessBlock& process, uint32 gid) {
+	if (gid > GID_MAX) return -EINVAL;
+	MutexLocal guard(&process.mutex_credentials);
+	auto& credentials = process.credentials;
+	if (credentials.efct.uid && gid != credentials.real.gid && gid != credentials.efct.gid && gid != credentials.save.gid) return -EPERM;
+	credentials.efct.gid = gid;
+	return 0;
+}
+
+void Userman::CommitExecCredentials(ProcessBlock& process, const ProcessCredentials& credentials) {
+	MutexLocal guard(&process.mutex_credentials);
+	process.credentials = credentials;
 }
 
 // Binary search reads an immutable sorted set without taking the process identity lock.
@@ -129,7 +169,7 @@ void Userman::NormalizeGroups(SupplementaryGroups& groups) {
 }
 
 bool Userman::HasGroup(const ProcessCredentials& credentials, uint32 gid) {
-	return credentials.gid == gid || (credentials.groups && credentials.groups->Contains(gid));
+	return credentials.efct.gid == gid || (credentials.groups && credentials.groups->Contains(gid));
 }
 
 int Userman::SetGroups(ProcessBlock& process, const stdsint* input, stduint count) {
@@ -139,7 +179,7 @@ int Userman::SetGroups(ProcessBlock& process, const stdsint* input, stduint coun
 		builder.reset(new (std::nothrow_t{}) SupplementaryGroups());
 		if (!builder) return -ENOMEM;
 		for (stduint i = 0; i < count; i++) {
-			if (input[i] < 0 || uint64(input[i]) > 0x7FFFFFFFu) return -EINVAL;
+			if (input[i] < 0 || uint64(input[i]) > GID_MAX) return -EINVAL;
 			if (!builder->ids.Append(uint32(input[i]))) return -ENOMEM;
 		}
 		NormalizeGroups(*builder);
@@ -148,7 +188,7 @@ int Userman::SetGroups(ProcessBlock& process, const stdsint* input, stduint coun
 	uni::SharedPtr<const SupplementaryGroups> previous;
 	{
 		MutexLocal guard(&process.mutex_credentials);
-		if (process.credentials.uid != 0) return -EPERM;
+		if (process.credentials.efct.uid != 0) return -EPERM;
 		previous.swap(process.credentials.groups);
 		process.credentials.groups = next;
 	}
@@ -159,7 +199,7 @@ int Userman::SetGroups(ProcessBlock& process, const stdsint* input, stduint coun
 int Userman::AccountGroups(const char* name, uint32 base, uni::SharedPtr<const SupplementaryGroups>& result) {
 	const auto* user = FindUser(name);
 	if (!user) return -ENOENT;
-	if (base > 0x7FFFFFFFu) return -EINVAL;
+	if (base > GID_MAX) return -EINVAL;
 	uni::SharedPtr<SupplementaryGroups> builder(new (std::nothrow_t{}) SupplementaryGroups());
 	if (!builder || !builder->ids.Append(base)) return -ENOMEM;
 	for (const auto& group : groups) {
@@ -176,13 +216,15 @@ int Userman::AccountGroups(const char* name, uint32 base, uni::SharedPtr<const S
 }
 
 bool Userman::IsRoot(ProcessBlock& process) {
-	return GetCredentials(process).uid == 0;
+	return GetCredentials(process).efct.uid == 0;
 }
 
 bool Userman::MayControl(ProcessBlock& caller, ProcessBlock& target) {
 	const auto source = GetCredentials(caller);
 	const auto destination = GetCredentials(target);
-	return source.uid == 0 || source.uid == destination.uid;
+	return source.efct.uid == 0 || source.real.uid == destination.real.uid ||
+		source.real.uid == destination.save.uid || source.efct.uid == destination.real.uid ||
+		source.efct.uid == destination.save.uid;
 }
 
 // Root selects an account directly; authenticate other callers before atomically replacing IDs and groups.
@@ -190,14 +232,18 @@ int Userman::Login(ProcessBlock& process, const char* name, const char* password
 	const auto* user = FindUser(name);
 	if (!user) return -EACCES;
 	ProcessCredentials next;
-	next.uid = user->uid;
-	next.gid = user->gid;
+	next.real.uid = next.efct.uid = next.save.uid = user->uid;
+	next.real.gid = next.efct.gid = next.save.gid = user->gid;
 	const int status = AccountGroups(name, user->gid, next.groups);
 	if (status) return status;
+	#if CONFIG_ENABLE_MMU
+	MutexLocal mapping_guard(&process.mutex_mapping);
+	if (!uni::Filesys::PrepareCredentialChange(process)) return -EIO;
+	#endif
 	uni::SharedPtr<const SupplementaryGroups> previous;
 	{
 		MutexLocal guard(&process.mutex_credentials);
-		if (process.credentials.uid != 0 && (!password || StrCompare(password, "p"))) return -EACCES;
+		if (process.credentials.efct.uid != 0 && (!password || StrCompare(password, "p"))) return -EACCES;
 		previous.swap(process.credentials.groups);
 		process.credentials = next;
 	}

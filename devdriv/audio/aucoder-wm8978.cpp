@@ -147,13 +147,13 @@ namespace {
 	}
 }
 
-const AudioCodecDriver AudioCodecWM8978{
+const AudioI2cCodecProbe AudioCodecWM8978{
 	"wm8978",
 	"saiback-wm8978",
 	ProbeInitializeWM8978,
 };
 #else
-const AudioCodecDriver AudioCodecWM8978{
+const AudioI2cCodecProbe AudioCodecWM8978{
 	"wm8978",
 	"saiback-wm8978",
 	nullptr,

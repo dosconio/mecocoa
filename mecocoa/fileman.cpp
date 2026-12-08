@@ -93,8 +93,8 @@ stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode) {
 	const auto context = Userman::GetCreationContext(*this);
 	const auto& credentials = context.credentials;
 	FilesysCreateAttributes creation;
-	creation.uid = credentials.uid;
-	creation.gid = credentials.gid;
+	creation.uid = credentials.efct.uid;
+	creation.gid = credentials.efct.gid;
 	creation.mode = (mode & 0777) & ~context.mask;
 	auto files = this->fileman.Lock();
 	int fd = AllocateProcessFdSlot(*files);
@@ -343,6 +343,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 	if (!pb || this->state == ProcessBlock::State::Expiring || this->state == ProcessBlock::State::Invalid) {
 		return 0;
 	}
+	const auto io_credentials = Userman::GetCredentials(*this);
 	if (!PrepareUserBuffer(this, slice.address, slice.length, !wr_type)) return 0;
 	auto files = this->fileman.Lock();
 	if (fid >= files->pfiles.Count()) {
@@ -456,7 +457,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 				bytes_processed = file->f_inode->i_sb->fs->writfl(file->f_inode->internal_handler, Slice{ file->f_pos, (stduint)chunk }, (const byte*)buffer);
 			}
 			else {
-				bytes_processed = Filesys::Write(file, buffer, chunk, regular);
+				bytes_processed = Filesys::Write(file, buffer, chunk, regular, &io_credentials);
 			}
 		}
 		else {

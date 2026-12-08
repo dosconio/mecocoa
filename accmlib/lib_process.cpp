@@ -132,6 +132,14 @@ gid_t getegid(void) {
 	return ProcessIdResult(syscall(syscall_t::GETI, _IMM(syscall_id_type_t::EffectiveUserGroup)));
 }
 
+int seteuid(uid_t uid) {
+	return int(ProcessIdResult(syscall(syscall_t::SETI, _IMM(syscall_id_type_t::EffectiveUser), stduint(uid))));
+}
+
+int setegid(gid_t gid) {
+	return int(ProcessIdResult(syscall(syscall_t::SETI, _IMM(syscall_id_type_t::EffectiveUserGroup), stduint(gid))));
+}
+
 int setuid(uid_t uid) {
 	return int(ProcessIdResult(syscall(syscall_t::SETI, _IMM(syscall_id_type_t::User), stduint(uid))));
 }

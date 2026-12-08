@@ -826,7 +826,7 @@ static bool _Taskman_Resolve_Interp(BlockTrait* source, const ELF_Header_t& head
 	uni::vfs_file* file = nullptr;
 	const int status = Filesys::OpenExecutable(real_interp_path.reference(), &file, credentials);
 	if (status || !file) {
-		plogerro("%s: Interpreter open failed path=%s uid=%u gid=%u error=%d", __FUNCIDEN__, real_interp_path.reference(), credentials.uid, credentials.gid, status ? status : -EIO);
+		plogerro("%s: Interpreter open failed path=%s uid=%u gid=%u error=%d", __FUNCIDEN__, real_interp_path.reference(), credentials.efct.uid, credentials.efct.gid, status ? status : -EIO);
 		return false;
 	}
 	if (!file->f_inode || (file->f_inode->i_mode & I_TYPE_MASK) != I_REGULAR ||
@@ -954,13 +954,17 @@ static bool _Taskman_Load_Interp(uni::vfs_file* file, ProcessBlock* pb,
 static ProcessBlock* CreateELFImage(BlockTrait* source,
 	uni::vfs_file* image_file, byte ring, bool append,
 	const ProcessCredentials& credentials, ELFLoadInfo* info) {
+	#if !CONFIG_ENABLE_MMU
+	if (info && info->identity_change) return nullptr;
+	#endif
 	#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000
 	#if CONFIG_ENABLE_MMU
 	uint64 image_version = 0;
 	stduint image_size = 0;
 	if (image_file) {
 		MutexLocal guard(&uni::vfs_lock);
-		image_version = image_file->f_inode->content_version;
+		image_version = info ? info->content_version : image_file->f_inode->content_version;
+		if (image_file->f_inode->content_version != image_version) return nullptr;
 		image_size = image_file->f_inode->i_size;
 	}
 	#endif
@@ -1051,6 +1055,13 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 		return nullptr;
 	}
 	uni::UniquePtr<uni::vfs_file, ELFInterpreterFileCloser> interp_file(opened_interp);
+	if (opened_interp && info && (info->identity_change || credentials.real.uid != credentials.efct.uid || credentials.real.gid != credentials.efct.gid)) {
+		#if CONFIG_ENABLE_MMU
+		if (header.e_type != ET_EXEC) return nullptr;
+		#else
+		return nullptr;
+		#endif
+	}
 
 	stduint load_slice_p = 0;
 	stduint max_seg_end = 0;
