@@ -10,6 +10,7 @@
 #include <cpp/Device/SAI>
 #include <cpp/Device/FMC>
 #include <cpp/Device/SD.hpp>
+#include <c/driver/SPI.h>
 #include <c/driver/RealtimeClock.h>
 #include <cpp/MCU/_DEVLIST/DEVL-STM32.h>
 #include "../../../../devdriv/audio/aucoder.hpp"
@@ -19,6 +20,23 @@
 #define BOARD_CONFIG_GPIO_DEVICES 1
 
 namespace BoardConfig {
+	namespace W5500 {
+		constexpr bool Enabled = true;
+		constexpr unsigned SpiInstance = 2;
+		constexpr uni::ClockSource SpiClockSource = uni::ClockSource::PLL1;
+		constexpr uni::SPIBaudRate_E SpiBaudRate = uni::SPIBaudRate_E::Div256;
+		constexpr unsigned SpiClockDivider = 256;
+		constexpr unsigned SpiAlternateFunction = 5;
+		constexpr unsigned SpiPort = 'B';
+		constexpr unsigned SckPin = 13;
+		constexpr unsigned MisoPin = 14;
+		constexpr unsigned MosiPin = 15;
+		constexpr unsigned CsPort = 'B';
+		constexpr unsigned CsPin = 12;
+		constexpr unsigned ResetPort = 'B';
+		constexpr unsigned ResetPin = 11;
+		constexpr byte MacAddress[] = { 0x02, 0x00, 0x00, 0x00, 0x07, 0x50 };
+	}
 	namespace Dma {
 		constexpr bool Dma1Enabled = true;
 		constexpr bool Dma2Enabled = false;

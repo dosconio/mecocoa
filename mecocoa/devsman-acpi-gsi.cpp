@@ -3,7 +3,7 @@
 // ModuTitle: ACPI Global System Interrupt Routing
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
-#include "devsman-acpi-gsi.h"
+#include "../include/devsman-acpi-gsi.hpp"
 
 #if defined(_MCCA) && ((_MCCA & 0xFF00) == 0x8600)
 

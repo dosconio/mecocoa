@@ -11,7 +11,7 @@
 #include <cpp/Device/Storage/SCSI/LsiLogic-SAS.hpp>
 #include <cpp/vector>
 #include <cpp/ISO_IEC_STD/memory>
-#include "../../mecocoa/devsman-acpi-gsi.h"
+#include "../../include/devsman-acpi-gsi.hpp"
 
 #if (_MCCA & 0xFF00) == 0x8600
 

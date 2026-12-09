@@ -219,6 +219,33 @@ PROP 的查询类型追加 `SetModeDescriptor`、`SetModePath`、`SetOwnerDescri
 
 授权和 `-1` 语义参考 [POSIX chmod](https://man7.org/linux/man-pages/man3/chmod.3p.html) 与 [POSIX chown](https://man7.org/linux/man-pages/man3/chown.3p.html)。当前文件状态查询尚未提供 ctime。
 
+## 目录描述符相对操作
+
+`openat(dirfd, path, flags, ...)` 与 `mkdirat(dirfd, path, mode)` 分别声明于 `<fcntl.h>`、`<sys/stat.h>`。相对路径以 dirfd 引用的目录为起点；`AT_FDCWD` 使用当前工作目录，绝对路径忽略 dirfd。目录改名后，原目录 fd 仍引用原对象。无效目录 fd 返回 `EBADF`，非目录 fd 返回 `ENOTDIR`。
+
+`openat` 成功返回 fd；使用 `O_CREAT` 时必须传入 mode。`mkdirat` 成功返回 0，不占用用户 fd。创建均采用调用者有效身份、umask 和父目录 setgid 继承规则。失败返回 -1 并设置 errno。
+
+`unlinkat(dirfd, path, flags)` 声明于 `<unistd.h>`：flags 为 0 时删除文件或符号链接，`AT_REMOVEDIR` 删除空目录，不跟随最终符号链接。`renameat(oldfd, oldpath, newfd, newpath)` 声明于 `<stdio.h>`，源、目标分别使用各自的目录 fd；跨挂载返回 `EXDEV`。两者成功返回 0，失败返回 -1 并设置 errno。
+
+## 文件长度与访问检查
+
+以下接口声明于 `<unistd.h>`，成功返回 0，失败返回 -1 并设置 errno。
+
+| 接口 | 行为 |
+| --- | --- |
+| `truncate(path, length)` | 调整文件长度，跟随最终符号链接，需要目标文件的写权限 |
+| `ftruncate(fd, length)` | 调整已打开文件的长度，要求 fd 可写，不改变当前文件偏移 |
+| `access(path, mode)` | 使用真实 UID/GID 检查文件是否存在及访问权限 |
+| `faccessat(dirfd, path, mode, flags)` | 相对目录 fd 检查；`AT_EACCESS` 改用有效 UID/GID |
+
+长度不能为负数。缩短文件会丢弃尾部，增长部分读作零；硬链接和有效 fd 仍指向同一个文件。mode 可用 `F_OK`，或组合 `R_OK/W_OK/X_OK`；权限查询结果不保证后续操作必然成功。
+
+## 文件截断与映射
+
+`truncate/ftruncate` 和 `O_TRUNC` 会使新文件末尾以外的完整映射页失效，包括私有 COW 页面；再次访问产生 `SIGBUS`。EOF 所在的部分页面仍可访问，文件和共享缓存的尾部清零；文件重新增长后，已失效页面按当前文件内容重新加载。
+
+普通写入不采用上述整页撤销规则，私有映射仍保留其隔离行为。当前 `SIGBUS` 投递接入 x86/x64；需要撤销现有页面、但平台尚未支持跨核 TLB 同步时，截断返回 `EOPNOTSUPP`。
+
 ## 创建属性与 umask
 
 open 在 O_CREAT 时读取第三参数 mode，mkdir 使用传入的目录 mode。用户库、OPEN syscall 和 Fileman 将它传到 VFS；调用者必须提供 mode，不能再使用省略第三参数的 O_CREAT 调用。当前创建接口接受基础 rwx 位，初始权限为 `(mode & 0777) & ~umask`，特殊位不通过请求 mode 设置；setgid 父目录的继承由 VFS 单独处理。

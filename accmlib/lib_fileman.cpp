@@ -30,6 +30,65 @@ int open(const char* path, int oflag, ...) {
 	return int(PosixIoResult(stdsint(syscall(syscall_t::OPEN, _IMM(path), oflag, mode))));
 }
 
+// POSIX openat: https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html.
+int openat(int directory_fd, const char* path, int flags, ...) {
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list arguments;
+		va_start(arguments, flags);
+		mode = va_arg(arguments, mode_t);
+		va_end(arguments);
+	}
+	file_open_at_request_t request{path, flags, mode};
+	const auto status = stdsint(syscall(syscall_t::FILE, _IMM(SyscallExtendFile::OpenAt), stduint(directory_fd), _IMM(&request)));
+	if (status < 0) { errno = int(-status); return -1; }
+	return int(status);
+}
+
+// POSIX mkdirat: https://pubs.opengroup.org/onlinepubs/9799919799/functions/mkdir.html.
+int mkdirat(int directory_fd, const char* path, mode_t mode) {
+	file_directory_at_request_t request{path, mode};
+	const auto status = stdsint(syscall(syscall_t::FILE, _IMM(SyscallExtendFile::CreateDirectoryAt), stduint(directory_fd), _IMM(&request)));
+	if (status < 0) { errno = int(-status); return -1; }
+	return int(status);
+}
+
+// POSIX.1 file operations use FILE and translate negative errno uniformly.
+static int ExtendFile(SyscallExtendFile operation, stdsint argument, const void* request) {
+	const auto status = stdsint(syscall(syscall_t::FILE, _IMM(operation), stduint(argument), _IMM(request)));
+	if (status < 0) { errno = int(-status); return -1; }
+	return int(status);
+}
+
+int truncate(const char* path, off_t length) {
+	file_truncate_request_t request{path, sint64(length)};
+	return ExtendFile(SyscallExtendFile::TruncatePath, 0, &request);
+}
+
+int ftruncate(int fd, off_t length) {
+	file_truncate_request_t request{nullptr, sint64(length)};
+	return ExtendFile(SyscallExtendFile::TruncateDescriptor, fd, &request);
+}
+
+int faccessat(int directory_fd, const char* path, int mode, int flags) {
+	file_access_at_request_t request{path, mode, flags};
+	return ExtendFile(SyscallExtendFile::CheckAccessAt, directory_fd, &request);
+}
+
+int access(const char* path, int mode) {
+	return faccessat(AT_FDCWD, path, mode, 0);
+}
+
+int unlinkat(int directory_fd, const char* path, int flags) {
+	file_remove_at_request_t request{path, flags};
+	return ExtendFile(SyscallExtendFile::RemoveAt, directory_fd, &request);
+}
+
+int renameat(int source_fd, const char* source, int destination_fd, const char* destination) {
+	file_rename_at_request_t request{source, destination_fd, destination};
+	return ExtendFile(SyscallExtendFile::RenameAt, source_fd, &request);
+}
+
 int fcntl(int fd, int cmd, ...) {
 	stduint arg = 0;
 	va_list ap;

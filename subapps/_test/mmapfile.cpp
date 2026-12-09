@@ -10,10 +10,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <c/ISO_IEC_STD/errno.h>
 
 using namespace uni;
 
 static volatile char elf_bss_probe[8192 + 17];
+static volatile sig_atomic_t mapping_ready_descriptor = -1;
+
+static void FailMappingChild(int status) {
+	if (mapping_ready_descriptor >= 0) {
+		const char failed = 'E';
+		write(mapping_ready_descriptor, &failed, 1);
+	}
+	_exit(status);
+}
+
+static void MappingChildSignal(int) {
+	FailMappingChild(35);
+}
+
 
 static int TestMappingABI() {
 	const stduint page_size = 4096;
@@ -562,10 +577,13 @@ int main(int argc, char** argv)
 			outsfmt("Error: Failed to prepare read-only buffer test!\n\r");
 			return -1;
 		}
+		errno = 0;
 		int readonly_write = read(fd, (void*)readonly_map, 1);
+		const int readonly_error = errno;
 		close(fd);
-		if (readonly_write != 0 || readonly_ptr[0] != 'W') {
-			outsfmt("Error: File read wrote through a read-only mapping!\n\r");
+		if (readonly_write != -1 || readonly_error != EFAULT || readonly_ptr[0] != 'W') {
+			outsfmt("Error: Read-only destination: read=%d errno=%d byte=0x%02x!\n\r",
+				readonly_write, readonly_error, unsigned((unsigned char)readonly_ptr[0]));
 			return -1;
 		}
 		outsfmt("Success: Read-only MMAP is readable and rejected a kernel write!\n\r");
@@ -1010,7 +1028,7 @@ int main(int argc, char** argv)
 		fd = sys_createfil(map_file);
 		static const char map_content[] = "read-only cached page";
 		if (fd < 0 || write(fd, map_content, sizeof(map_content) - 1) !=
-			sizeof(map_content) - 1) {
+			sizeof(map_content) - 1 || ftruncate(fd, 2 * map_page_size)) {
 			outsfmt("Error: Failed to prepare shared mapping file!\n\r");
 			if (fd >= 0) close(fd);
 			return -1;
@@ -1051,26 +1069,37 @@ int main(int argc, char** argv)
 					close(map_release[gate][1]);
 					if (gate != index) close(map_release[gate][0]);
 				}
+				mapping_ready_descriptor = map_ready_pipe[1];
+				if (signal(SIGBUS, MappingChildSignal) == SIG_ERR ||
+					signal(SIGSEGV, MappingChildSignal) == SIG_ERR) FailMappingChild(36);
 				int map_fd = sysopen(map_file);
 				void* mapped = map_fd < 0 ? MAP_FAILED :
 					mmap(nullptr, map_page_size * 2, PROT_READ, MAP_SHARED, map_fd, 0);
 				if (map_fd >= 0) close(map_fd);
-				if (mapped == MAP_FAILED) _exit(30);
+				if (mapped == MAP_FAILED) FailMappingChild(30);
 				const char* bytes = (const char*)mapped;
-				if (memcmp(bytes, map_content, sizeof(map_content) - 1) ||
-					bytes[sizeof(map_content) - 1] != 0 ||
-					bytes[map_page_size - 1] != 0 || bytes[map_page_size] != 0 ||
-					bytes[map_page_size * 2 - 1] != 0) _exit(31);
+				if (memcmp(bytes, map_content, sizeof(map_content) - 1)) {
+					outsfmt("Error: Mapping child %d read a mismatched file prefix!\n\r", index);
+					FailMappingChild(31);
+				}
+				if (bytes[sizeof(map_content) - 1] != 0 || bytes[map_page_size - 1] != 0 ||
+					bytes[map_page_size] != 0 || bytes[map_page_size * 2 - 1] != 0) {
+					outsfmt("Error: Mapping zero-fill bytes: %02x %02x %02x %02x!\n\r",
+						unsigned((unsigned char)bytes[sizeof(map_content) - 1]), unsigned((unsigned char)bytes[map_page_size - 1]),
+						unsigned((unsigned char)bytes[map_page_size]), unsigned((unsigned char)bytes[map_page_size * 2 - 1]));
+					FailMappingChild(37);
+				}
 				const char ready = 'R';
-				if (write(map_ready_pipe[1], &ready, 1) != 1) _exit(32);
+				if (write(map_ready_pipe[1], &ready, 1) != 1) FailMappingChild(32);
+				mapping_ready_descriptor = -1;
 				close(map_ready_pipe[1]);
 				char release = 0;
 				if (read(map_release[index][0], &release, 1) != 1 ||
-					release != 'G') _exit(33);
+					release != 'G') FailMappingChild(33);
 				close(map_release[index][0]);
 				if (bytes[map_page_size] != 0 ||
 					(bytes[0] != map_content[0] && bytes[0] != 'U') ||
-					munmap(mapped, map_page_size * 2) != 0) _exit(34);
+					munmap(mapped, map_page_size * 2) != 0) FailMappingChild(34);
 				_exit(0);
 			}
 		}
@@ -1109,12 +1138,19 @@ int main(int argc, char** argv)
 		child_status = -1;
 		pid_t first_completed = wait(&child_status);
 		bool first_ok = first_completed == map_children[0] && child_status == 0;
+		if (!first_ok) outsfmt("Error: Mapping child %d exited with status %d!\n\r", first_completed, child_status);
 		bool second_released = map_ready &&
 			write(map_release[1][1], &release, 1) == 1;
 		close(map_release[1][1]);
 		child_status = -1;
 		pid_t second_completed = wait(&child_status);
 		bool second_ok = second_completed == map_children[1] && child_status == 0;
+		if (!second_ok) outsfmt("Error: Mapping child %d exited with status %d!\n\r", second_completed, child_status);
+		if (!map_ready || !new_version_ok || !first_released || !first_ok || !second_released || !second_ok) {
+			outsfmt("Error: Independent cached mappings failed!\n\r");
+			unlink(map_file);
+			return -1;
+		}
 		// 20. Private file mappings must isolate user writes, kernel writes and fork.
 		fd = sysopen(map_file);
 		void* private_read_map = fd < 0 ? MAP_FAILED :
@@ -1212,8 +1248,7 @@ int main(int argc, char** argv)
 			return -1;
 		}
 		bool map_removed = unlink(map_file) == 0;
-		if (!map_ready || !new_version_ok || !first_released || !first_ok ||
-			!second_released || !second_ok || !map_removed) {
+		if (!map_removed) {
 			outsfmt("Error: Independent cached mappings failed!\n\r");
 			return -1;
 		}
@@ -1337,8 +1372,8 @@ int main(int argc, char** argv)
 		close(truncate_fd);
 		if (new_written != 1 || ((char*)shared_reader)[0] != 'N' ||
 			((char*)shared_reader)[1] != 0 ||
-			((char*)private_snapshot)[0] != 'a' ||
-			((char*)private_after_write)[0] != 'S' ||
+			((char*)private_snapshot)[0] != 'N' ||
+			((char*)private_after_write)[0] != 'N' ||
 			munmap(shared_reader, map_page_size) != 0 ||
 			munmap(private_snapshot, map_page_size) != 0 ||
 			munmap(private_after_write, map_page_size) != 0) {

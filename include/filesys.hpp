@@ -27,9 +27,22 @@ struct file_permission_request_t;
 
 namespace uni {
 	extern Mutex_T<ThreadBlock> file_write_request_lock;
+	extern Mutex_T<ThreadBlock> vfs_lock;
+	#if CONFIG_ENABLE_MMU
+	extern Mutex_T<ThreadBlock> shared_file_copy_lock;
+	#endif
 
 struct VFSReclaimRecord;
 struct vfs_inode;
+
+#if CONFIG_ENABLE_MMU
+struct VFSFileMapping {
+	ProcessBlock* process = nullptr;
+	stduint begin = 0;
+	stduint end = 0;
+	stduint file_offset = 0;
+};
+#endif
 struct vfs_super_block;
 struct vfs_dentry;
 
@@ -119,6 +132,9 @@ struct vfs_inode {
 	stduint i_size = 0;               // File size in bytes
 	uint32 i_nlink = 0;
 	bool i_nlink_valid = false;
+	#if CONFIG_ENABLE_MMU
+	UniquePtr<Vector<VFSFileMapping>> file_mappings;
+	#endif
 	VFSReclaimRecord* reclaim_record = nullptr;
 	FilesysMetadata metadata;
 	uint32 metadata_overlay = 0;
@@ -129,6 +145,45 @@ struct vfs_inode {
 	SharedPtr<byte> handle_owner; // Owns backend handle memory; released before mount_state.
 	void* internal_handler = nullptr; // Borrowed backend view, or a non-owning device/pipe/socket handle.
 };
+
+#if CONFIG_ENABLE_MMU
+struct VFSFileMappingChange {
+	SharedPtr<vfs_inode> inode;
+	UniquePtr<Vector<VFSFileMapping>> mappings;
+};
+struct VFSFileMappingPlan {
+	UniquePtr<VFSFileMappingChange[]> changes;
+	stduint count = 0;
+};
+struct VFSFileTruncatePage {
+	ProcessBlock* process = nullptr;
+	PageEntry* leaf = nullptr;
+	stduint address = 0;
+	stduint physical = 0;
+	stduint raw = 0;
+	stduint file_offset = 0;
+	bool shared = false;
+};
+struct VFSFileTruncatePlan {
+	UniquePtr<VFSFileTruncatePage[]> pages;
+	stduint count = 0;
+	bool detached = false;
+	~VFSFileTruncatePlan();
+};
+// Caller holds vfs_lock; prepare storage before publishing VMA or page-table changes.
+bool PrepareFileMapping(vfs_inode* inode, const VFSFileMapping& mapping,
+	UniquePtr<Vector<VFSFileMapping>>& prepared);
+void CommitFileMapping(vfs_inode* inode, UniquePtr<Vector<VFSFileMapping>>& prepared);
+bool PrepareFileUnmap(ProcessBlock* process, stduint begin, stduint end, VFSFileMappingPlan& plan);
+void CommitFileUnmap(VFSFileMappingPlan& plan);
+void TransferFileMappings(ProcessBlock* source, ProcessBlock* destination);
+void ForgetFileMappings(ProcessBlock* process, vfs_inode* inode);
+// Caller holds shared_file_copy_lock and vfs_lock; detached pages retain their mapping references.
+int PrepareFileTruncate(vfs_inode* inode, stduint size, VFSFileTruncatePlan& plan);
+void RestoreFileTruncate(VFSFileTruncatePlan& plan);
+void CompleteFileTruncate(vfs_inode* inode, VFSFileTruncatePlan& plan);
+void WaitForFileUserCopies();
+#endif
 
 // Callers hold vfs_lock; deferred mapping changes remain visible before backend writeback.
 void UpdateInodeTimesUnlocked(vfs_inode* inode, uint32 fields, bool persist = true);
@@ -290,7 +345,7 @@ public:
 	// User-originated opens supply the process credentials and saved CWD identity.
 	// Trusted kernel callers may pass null credentials. Returns zero or a negative errno.
 	static int Open(const char* pathname, int flags, vfs_file** out_file, vfs_dentry* base = nullptr,
-		const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0, const FilesysCreateAttributes* creation = nullptr);
+		const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0, const FilesysCreateAttributes* creation = nullptr, const SharedPtr<vfs_file>& directory = {});
 	// Authorize execution and retain the file; the ELF loader parses and installs the authorized image.
 	static int OpenExecutable(const char* pathname, vfs_file** out_file,
 		const ProcessCredentials& credentials, vfs_dentry* base = nullptr, uint64 cwd_identity = 0, ProcessCredentials* next_credentials = nullptr, uint64* content_version = nullptr);
@@ -299,7 +354,9 @@ public:
 	static int Read(vfs_file* file, void* buf, stduint count);
 	// request_locked is reserved for Fileman's multi-chunk writes holding file_write_request_lock.
 	static int Write(vfs_file* file, const void* buf, stduint count, bool request_locked = false, const ProcessCredentials* credentials = nullptr);
-	static bool Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials = nullptr);
+	static int Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials = nullptr);
+	static int TruncatePath(const char* path, stduint size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity);
+	static int AccessAt(const char* path, int mode, int flags, const SharedPtr<vfs_file>& directory, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity);
 	static int ClearSetIdForWrite(vfs_inode* inode);
 	static bool PrepareCredentialChange(ProcessBlock& process);
 	#ifdef _FILESYS_DATETIME
@@ -313,16 +370,16 @@ public:
 	static bool Remove(const char* pathname, vfs_dentry* base = nullptr,
 		const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0);
 	static int Unlink(const char* pathname, vfs_dentry* base,
-		const ProcessCredentials* credentials, uint64 cwd_identity);
+		const ProcessCredentials* credentials, uint64 cwd_identity, const SharedPtr<vfs_file>& directory = {});
 	static int Link(const char* source, const char* destination, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
 	static int Symlink(const char* target, const char* path, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
 	static stdsint Readlink(const char* path, void* buffer, stduint capacity, vfs_dentry* cwd, const ProcessCredentials* credentials, uint64 cwd_identity);
 	// Remove only empty directories, protecting mount roots and enforcing parent and sticky permissions.
-	static int RemoveDirectory(const char* pathname, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity);
+	static int RemoveDirectory(const char* pathname, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity, const SharedPtr<vfs_file>& directory = {});
 	// Drop a retained inode under VFS serialization, including backend storage reclamation.
 	static void ReleaseInode(SharedPtr<vfs_inode>& inode);
 	// Rename with replacement; check both parents and sticky ownership, retaining the replaced inode until its last reference; return zero or a negative errno.
-	static int Rename(const char* source, const char* destination, vfs_dentry* base = nullptr, const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0);
+	static int Rename(const char* source, const char* destination, vfs_dentry* base = nullptr, const ProcessCredentials* credentials = nullptr, uint64 cwd_identity = 0, const SharedPtr<vfs_file>& source_directory = {}, const SharedPtr<vfs_file>& destination_directory = {});
 	// Retain an inode only when the weak identity entry still refers to a live object.
 	static SharedPtr<vfs_inode> FindInode(uint64 identity);
 	//

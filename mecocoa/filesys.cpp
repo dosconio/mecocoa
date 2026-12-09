@@ -97,6 +97,7 @@ namespace uni {
 
 	vfs_inode::~vfs_inode() {
 		#if CONFIG_ENABLE_MMU
+		KASSERT(!file_mappings || !file_mappings->Count());
 		if (identity && (i_mode & I_TYPE_MASK) == I_REGULAR) ForgetFileCacheInode(identity);
 		#endif
 		if (is_unlinked && reclaim_record && mount_state && mount_state->filesystem) {
@@ -471,27 +472,57 @@ namespace uni {
 	}
 
 	// Caller holds vfs_lock.
-	static bool TruncateInode(vfs_inode* inode, stduint size, const ProcessCredentials* credentials = nullptr) {
-		if (!inode || (inode->i_mode & I_TYPE_MASK) != I_REGULAR) return false;
+	static int TruncateInode(vfs_inode* inode, stduint size, const ProcessCredentials* credentials = nullptr) {
+		if (!inode) return -EBADF;
+		if ((inode->i_mode & I_TYPE_MASK) == I_DIRECTORY) return -EISDIR;
+		if ((inode->i_mode & I_TYPE_MASK) != I_REGULAR) return -EINVAL;
+		if (inode->mount_state && inode->mount_state->read_only) return -EROFS;
 		#if CONFIG_ENABLE_MMU
-		if (ExecutableFilePinned(inode)) return false;
+		if (ExecutableFilePinned(inode)) return -ETXTBSY;
 		#endif
 		auto* fs = GetInodeFilesystem(inode);
-		if (!fs) return false;
+		if (!fs || fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
+		FilesysPermissionResult native;
+		if (!fs->permit(inode->internal_handler, native)) {
+			if (native.status != FilesysPermissionStatus::Unsupported) return -EIO;
+		}
+		else if (native.fields.mode && native.mode_mask != 07777 &&
+			(native.mode_mask & 0222) == 0222 && !(native.mode & 0222)) return -EACCES;
 		#if CONFIG_ENABLE_MMU
-		if (!PrepareSharedFileTruncate(inode)) return false;
+		VFSFileTruncatePlan truncate_plan;
+		const int prepared = PrepareFileTruncate(inode, size, truncate_plan);
+		if (prepared < 0) return prepared;
 		const stduint old_size = inode->i_size;
 		#endif
-		if (fs->getFaultState() != FilesysFaultState::Healthy) return false;
-		if (credentials && credentials->efct.uid && Filesys::ClearSetIdForWrite(inode) < 0) return false;
-		if (!fs->truncate(inode->internal_handler, size)) return false;
+		const stduint old_mode = inode->i_mode;
+		const bool clear = credentials && credentials->efct.uid && (old_mode & 06000);
+		FilesysPermissionResult update;
+		if (clear) {
+			update.fields.mode = true;
+			update.mode_mask = 06000;
+			if (!fs->permit(inode->internal_handler, update, true)) return -(fs->error == FilesysError::Success ? EOPNOTSUPP : Filesys::GetErrorNumber(fs->error));
+		}
+		if (!fs->truncate(inode->internal_handler, size)) {
+			const int error = fs->error == FilesysError::Overflow ? EFBIG :
+				fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error);
+			if (clear) {
+				update = {};
+				update.fields.mode = true;
+				update.mode_mask = 06000;
+				update.mode = old_mode & 06000;
+				if (!fs->permit(inode->internal_handler, update, true)) return -EIO;
+			}
+			return -error;
+		}
+		if (clear) inode->i_mode &= ~stduint(06000);
 		inode->i_size = size;
 		UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 		#if CONFIG_ENABLE_MMU
 		CompleteSharedFileTruncate(inode, old_size, size);
+		CompleteFileTruncate(inode, truncate_plan);
 		#endif
 		AdvanceContentVersion(inode);
-		return true;
+		return 0;
 	}
 
 
@@ -677,7 +708,8 @@ namespace uni {
 		virtual bool truncate(void* handler, stduint size) override {
 			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
-			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || !ReserveRootFs(*node, size)) return false;
+			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR) { error = FilesysError::InvalidArgument; return false; }
+			if (!ReserveRootFs(*node, size)) { error = FilesysError::NoMemory; return false; }
 			if (size < node->size) MemSet(node->data + size, 0, node->size - size);
 			node->size = size;
 			return true;
@@ -1731,15 +1763,8 @@ int Filesys::Symlink(const char* target, const char* path, vfs_dentry* cwd,
 	parameter.linkdest = target;
 	parameter.attributes = &attributes;
 	sb->fs->error = FilesysError::Unsupported;
-	if (!sb->fs->create(name, 0, parameter)) {
-		switch (sb->fs->error_number) {
-		case ENOMEM: return -ENOMEM;
-		case ENOSPC: return -ENOSPC;
-		case EINVAL: return -EINVAL;
-		case EOPNOTSUPP: return -EOPNOTSUPP;
-		default: return -EIO;
-		}
-	}
+	if (!sb->fs->create(name, 0, parameter))
+		return -(sb->fs->error == FilesysError::Success ? EIO : GetErrorNumber(sb->fs->error));
 	inode->handle_owner = parameter.handler;
 	inode->internal_handler = inode->handle_owner.get();
 	inode->i_mode = I_LNK | attributes.mode;
@@ -1833,20 +1858,27 @@ static int QueryPathStatusUnlocked(const char* path, const ProcessCredentials& c
 	return FillStatUnlocked(entry->d_inode, *result, nlink, nlink_valid);
 }
 
+// Caller holds vfs_lock; the retained descriptor keeps directory storage alive.
+static int ResolveDirectoryAt(const char* path, const SharedPtr<vfs_file>& directory,
+	vfs_dentry*& base, uint64& identity) {
+	if (!path || !*path) return -ENOENT;
+	if (*path == '/' || !directory) return 0;
+	const auto& inode = directory->f_inode;
+	if (!inode) return -EBADF;
+	if ((inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
+	if (inode->is_unlinked || !directory->f_directory ||
+		!IsLinkedWorkingDirectory(directory->f_directory, inode->identity)) return -ENOENT;
+	base = directory->f_directory;
+	identity = base == vfs_root ? 0 : inode->identity;
+	return 0;
+}
+
 int Filesys::StatAt(const char* path, int flags, const SharedPtr<vfs_file>& directory,
 	const ProcessCredentials& credentials, vfs_dentry* cwd, uint64 cwd_identity, file_status_full_t& result) {
 	MutexLocal guard(&vfs_lock);
 	if (flags & ~AT_SYMLINK_NOFOLLOW) return -EINVAL;
-	if (!path || !*path) return -ENOENT;
-	if (*path != '/' && directory) {
-		const auto& inode = directory->f_inode;
-		if (!inode) return -EBADF;
-		if ((inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
-		if (inode->is_unlinked || !directory->f_directory ||
-			!IsLinkedWorkingDirectory(directory->f_directory, inode->identity)) return -ENOENT;
-		cwd = directory->f_directory;
-		cwd_identity = cwd == vfs_root ? 0 : inode->identity;
-	}
+	const int base_status = ResolveDirectoryAt(path, directory, cwd, cwd_identity);
+	if (base_status < 0) return base_status;
 	return QueryPathStatusUnlocked(path, credentials, cwd, cwd_identity, !(flags & AT_SYMLINK_NOFOLLOW),
 		nullptr, nullptr, nullptr, &result);
 }
@@ -2441,7 +2473,7 @@ int Filesys::GetMappingPermissions(vfs_file* file, int open_mode, bool shared, s
 }
 
 int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dentry* base,
-	const ProcessCredentials* credentials, uint64 cwd_identity, const FilesysCreateAttributes* creation) {
+	const ProcessCredentials* credentials, uint64 cwd_identity, const FilesysCreateAttributes* creation, const SharedPtr<vfs_file>& directory) {
 	if (!out_file) return -EINVAL;
 	*out_file = nullptr;
 	const int mode = flags & O_ACCMODE;
@@ -2452,6 +2484,8 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 	OptionalWriteRequestLock request_guard(flags & O_TRUNC);
 	OptionalSharedFileCopyLock copy_guard(flags & O_TRUNC);
 	MutexLocal guard(&vfs_lock);
+	const int base_status = ResolveDirectoryAt(pathname, directory, base, cwd_identity);
+	if (base_status < 0) return base_status;
 	if (credentials && pathname && *pathname != '/' &&
 		!IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* dentry = nullptr;
@@ -2481,8 +2515,10 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		}
 		if (!MayAccess(inode, credentials, access)) return -EACCES;
 		// O_TRUNC only applies to regular files, never device nodes or FIFOs.
-		if ((flags & O_TRUNC) && (access & AccessWrite) && type == I_REGULAR &&
-			!TruncateInode(&inode, 0, credentials)) return -EIO;
+		if ((flags & O_TRUNC) && (access & AccessWrite) && type == I_REGULAR) {
+			const int status = TruncateInode(&inode, 0, credentials);
+			if (status < 0) return status;
+		}
 		file->f_inode = dentry->d_inode;
 	}
 	else {
@@ -2695,14 +2731,61 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	return bytes;
 }
 
-bool Filesys::Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials) {
-	if (!file || !file->f_inode) return false;
+int Filesys::Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials) {
+	if (!file || !file->f_inode) return -EBADF;
 	OptionalWriteRequestLock request_guard(true);
 	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
 	int mode = file->f_mode & O_ACCMODE;
-	if (mode != O_WRONLY && mode != O_RDWR) return false;
+	if (mode != O_WRONLY && mode != O_RDWR) return -EINVAL;
 	return TruncateInode(file->f_inode.get(), size, credentials);
+}
+
+// POSIX truncate: https://pubs.opengroup.org/onlinepubs/9799919799/functions/truncate.html.
+int Filesys::TruncatePath(const char* path, stduint size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity) {
+	OptionalWriteRequestLock request_guard(true);
+	OptionalSharedFileCopyLock copy_guard(true);
+	MutexLocal guard(&vfs_lock);
+	if (path && *path != '/' && !IsLinkedWorkingDirectory(base, identity)) return -ESTALE;
+	vfs_dentry* entry = nullptr;
+	const int lookup = ResolvePath(path, base, &credentials, entry);
+	if (lookup < 0) return lookup;
+	if (!entry->d_inode) return -ENOENT;
+	if (!MayAccess(*entry->d_inode, &credentials, AccessWrite)) return -EACCES;
+	return TruncateInode(entry->d_inode.get(), size, &credentials);
+}
+
+// POSIX access uses real IDs unless AT_EACCESS selects effective IDs.
+int Filesys::AccessAt(const char* path, int mode, int flags, const SharedPtr<vfs_file>& directory,
+	const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity) {
+	if ((mode & ~7) || (flags & ~AT_EACCESS)) return -EINVAL;
+	auto checked = credentials;
+	if (!(flags & AT_EACCESS)) checked.efct = checked.real;
+	MutexLocal guard(&vfs_lock);
+	const int selected = ResolveDirectoryAt(path, directory, base, identity);
+	if (selected < 0) return selected;
+	if (*path != '/' && !IsLinkedWorkingDirectory(base, identity)) return -ESTALE;
+	vfs_dentry* entry = nullptr;
+	const int lookup = ResolvePath(path, base, &checked, entry);
+	if (lookup < 0) return lookup;
+	if (!entry->d_inode) return -ENOENT;
+	const auto& inode = *entry->d_inode;
+	if ((mode & 2) && inode.mount_state && inode.mount_state->read_only) return -EROFS;
+	if (mode & 2) {
+		auto* fs = GetInodeFilesystem(entry->d_inode.get());
+		if (!fs) return -EIO;
+		FilesysPermissionResult native;
+		if (!fs->permit(inode.internal_handler, native)) {
+			if (native.status != FilesysPermissionStatus::Unsupported) return PermissionError(native.status);
+		}
+		else if (native.fields.mode && native.mode_mask != 07777 &&
+			(native.mode_mask & 0222) == 0222 && !(native.mode & 0222)) return -EACCES;
+	}
+	if ((mode & 1) && (inode.i_mode & I_TYPE_MASK) == I_REGULAR) {
+		if (inode.mount_state && inode.mount_state->no_execute) return -EACCES;
+		if (!checked.efct.uid && !(inode.i_mode & 0111)) return -EACCES;
+	}
+	return MayAccess(inode, &checked, stduint(mode)) ? 0 : -EACCES;
 }
 
 #ifdef _FILESYS_DATETIME
@@ -2891,9 +2974,11 @@ bool Filesys::Remove(const char* pathname, vfs_dentry* base,
 }
 
 int Filesys::Unlink(const char* pathname, vfs_dentry* base,
-	const ProcessCredentials* credentials, uint64 cwd_identity) {
+	const ProcessCredentials* credentials, uint64 cwd_identity, const SharedPtr<vfs_file>& directory) {
 	if (!pathname || !*pathname) return -ENOENT;
 	MutexLocal guard(&vfs_lock);
+	const int selected = ResolveDirectoryAt(pathname, directory, base, cwd_identity);
+	if (selected < 0) return selected;
 	if (credentials && pathname && *pathname != '/' &&
 		!IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* dentry = nullptr;
@@ -2940,7 +3025,7 @@ void Filesys::ReleaseInode(SharedPtr<vfs_inode>& inode) {
 }
 
 // Remove a directory name only after its backend has verified emptiness without dropping vfs_lock.
-int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity) {
+int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity, const SharedPtr<vfs_file>& directory) {
 	if (!pathname || !*pathname) return -ENOENT;
 	const char* end = pathname + StrLength(pathname);
 	while (end > pathname && end[-1] == '/') --end;
@@ -2952,6 +3037,8 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	if (length == 2 && leaf[0] == '.' && leaf[1] == '.') return -EINVAL;
 
 	MutexLocal guard(&vfs_lock);
+	const int selected = ResolveDirectoryAt(pathname, directory, base, cwd_identity);
+	if (selected < 0) return selected;
 	if (*pathname != '/' && !IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
 	vfs_dentry* entry = nullptr;
 	const int status = ResolveEntryPath(pathname, base, credentials, entry);
@@ -2996,10 +3083,17 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	return 0;
 }
 
-int Filesys::Rename(const char* source, const char* destination, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity) {
+int Filesys::Rename(const char* source, const char* destination, vfs_dentry* base, const ProcessCredentials* credentials, uint64 cwd_identity, const SharedPtr<vfs_file>& source_directory, const SharedPtr<vfs_file>& destination_directory) {
 	if (!source || !*source || !destination || !*destination) return -ENOENT;
 	MutexLocal guard(&vfs_lock);
-	if (credentials && (*source != '/' || *destination != '/') && !IsLinkedWorkingDirectory(base, cwd_identity)) return -ESTALE;
+	vfs_dentry* destination_base = base;
+	uint64 destination_identity = cwd_identity;
+	int selected = ResolveDirectoryAt(source, source_directory, base, cwd_identity);
+	if (selected < 0) return selected;
+	selected = ResolveDirectoryAt(destination, destination_directory, destination_base, destination_identity);
+	if (selected < 0) return selected;
+	if (credentials && ((*source != '/' && !IsLinkedWorkingDirectory(base, cwd_identity)) ||
+		(*destination != '/' && !IsLinkedWorkingDirectory(destination_base, destination_identity)))) return -ESTALE;
 	vfs_dentry* source_dentry = nullptr;
 	const int source_lookup = ResolveEntryPath(source, base, credentials, source_dentry);
 	if (source_lookup < 0) return source_lookup;
@@ -3013,12 +3107,12 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	if ((source_length == 1 && source_name[0] == '.') || (source_length == 2 && source_name[0] == '.' && source_name[1] == '.')) return -EINVAL;
 	vfs_dentry* destination_parent = nullptr;
 	const char* destination_name = nullptr;
-	const int parent_lookup = ResolveParentAndName(destination, base, credentials, &destination_parent, &destination_name);
+	const int parent_lookup = ResolveParentAndName(destination, destination_base, credentials, &destination_parent, &destination_name);
 	if (parent_lookup < 0) return parent_lookup;
 	if (!destination_parent->d_inode || !destination_parent->d_inode->i_sb ||
 		(destination_parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
 	vfs_dentry* existing_destination = nullptr;
-	const int destination_lookup = ResolveEntryPath(destination, base, credentials, existing_destination);
+	const int destination_lookup = ResolveEntryPath(destination, destination_base, credentials, existing_destination);
 	if (destination_lookup < 0 && destination_lookup != -ENOENT) return destination_lookup;
 	// Keep references inside the lock's lifetime so final reclamation cannot race namespace updates.
 	auto source_inode = source_dentry->d_inode;

@@ -250,6 +250,7 @@ void ProcessBlock::Release(ProcessBlock* pb) {
 		if (Sysinfo::echo_applife_trace())
 			ploginfo("ProcessBlock::Release() [%d] [%p]", pb->getID(), pb);
 		#if CONFIG_ENABLE_MMU
+		KASSERT(!pb->file_mapping_count);
 		Memory::ReleasePagingMappings(pb->paging);
 		#endif
 		pb->~ProcessBlock();
@@ -729,9 +730,8 @@ static bool DeliverWaitResultAtomically(ProcessBlock* pparent, stduint child_pid
 			!PrepareUserBuffer(pparent, _IMM(pending_message),
 				sizeof(prepared_message), true,
 				true _Comment(caller_holds_pb_mutex_mapping))) return false;
-		Paging& message_paging = message_in_kernel ? kernel_paging : pparent->paging;
-		if (MemCopyP(&prepared_message, kernel_paging, pending_message,
-			message_paging, sizeof(prepared_message)) != sizeof(prepared_message)) return false;
+		if (MccaMemCopyPPrepared(&prepared_message, nullptr, true, pending_message,
+			pparent, message_in_kernel, sizeof(prepared_message)) != sizeof(prepared_message)) return false;
 		const stduint prepared_length = minof((stduint)sizeof(args),
 			prepared_message.data.length);
 		if (prepared_length && !message_in_kernel &&
@@ -757,8 +757,8 @@ static bool DeliverWaitResultAtomically(ProcessBlock* pparent, stduint child_pid
 
 			CommMsg current_message = {};
 			#if CONFIG_ENABLE_MMU
-			if (MemCopyP(&current_message, kernel_paging, pending_message,
-				message_paging, sizeof(current_message)) != sizeof(current_message)) return false;
+			if (MccaMemCopyPPrepared(&current_message, nullptr, true, pending_message,
+				pparent, message_in_kernel, sizeof(current_message)) != sizeof(current_message)) return false;
 			#else
 			current_message = *pending_message;
 			#endif

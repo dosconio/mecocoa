@@ -803,6 +803,364 @@ static int TestOpenDescription(const char* base) {
 	return passed ? 0 : 1;
 }
 
+// POSIX directory-relative operations retain the opened directory across rename.
+static int TestOpenAt(const char* base) {
+	if (!base || StrLength(base) > 360) return 1;
+	auto* paths = static_cast<char*>(malloc(5 * 512));
+	auto* info = static_cast<struct stat*>(malloc(sizeof(struct stat)));
+	if (!paths || !info) { free(paths); free(info); return 1; }
+	snprintf(paths, 512, "%s/at-%u", base, unsigned(getpid()));
+	snprintf(paths + 512, 512, "%s/before", paths);
+	snprintf(paths + 1024, 512, "%s/after", paths);
+	snprintf(paths + 1536, 512, "%s/after/item", paths);
+	snprintf(paths + 2048, 512, "%s/after/subdir", paths);
+	const mode_t previous_mask = umask(0022);
+	int directory = -1, file = -1, reopened = -1;
+	bool passed = false, created = false, renamed = false;
+	const char* step = "create fixture";
+	do {
+		if (mkdir(paths, 0700)) break;
+		created = true;
+		if (mkdir(paths + 512, 0755)) break;
+		directory = open(paths + 512, O_RDONLY | O_DIRECTORY);
+		if (directory < 0) break;
+		step = "create file and directory through dirfd";
+		if (mkdirat(directory, "subdir", 0777)) break;
+		file = openat(directory, "item", O_CREAT | O_EXCL | O_RDWR, mode_t(0666));
+		if (file < 0 || write(file, "A", 1) != 1) break;
+		if (fstat(file, info) || (info->st_mode & 0777) != 0644 ||
+			fstatat(directory, "subdir", info, 0) || !S_ISDIR(info->st_mode) || (info->st_mode & 0777) != 0755) break;
+		step = "retain directory identity across rename";
+		if (rename(paths + 512, paths + 1024)) break;
+		renamed = true;
+		reopened = openat(directory, "item", O_RDONLY);
+		char content = 0;
+		if (reopened < 0 || read(reopened, &content, 1) != 1 || content != 'A') break;
+		close(reopened); reopened = -1;
+		step = "reject invalid and non-directory descriptors";
+		errno = 0;
+		reopened = openat(-1, "item", O_RDONLY);
+		if (reopened != -1 || errno != EBADF) break;
+		errno = 0;
+		reopened = openat(file, "item", O_RDONLY);
+		if (reopened != -1 || errno != ENOTDIR) break;
+		errno = 0;
+		if (mkdirat(-1, "subdir", 0755) != -1 || errno != EBADF) break;
+		errno = 0;
+		if (mkdirat(file, "subdir", 0755) != -1 || errno != ENOTDIR) break;
+		step = "absolute paths ignore dirfd";
+		reopened = openat(-1, paths + 1536, O_RDONLY);
+		if (reopened < 0) break;
+		close(reopened); reopened = -1;
+		errno = 0;
+		if (mkdirat(-1, paths + 2048, 0755) != -1 || errno != EEXIST) break;
+		step = "reject empty paths and invalid request pointers";
+		errno = 0;
+		reopened = openat(directory, "", O_RDONLY);
+		if (reopened != -1 || errno != ENOENT) break;
+		if (stdsint(syscall(syscall_t::FILE, _IMM(SyscallExtendFile::OpenAt), stduint(directory), 1)) != -EFAULT) break;
+		passed = true;
+	} while (false);
+	const int error = errno;
+	if (reopened >= 0) close(reopened);
+	if (file >= 0) close(file);
+	if (directory >= 0) close(directory);
+	if (created) {
+		if (!renamed) {
+			snprintf(paths + 1536, 512, "%s/before/item", paths);
+			snprintf(paths + 2048, 512, "%s/before/subdir", paths);
+		}
+		unlink(paths + 1536); rmdir(paths + 2048);
+		rmdir(paths + (renamed ? 1024 : 512)); rmdir(paths);
+	}
+	umask(previous_mask);
+	if (passed) outsfmt("openat/mkdirat test passed\n\r");
+	else outsfmt("openat/mkdirat test failed: %s (errno=%d)\n\r", step, error);
+	free(info); free(paths);
+	return passed ? 0 : 1;
+}
+
+static volatile sig_atomic_t truncate_ready_descriptor = -1;
+
+static void FailTruncateChild(int status) {
+	if (truncate_ready_descriptor >= 0) {
+		const char failed = 'E';
+		write(truncate_ready_descriptor, &failed, 1);
+	}
+	_exit(status);
+}
+
+static void TruncateBusSignal(int) {
+	FailTruncateChild(80);
+}
+
+static void TruncateSegvSignal(int) {
+	FailTruncateChild(84);
+}
+
+static bool WaitTruncateChild(pid_t child, int expected) {
+	siginfo_t status{};
+	if (child <= 0 || waitid(P_PID, child, &status, WEXITED) || status.si_pid != child) return false;
+	if (status.si_status != expected)
+		outsfmt("truncate child exited with status %d (expected %d)\n\r", status.si_status, expected);
+	return status.si_status == expected;
+}
+
+// POSIX.1 ftruncate: discarded complete pages fault with SIGBUS, including private COW pages.
+static bool TestTruncateMappings(int directory_fd) {
+	#if _ACCM == 0x8632 || _ACCM == 0x8664
+	const stduint page_size = 4096;
+	const int fd = openat(directory_fd, "mapped", O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+	if (fd < 0) return false;
+	bool passed = true;
+	const char* step = "map file";
+	for (unsigned mode = 0; mode < 4 && passed; ++mode) {
+		step = "prepare three-page file";
+		if (ftruncate(fd, 3 * page_size)) { passed = false; break; }
+		char* mapping = (char*)mmap(nullptr, 3 * page_size,
+			mode == 2 ? PROT_READ | PROT_WRITE : PROT_READ,
+			mode == 1 || mode == 2 ? MAP_PRIVATE : MAP_SHARED, fd, 0);
+		if (mapping == MAP_FAILED) { passed = false; break; }
+		if (mode != 3) {
+			volatile char value = mapping[2 * page_size];
+			(void)value;
+		}
+		if (mode == 2) mapping[2 * page_size] = 'P';
+		int ready[2] = { -1, -1 }, release[2] = { -1, -1 };
+		pid_t child = -1;
+		if (pipe(ready) || pipe(release)) passed = false;
+		else child = fork();
+		if (!child) {
+			close(ready[0]); close(release[1]);
+			truncate_ready_descriptor = ready[1];
+			if (signal(SIGBUS, TruncateBusSignal) == SIG_ERR ||
+				signal(SIGSEGV, TruncateSegvSignal) == SIG_ERR) FailTruncateChild(82);
+			if (mode == 2) mapping[2 * page_size] = 'C';
+			char token = 'R';
+			if (write(ready[1], &token, 1) != 1) _exit(83);
+			truncate_ready_descriptor = -1;
+			close(ready[1]);
+			if (read(release[0], &token, 1) != 1) _exit(83);
+			volatile char value = mapping[2 * page_size];
+			(void)value;
+			_exit(81);
+		}
+		step = mode == 0 ? "resident shared page" : mode == 1 ? "resident private page" :
+			mode == 2 ? "forked private COW page" : "cold file page";
+		if (child > 0) {
+			close(ready[1]); ready[1] = -1;
+			close(release[0]); release[0] = -1;
+			char token = 0;
+			passed = read(ready[0], &token, 1) == 1 && token == 'R' && !ftruncate(fd, page_size) &&
+				write(release[1], &token, 1) == 1;
+			close(release[1]); release[1] = -1;
+			const bool signalled = WaitTruncateChild(child, 80);
+			passed = passed && signalled;
+		}
+		else passed = false;
+		for (unsigned i = 0; i < 2; ++i) {
+			if (ready[i] >= 0) close(ready[i]);
+			if (release[i] >= 0) close(release[i]);
+		}
+		if (passed) {
+			step = "regrow discarded pages";
+			passed = !ftruncate(fd, 3 * page_size);
+			if (passed && ((volatile char*)mapping)[2 * page_size]) passed = false;
+		}
+		if (munmap(mapping, 3 * page_size)) passed = false;
+	}
+	if (passed) {
+		step = "partial unmap and partial EOF";
+		char* shared = (char*)mmap(nullptr, 3 * page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		char* private_map = (char*)mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+		if (shared == MAP_FAILED || private_map == MAP_FAILED) passed = false;
+		else {
+			shared[64] = 'S';
+			private_map[64] = 'P';
+			volatile char value = shared[2 * page_size];
+			(void)value;
+			const bool split = !munmap(shared + page_size, page_size);
+			passed = split;
+			if (passed) {
+				passed = !ftruncate(fd, 65) && shared[64] == 'S' && private_map[64] == 'P' &&
+					!shared[65] && !shared[page_size - 1];
+				const pid_t child = passed ? fork() : -1;
+				if (!child) {
+					if (signal(SIGBUS, TruncateBusSignal) == SIG_ERR) _exit(82);
+					volatile char byte = shared[2 * page_size];
+					(void)byte;
+					_exit(81);
+				}
+				passed = passed && WaitTruncateChild(child, 80);
+				char byte = 1;
+				if (passed) passed = !ftruncate(fd, page_size) &&
+					lseek(fd, 123, SEEK_SET) == 123 && read(fd, &byte, 1) == 1 && !byte &&
+					private_map[64] == 'P';
+			}
+			if (split) {
+				if (munmap(shared, page_size) || munmap(shared + 2 * page_size, page_size)) passed = false;
+			}
+			else munmap(shared, 3 * page_size);
+		}
+		if (shared != MAP_FAILED && private_map == MAP_FAILED) munmap(shared, 3 * page_size);
+		if (private_map != MAP_FAILED && munmap(private_map, page_size)) passed = false;
+	}
+	if (passed) {
+		step = "kernel copies through a live private mapping";
+		char* mapping = (char*)mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+		int channel[2] = { -1, -1 };
+		if (mapping == MAP_FAILED || pipe(channel)) passed = false;
+		else {
+			mapping[0] = 'K';
+			char byte = 0;
+			passed = write(channel[1], mapping, 1) == 1 && read(channel[0], &byte, 1) == 1 && byte == 'K' &&
+				write(channel[1], "C", 1) == 1 && read(channel[0], mapping, 1) == 1 && mapping[0] == 'C' &&
+				!ftruncate(fd, 0);
+			if (passed) {
+				step = "write from a discarded mapping returns EFAULT";
+				errno = 0;
+				const auto sent = write(channel[1], mapping, 1);
+				passed = sent == -1 && errno == EFAULT;
+				if (!passed) outsfmt("discarded source: write=%d errno=%d\n\r", int(sent), errno);
+				if (passed) {
+					step = "read into a discarded mapping returns EFAULT";
+					passed = write(channel[1], "N", 1) == 1;
+					if (passed) {
+						errno = 0;
+						const auto received = read(channel[0], mapping, 1);
+						passed = received == -1 && errno == EFAULT;
+						if (!passed) outsfmt("discarded destination: read=%d errno=%d\n\r", int(received), errno);
+					}
+				}
+			}
+		}
+		if (channel[0] >= 0) close(channel[0]);
+		if (channel[1] >= 0) close(channel[1]);
+		if (mapping != MAP_FAILED && munmap(mapping, page_size)) passed = false;
+	}
+	const int error = errno;
+	if (!passed) outsfmt("truncate mapping test failed: %s (errno=%d)\n\r", step, error);
+	close(fd);
+	unlinkat(directory_fd, "mapped", 0);
+	errno = error;
+	return passed;
+	#else
+	(void)directory_fd;
+	outsfmt("truncate mapping checks skipped on this architecture.\n\r");
+	return true;
+	#endif
+}
+
+// POSIX truncate, access and directory-relative checks use an isolated namespace and retain open descriptors.
+static int TestFileApi(const char* base) {
+	if (!base || StrLength(base) > 340) return 1;
+	auto* paths = static_cast<char*>(malloc(7 * 512));
+	auto* info = static_cast<struct stat*>(malloc(sizeof(struct stat)));
+	if (!paths || !info) { free(paths); free(info); return 1; }
+	snprintf(paths, 512, "%s/api-%u", base, unsigned(getpid()));
+	const char* names[] = {"a", "b", "a/data", "a/alias", "a/sym", "b/moved"};
+	for (unsigned i = 0; i < 6; ++i) snprintf(paths + (i + 1) * 512, 512, "%s/%s", paths, names[i]);
+	int left = -1, right = -1, fd = -1, read_only = -1;
+	bool created = false, passed = false, symlinked = false;
+	const char* step = "create fixture";
+	do {
+		if (mkdir(paths, 0755)) break;
+		created = true;
+		step = "set fixture directory mode";
+		if (chmod(paths, 0755) && errno != ENOTSUP && errno != EOPNOTSUPP) break;
+		step = "create fixture subdirectories";
+		if (mkdir(paths + 512, 0755) || mkdir(paths + 1024, 0755)) break;
+		step = "open source directory descriptor";
+		left = open(paths + 512, O_RDONLY | O_DIRECTORY);
+		if (left < 0) break;
+		step = "open destination directory descriptor";
+		right = open(paths + 1024, O_RDONLY | O_DIRECTORY);
+		if (right < 0) break;
+		step = "create data file through directory descriptor";
+		fd = openat(left, "data", O_CREAT | O_EXCL | O_RDWR, mode_t(0600));
+		if (fd < 0 || write(fd, "abcdef", 6) != 6) break;
+		step = "seek before resize";
+		errno = 0;
+		if (lseek(fd, 5, SEEK_SET) != 5) break;
+		step = "shrink and preserve offset";
+		if (ftruncate(fd, 3) || lseek(fd, 0, SEEK_CUR) != 5) break;
+		step = "grow and query size";
+		if (ftruncate(fd, 16) || fstat(fd, info) || info->st_size != 16) break;
+		step = "read retained prefix after resize";
+		char data[16];
+		if (lseek(fd, 0, SEEK_SET) || read(fd, data, sizeof(data)) != sizeof(data) || MemCompare(data, "abc", 3)) break;
+		step = "zero-fill after shrink and regrowth";
+		bool zero = true;
+		for (unsigned i = 3; i < sizeof(data); ++i) if (data[i]) {
+			outsfmt("regrowth exposed byte %u: 0x%02x\n\r", i, unsigned((byte)data[i]));
+			zero = false;
+			break;
+		}
+		if (!zero) break;
+		errno = 0;
+		if (ftruncate(fd, off_t(-1)) != -1 || errno != EINVAL) break;
+		read_only = openat(left, "data", O_RDONLY);
+		errno = 0;
+		if (read_only < 0 || ftruncate(read_only, 1) != -1 || errno != EINVAL) break;
+		step = "create symlink";
+		if (!symlink("data", paths + 2560)) symlinked = true;
+		else if (errno != ENOTSUP && errno != EOPNOTSUPP) break;
+		else outsfmt("file API symlink target check skipped: backend does not support symlinks.\n\r");
+		step = symlinked ? "truncate symlink target" : "truncate ordinary path";
+		if (truncate(paths + (symlinked ? 2560 : 1536), 8)) break;
+		step = "query size after path truncation";
+		if (fstat(fd, info) || info->st_size != 8) break;
+		step = "check access with real credentials";
+		if (access(paths + 1536, F_OK | R_OK)) break;
+		step = "check access with effective credentials";
+		if (faccessat(left, "data", W_OK, AT_EACCESS)) break;
+		errno = 0;
+		if (faccessat(left, "data", 8, 0) != -1 || errno != EINVAL) break;
+		step = "real and effective access credentials";
+		if (!geteuid() && (info->st_mode & 0777) == 0600) {
+			const pid_t child = fork();
+			if (!child) {
+				if (seteuid(1000)) _exit(10);
+				const bool real = access(paths + 1536, R_OK) == 0;
+				errno = 0;
+				const bool effective = faccessat(left, "data", R_OK, AT_EACCESS) == -1 && errno == EACCES;
+				_exit(real && effective ? 0 : 11);
+			}
+			siginfo_t result{};
+			if (child < 0 || waitid(P_PID, child, &result, WEXITED) || result.si_pid != child || result.si_status) break;
+		}
+		else if (!geteuid())
+			outsfmt("file API identity check skipped: backend does not preserve private file modes.\n\r");
+		step = "rename across directory descriptors";
+		if (renameat(left, "data", right, "moved") || fstatat(right, "moved", info, 0) || info->st_size != 8) break;
+		step = "unlink a dangling symlink and retain an unnamed open file";
+		if ((symlinked && unlinkat(left, "sym", 0)) || unlinkat(right, "moved", 0) ||
+			ftruncate(fd, 4) || fstat(fd, info) || info->st_size != 4) break;
+		step = "remove an empty directory";
+		if (mkdirat(right, "empty", 0700) || unlinkat(right, "empty", AT_REMOVEDIR)) break;
+		errno = 0;
+		if (unlinkat(-1, "missing", 0) != -1 || errno != EBADF) break;
+		errno = 0;
+		if (unlinkat(right, "missing", 1) != -1 || errno != EINVAL) break;
+		step = "truncate mapped pages and kernel user buffers";
+		if (!TestTruncateMappings(left)) break;
+		passed = true;
+	} while (false);
+	const int error = errno;
+	if (read_only >= 0) close(read_only);
+	if (fd >= 0) close(fd);
+	if (left >= 0) close(left);
+	if (right >= 0) close(right);
+	if (created) {
+		for (unsigned i = 3; i < 7; ++i) unlink(paths + i * 512);
+		rmdir(paths + 512); rmdir(paths + 1024); rmdir(paths);
+	}
+	if (passed) outsfmt("file API test passed\n\r");
+	else outsfmt("file API test failed: %s (errno=%d)\n\r", step, error);
+	free(info); free(paths);
+	return passed ? 0 : 1;
+}
+
 static bool WaitSetIdChild(pid_t child, int expected_status = 0) {
 	siginfo_t status{};
 	if (child <= 0 || waitid(P_PID, child, &status, WEXITED) || status.si_pid != child) return false;
@@ -1000,6 +1358,8 @@ static int TestSetId(const char* base, const char* source, bool dynamic = false)
 
 int main(int argc, char** argv)
 {
+	if (argc == 3 && !StrCompare(argv[1], "--fileapi")) return TestFileApi(argv[2]);
+	if (argc == 3 && !StrCompare(argv[1], "--openat")) return TestOpenAt(argv[2]);
 	if (argc == 2 && !StrCompare(argv[1], "--setid-probe")) return TestSetIdProbe();
 	if ((argc == 3 || argc == 4) && !StrCompare(argv[1], "--setid")) return TestSetId(argv[2], argc == 4 ? argv[3] : nullptr);
 	if ((argc == 3 || argc == 4) && !StrCompare(argv[1], "--setid-dynamic")) return TestSetId(argv[2], argc == 4 ? argv[3] : nullptr, true);

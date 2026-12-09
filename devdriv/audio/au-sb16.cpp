@@ -9,7 +9,7 @@
 #include <cpp/Device/Audio/SoundBlaster.hpp>
 #include <cpp/atomic>
 #if _MCCA == 0x8664
-#include "../../mecocoa/devsman-acpi-gsi.h"
+#include "../../include/devsman-acpi-gsi.hpp"
 #endif
 
 #if (_MCCA & 0xFF00) == 0x8600

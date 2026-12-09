@@ -11,7 +11,7 @@
 #include <cpp/atomic>
 #include <cpp/Device/Bus/PCI.hpp>
 #if _MCCA == 0x8664
-#include "../../mecocoa/devsman-acpi-gsi.h"
+#include "../../include/devsman-acpi-gsi.hpp"
 #endif
 
 _ESYM_C void R_HDD_INIT();

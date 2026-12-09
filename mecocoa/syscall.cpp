@@ -55,6 +55,7 @@ extern "C" stdsint sysc_LIST(stduint, stduint, stduint);
 extern "C" stdsint sysc_ACPT(stduint, stduint, stduint);
 extern "C" stdsint sysc_SCLS(stduint, stduint, stduint);
 extern "C" stdsint sysc_IOCT(stduint, stduint, stduint);
+extern "C" stdsint sysc_FILE(stduint, stduint, stduint);
 extern "C" stdsint sysc_TEST(stduint, stduint, stduint);
 extern "C" stdsint sysc_DBUG(stduint);
 extern "C" void check_and_deliver_signals(void* context);
@@ -102,6 +103,9 @@ stduint syscall(syscall_t callid, stduint para1, stduint para2, stduint para3) {
 	if (IsPwcall(callid)) {
 		ret = HandlePwcall(callid, para1, para2, para3);
 	}
+	else if (callid == syscall_t::FILE) {
+		ret = sysc_FILE(para1, para2, para3);
+	}
 	else if (_IMM(callid) >= numsof(SYSCALL_TABLE)) {
 		plogerro("syscall: callid out of range: %u", callid);
 		loop HALT();
@@ -127,6 +131,9 @@ stduint syscall(syscall_t callid, stduint para1, stduint para2, stduint para3) {
 	}
 	else if (callid == syscall_t::DBUG) {
 		ret = sysc_DBUG(para1);
+	}
+	else if (callid == syscall_t::FILE) {
+		ret = sysc_FILE(para1, para2, para3);
 	}
 	else if (_IMM(callid) >= numsof(SYSCALL_TABLE) || !SYSCALL_TABLE[_IMM(callid)]) {
 		plogerro("syscall: callid %u is not built for ARM", _IMM(callid));
@@ -327,6 +334,16 @@ DEFSYSC sysc_COMM(stduint op, stduint to, stduint msg) {
 		return -4; // -EINTR
 	}
 	return ret;
+}
+
+DEFSYSC sysc_FILE(stduint operation, stduint argument, stduint request) {
+	if (operation > _IMM(SyscallExtendFile::RenameAt)) return -ENOSYS;
+	stduint message[] = {operation, argument, request};
+	const auto sent = stdsint(syssend(Task_FileSys, message, sizeof(message), _IMM(FilemanMsg::EXTEND)));
+	if (sent) return sent < 0 ? sent : -EIO;
+	stdsint status = -EIO;
+	const auto received = stdsint(sysrecv(Task_FileSys, &status, sizeof(status)));
+	return received ? (received < 0 ? received : -EIO) : status;
 }
 
 DEFSYSC sysc_OPEN(stduint usr_filepath, stduint flag, stduint mode)
@@ -1827,19 +1844,29 @@ DEFSYSC sysc_MMAP(stduint len, stduint flag, stduint fd) {
 	}
 	stduint addr = requested_address;
 	bool appended = false;
-	if (fixed) {
+	uni::UniquePtr<uni::Vector<uni::VFSFileMapping>> prepared_mapping;
+	{
+		MutexLocal file_guard(&uni::vfs_lock);
+		bool available = fixed;
+		if (!fixed) {
+			SpinlockLocal guard(&pb->vma_lock);
+			available = pb->FindFreeVmaRange(len, addr);
+		}
 		vma.vm_start = addr;
 		vma.vm_end = addr + len;
-		appended = pb->ReplaceReservedVmaRange(vma);
-	}
-	else {
-		SpinlockLocal guard(&pb->vma_lock);
-		if (pb->FindFreeVmaRange(len, addr)) {
-			vma.vm_start = addr;
-			vma.vm_end = addr + len;
+		if (available && vma.vfile)
+			available = uni::PrepareFileMapping(vma.vfile->f_inode.get(),
+				uni::VFSFileMapping { pb, addr, addr + len, offset }, prepared_mapping);
+		if (available && fixed) {
+			appended = pb->ReplaceReservedVmaRange(vma);
+		}
+		else if (available) {
+			SpinlockLocal guard(&pb->vma_lock);
 			appended = pb->InsertVmaSorted(vma);
 			if (appended) pb->heaptop = maxof(pb->heaptop, addr + len);
 		}
+		if (appended && prepared_mapping)
+			uni::CommitFileMapping(vma.vfile->f_inode.get(), prepared_mapping);
 	}
 	if (!appended) {
 		if (mapped_pin_added)
@@ -2056,6 +2083,9 @@ void syscall_body(NormalTaskContext* cxt)
 	case syscall_t::GETI:
 		cxt->a0 = sysc_GETI(cxt->a0, 0, 0);
 		break;
+	case syscall_t::FILE:
+		cxt->a0 = sysc_FILE(cxt->a0, cxt->a1, cxt->a2);
+		break;
 	case syscall_t::OPEN:
 		cxt->a0 = sysc_OPEN(cxt->a0, cxt->a1, cxt->a2);
 		break;
@@ -2237,6 +2267,7 @@ stduint Handint_SYSCALL(CallgateFrame* frame) {
 		ret_val = sysc_SIGR(frame);
 		#endif
 		break;
+	case syscall_t::FILE: ret_val = sysc_FILE(para[0], para[1], para[2]); break;
 	case syscall_t::TEST: ret_val = sysc_TEST(para[0], para[1], para[2]); break;
 	case syscall_t::DBUG: ret_val = sysc_DBUG(para[0]); break;
 	

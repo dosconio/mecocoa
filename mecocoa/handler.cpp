@@ -699,8 +699,9 @@ bool exception_handler_user(HardwareInterruptFrame* frame, stduint iden, stduint
 		VirtualMemoryAccess access = (para & 0x10) ?
 			VirtualMemoryAccess::Execute : ((para & 0x02) ?
 				VirtualMemoryAccess::Write : VirtualMemoryAccess::Read);
+		VmaFaultCause cause = VmaFaultCause::None;
 		bool handled = pb && pb->ResolveVmaFault(fault_addr, access,
-			para & 0x01);
+			para & 0x01, &cause);
 		if (handled) {
 			return true; // Retry faulting instruction
 		}
@@ -718,8 +719,9 @@ bool exception_handler_user(HardwareInterruptFrame* frame, stduint iden, stduint
 					i, vma.vm_start, vma.vm_end, vma.vm_flags, (stduint)vma.vm_type);
 			}
 		}
-		plogwarn("Segmentation fault: process %u accessed unmapped address 0x%[x]", pb ? pb->pid : 0, fault_addr);
-		sig = SIGSEGV;
+		sig = cause == VmaFaultCause::FileEnd ? SIGBUS : SIGSEGV;
+		plogwarn("%s: process %u accessed address 0x%[x]", sig == SIGBUS ? "Bus error" : "Segmentation fault",
+			pb ? pb->pid : 0, fault_addr);
 	}
 	break;
 	case ERQ_Invalid_Opcode:

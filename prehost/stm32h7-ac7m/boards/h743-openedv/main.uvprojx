@@ -621,6 +621,11 @@
               <FilePath>..\..\..\..\devdriv\bus\bus-gpio.cpp</FilePath>
             </File>
             <File>
+              <FileName>bus-spi.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\devdriv\bus\bus-spi.cpp</FilePath>
+            </File>
+            <File>
               <FileName>fmc-sdram.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\..\..\..\devdriv\mem\fmc-sdram.cpp</FilePath>

@@ -249,6 +249,11 @@ struct ProcSignals {
 	}
 };
 #endif
+enum class VmaFaultCause {
+	None,
+	FileEnd,
+};
+
 struct VirtualMemoryArea {
 	stduint vm_start;	// Align by 4KB page size
 	stduint vm_end;		// Align by 4KB page size
@@ -336,6 +341,7 @@ public: // VirtualMemory
 	#if CONFIG_ENABLE_MMU
 	uni::Paging paging;
 	Mutex mutex_mapping; // _TEMP: sysc_MMAP, sysc_SMAP, sysc_UMAP, MapPwcallPhysicalRange, CreateFork, Exet.
+	stduint file_mapping_count = 0; // Protected by vfs_lock; zero before paging teardown.
 	bool force_vma_release = false; // ReleaseAllVmas may detach a failed dirty page at exit/exec.
 	#endif
 	stduint heaptop = 0;
@@ -357,8 +363,9 @@ public: // VirtualMemory Operations
 	bool UnmapVmaRange(stduint address, stduint length);
 	bool ReleaseAllVmas();
 	// ResolveVmaFault may acquire mutex_mapping; both methods acquire vma_lock internally. File I/O and page copying are performed without the spinlock.
-	void* ResolveVmaFault(stduint address, VirtualMemoryAccess access, bool protection_fault);
-	void* EnsureVmaPage(stduint address, VirtualMemoryAccess access);
+	void* ResolveVmaFault(stduint address, VirtualMemoryAccess access, bool protection_fault,
+		VmaFaultCause* cause = nullptr);
+	void* EnsureVmaPage(stduint address, VirtualMemoryAccess access, VmaFaultCause* cause = nullptr);
 	#endif
 	// Caller holds mutex_mapping when MMU is enabled.
 	void ReleaseLoadslices();
@@ -374,7 +381,8 @@ public: // Signals
 
 public:
 	ProcessBlock() = default;
-	auto Open(rostr pathname, int flags, stduint mode = 0666) -> stdsint;
+	auto Open(rostr pathname, int flags, stduint mode = 0666, int directory_fd = AT_FDCWD) -> stdsint;
+	stdsint CreateDirectoryAt(int directory_fd, const char* path, stduint mode);
 	auto OpenStandards(uni::Dnode* vtty = nullptr) -> bool;	
 	auto Socket(stduint domain, stduint type, stduint protocol) -> stdsint;
 	auto BindSocket(int fd, const uni::Network::SocketAddress* address, stduint length) -> stdsint;

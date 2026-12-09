@@ -775,6 +775,228 @@ namespace {
 
 namespace uni {
 	bool PrepareSharedFileTruncate(vfs_inode* inode);
+	bool UnregisterSharedFileAlias(uint64 identity, stduint file_offset, ProcessBlock* process, stduint address);
+
+	bool PrepareFileMapping(vfs_inode* inode, const VFSFileMapping& mapping,
+		UniquePtr<Vector<VFSFileMapping>>& prepared) {
+		if (!inode || !mapping.process || mapping.begin >= mapping.end) return false;
+		prepared = make_unique<Vector<VFSFileMapping>>();
+		if (!prepared) return false;
+		if (inode->file_mappings)
+			for (stduint i = 0; i < inode->file_mappings->Count(); ++i) {
+				const auto& existing = (*inode->file_mappings)[i];
+				if (existing.process == mapping.process && existing.begin < mapping.end &&
+					mapping.begin < existing.end) return false;
+				if (!prepared->Append(existing)) return false;
+			}
+		return prepared->Append(mapping);
+	}
+
+	void CommitFileMapping(vfs_inode* inode, UniquePtr<Vector<VFSFileMapping>>& prepared) {
+		if (inode->file_mappings)
+			for (stduint i = 0; i < inode->file_mappings->Count(); ++i) {
+				auto* process = (*inode->file_mappings)[i].process;
+				KASSERT(process->file_mapping_count);
+				--process->file_mapping_count;
+			}
+		if (prepared)
+			for (stduint i = 0; i < prepared->Count(); ++i)
+				++(*prepared)[i].process->file_mapping_count;
+		inode->file_mappings.reset(prepared.release());
+	}
+
+	bool PrepareFileUnmap(ProcessBlock* process, stduint begin, stduint end,
+		VFSFileMappingPlan& plan) {
+		stduint capacity = 0;
+		for (stduint i = 0; i < process->vmas.Count(); ++i) {
+			const auto& vma = process->vmas[i];
+			if (vma.vm_type == VirtualMemoryAreaType::File && vma.vfile &&
+				vma.vm_start < end && vma.vm_end > begin) ++capacity;
+		}
+		if (!capacity) return true;
+		plan.changes = make_unique<VFSFileMappingChange[]>(capacity);
+		if (!plan.changes) return false;
+		for (stduint i = 0; i < process->vmas.Count(); ++i) {
+			const auto& vma = process->vmas[i];
+			if (vma.vm_type != VirtualMemoryAreaType::File || !vma.vfile ||
+				!vma.vfile->f_inode || vma.vm_start >= end || vma.vm_end <= begin) continue;
+			auto inode = vma.vfile->f_inode;
+			bool found = false;
+			for (stduint j = 0; j < plan.count; ++j)
+				if (plan.changes[j].inode.get() == inode.get()) found = true;
+			if (found || !inode->file_mappings) continue;
+			auto& change = plan.changes[plan.count++];
+			change.inode = inode;
+			change.mappings = make_unique<Vector<VFSFileMapping>>();
+			if (!change.mappings) return false;
+			for (stduint j = 0; j < inode->file_mappings->Count(); ++j) {
+				const auto original = (*inode->file_mappings)[j];
+				if (original.process != process || original.begin >= end || original.end <= begin) {
+					if (!change.mappings->Append(original)) return false;
+					continue;
+				}
+				if (original.begin < begin) {
+					auto left = original;
+					left.end = begin;
+					if (!change.mappings->Append(left)) return false;
+				}
+				if (original.end > end) {
+					auto right = original;
+					right.begin = end;
+					right.file_offset += end - original.begin;
+					if (!change.mappings->Append(right)) return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	void CommitFileUnmap(VFSFileMappingPlan& plan) {
+		for (stduint i = 0; i < plan.count; ++i) {
+			auto& change = plan.changes[i];
+			if (!change.mappings->Count()) change.mappings.reset();
+			CommitFileMapping(change.inode.get(), change.mappings);
+		}
+	}
+
+	void TransferFileMappings(ProcessBlock* source, ProcessBlock* destination) {
+		for (stduint i = 0; i < source->vmas.Count(); ++i) {
+			const auto& vma = source->vmas[i];
+			if (!vma.vfile || !vma.vfile->f_inode || !vma.vfile->f_inode->file_mappings) continue;
+			auto& mappings = *vma.vfile->f_inode->file_mappings;
+			for (stduint j = 0; j < mappings.Count(); ++j) {
+				auto& mapping = mappings[j];
+				if (mapping.process != source) continue;
+				mapping.process = destination;
+				KASSERT(source->file_mapping_count);
+				--source->file_mapping_count;
+				++destination->file_mapping_count;
+			}
+		}
+	}
+
+	void ForgetFileMappings(ProcessBlock* process, vfs_inode* inode) {
+		if (!inode->file_mappings) return;
+		auto& mappings = *inode->file_mappings;
+		for (stduint i = 0; i < mappings.Count();) {
+			if (mappings[i].process != process) { ++i; continue; }
+			mappings.Remove(i);
+			KASSERT(process->file_mapping_count);
+			--process->file_mapping_count;
+		}
+		if (!mappings.Count()) inode->file_mappings.reset();
+	}
+
+	void WaitForFileUserCopies() {
+		WaitForSharedFileCopies();
+	}
+
+	VFSFileTruncatePlan::~VFSFileTruncatePlan() {
+		if (detached) RestoreFileTruncate(*this);
+	}
+
+	int PrepareFileTruncate(vfs_inode* inode, stduint size, VFSFileTruncatePlan& plan) {
+		if (size >= inode->i_size) return PrepareSharedFileTruncate(inode) ? 0 : -EIO;
+		if (!inode->file_mappings) return PrepareSharedFileTruncate(inode) ? 0 : -EIO;
+		stduint capacity = 0;
+		auto& mappings = *inode->file_mappings;
+		for (stduint i = 0; i < mappings.Count(); ++i) {
+			const auto& mapping = mappings[i];
+			SpinlockLocal guard(&mapping.process->vma_lock);
+			for (stduint address = mapping.begin; address < mapping.end; address += PAGE_SIZE) {
+				const stduint offset = mapping.file_offset + address - mapping.begin;
+				if (offset < size || _IMM(mapping.process->paging[address]) == ~_IMM0) continue;
+				++capacity;
+			}
+		}
+		#if _MCCA != 0x8632 && _SYS_MULTICORE
+		if (capacity && Taskman::PCU_CORES > 1) return -EOPNOTSUPP;
+		#endif
+		plan.pages = capacity ? make_unique<VFSFileTruncatePage[]>(capacity) : UniquePtr<VFSFileTruncatePage[]>();
+		if (capacity && !plan.pages) return -ENOMEM;
+		if (!PrepareSharedFileTruncate(inode)) return -EIO;
+		for (stduint i = 0; i < mappings.Count(); ++i) {
+			const auto& mapping = mappings[i];
+			SpinlockLocal guard(&mapping.process->vma_lock);
+			for (stduint address = mapping.begin; address < mapping.end; address += PAGE_SIZE) {
+				const stduint offset = mapping.file_offset + address - mapping.begin;
+				if (offset < size || _IMM(mapping.process->paging[address]) == ~_IMM0) continue;
+				pageint index = address;
+				auto* leaf = mapping.process->paging.getEntry(index);
+				stduint properties;
+				if (!leaf || _IMM(leaf) == ~_IMM0 || index.crt_level != 0 ||
+					!leaf->DecodeLeafProperties(index.crt_level, properties)) return -EIO;
+				KASSERT(plan.count < capacity);
+				auto& item = plan.pages[plan.count++];
+				item.process = mapping.process;
+				item.leaf = leaf;
+				item.address = address;
+				item.physical = _IMM(mapping.process->paging[address]);
+				item.raw = leaf->raw;
+				item.file_offset = offset;
+				bool matched = false;
+				for (stduint j = 0; j < mapping.process->vmas.Count(); ++j) {
+					const auto& vma = mapping.process->vmas[j];
+					if (address < vma.vm_start || address >= vma.vm_end) continue;
+					if (!vma.vfile || vma.vfile->f_inode.get() != inode ||
+						vma.vm_type != VirtualMemoryAreaType::File ||
+						vma.file_offset + address - vma.vm_start != offset) return -EIO;
+					item.shared = vma.vm_mode == VirtualMemoryAreaMode::Shared;
+					matched = true;
+					break;
+				}
+				if (!matched) return -EIO;
+			}
+		}
+		for (stduint i = 0; i < plan.count; ++i) {
+			ManagedPageInfo info;
+			if (!Memory::QueryManagedPage(plan.pages[i].physical, info) || !info.mapping_refs) return -EIO;
+		}
+		plan.detached = true;
+		for (stduint i = 0; i < plan.count; ++i) {
+			auto& item = plan.pages[i];
+			{
+				SpinlockLocal guard(&item.process->vma_lock);
+				KASSERT(_IMM(item.process->paging[item.address]) == item.physical);
+				item.raw = item.leaf->raw;
+				item.leaf->raw = 0;
+			}
+			Memory::InvalidateProcessPage(item.process, item.address);
+		}
+		WaitForFileUserCopies();
+		return 0;
+	}
+
+	void RestoreFileTruncate(VFSFileTruncatePlan& plan) {
+		if (!plan.detached) return;
+		for (stduint i = 0; i < plan.count; ++i) {
+			const auto& item = plan.pages[i];
+			{
+				SpinlockLocal guard(&item.process->vma_lock);
+				KASSERT(_IMM(item.process->paging[item.address]) == ~_IMM0);
+				item.leaf->raw = item.raw;
+			}
+			Memory::InvalidateProcessPage(item.process, item.address);
+		}
+		plan.detached = false;
+	}
+
+	void CompleteFileTruncate(vfs_inode* inode, VFSFileTruncatePlan& plan) {
+		for (stduint i = 0; i < plan.count; ++i) {
+			const auto& item = plan.pages[i];
+			if (item.shared) {
+				const bool removed = UnregisterSharedFileAlias(inode->identity,
+					item.file_offset, item.process, item.address);
+				KASSERT(removed);
+				(void)removed;
+			}
+			const bool released = Memory::ReleaseManagedPageMapping(item.physical);
+			KASSERT(released);
+			(void)released;
+		}
+		plan.detached = false;
+	}
+
 	// Caller holds vfs_lock; regular writes, truncation, and shared writes check this list.
 	bool ExecutableFilePinned(vfs_inode* inode) {
 		if (!inode) return false;
@@ -1059,61 +1281,77 @@ namespace uni {
 	// A first write faults so ResolveSharedFileWrite can pin and dirty the page.
 	void* MapSharedFileVmaPage(ProcessBlock* process, stduint address,
 		VirtualMemoryAccess access, stduint expected_flags, stduint expected_prot,
-		stduint file_offset, vfs_inode* inode) {
-		stduint physical = 0;
-		if (!AcquireSharedFileMappingPage(inode, file_offset, physical))
-			return nullptr;
-		auto page = FindReadySharedFilePage(
-			{ inode->identity, uint64(file_offset) });
-		auto* alias = new SharedFileAlias { process, address, nullptr };
-		void* result = nullptr;
-		bool installed = false;
-		if (page && alias && page->physical_address == physical) {
-			MutexLocal page_guard(&page->lock);
-			SpinlockLocal vma_guard(&process->vma_lock);
-			for (stduint i = 0; i < process->vmas.Count(); i++) {
-				const auto& vma = process->vmas[i];
-				if (address < vma.vm_start || address >= vma.vm_end) continue;
-				if (vma.vm_type != VirtualMemoryAreaType::File ||
-					vma.vm_mode != VirtualMemoryAreaMode::Shared ||
-					vma.vm_flags != expected_flags || vma.vm_prot != expected_prot ||
-					!vma.vfile ||
-					vma.vfile->f_inode.get() != inode ||
-					uint64(vma.file_offset) + uint64(address - vma.vm_start) !=
-						uint64(file_offset)) break;
-				if (_IMM(process->paging[address]) != ~_IMM0) {
-					pageint index = address;
-					PageEntry* leaf = process->paging.getEntry(index);
-					stduint properties = 0;
-					if (_IMM(process->paging[address]) == physical &&
-						leaf && _IMM(leaf) != ~_IMM0 &&
-						leaf->DecodeLeafProperties(index.crt_level, properties) &&
-						(access != VirtualMemoryAccess::Write ||
-							(properties & PGPROP_writable)) &&
-						(access != VirtualMemoryAccess::Execute ||
-							!(properties & PGPROP_nonexecutable)))
-						result = process->paging[address];
+		stduint file_offset, vfs_inode* inode, VmaFaultCause* cause) {
+		for (;;) {
+			uint64 version;
+			{
+				MutexLocal guard(&vfs_lock);
+				if (file_offset >= inode->i_size) {
+					if (cause) *cause = VmaFaultCause::FileEnd;
+					return nullptr;
+				}
+				version = inode->content_version;
+			}
+			stduint physical = 0;
+			if (!AcquireSharedFileMappingPage(inode, file_offset, physical))
+				return nullptr;
+			auto page = FindReadySharedFilePage(
+				{ inode->identity, uint64(file_offset) });
+			auto* alias = new SharedFileAlias { process, address, nullptr };
+			void* result = nullptr;
+			bool installed = false;
+			MutexLocal file_guard(&vfs_lock);
+			const bool stale = version != inode->content_version;
+			if (!stale && page && alias && page->physical_address == physical) {
+				MutexLocal page_guard(&page->lock);
+				SpinlockLocal vma_guard(&process->vma_lock);
+				for (stduint i = 0; i < process->vmas.Count(); i++) {
+					const auto& vma = process->vmas[i];
+					if (address < vma.vm_start || address >= vma.vm_end) continue;
+					if (vma.vm_type != VirtualMemoryAreaType::File ||
+						vma.vm_mode != VirtualMemoryAreaMode::Shared ||
+						vma.vm_flags != expected_flags || vma.vm_prot != expected_prot ||
+						!vma.vfile ||
+						vma.vfile->f_inode.get() != inode ||
+						uint64(vma.file_offset) + uint64(address - vma.vm_start) !=
+							uint64(file_offset)) break;
+					if (_IMM(process->paging[address]) != ~_IMM0) {
+						pageint index = address;
+						PageEntry* leaf = process->paging.getEntry(index);
+						stduint properties = 0;
+						if (_IMM(process->paging[address]) == physical &&
+							leaf && _IMM(leaf) != ~_IMM0 &&
+							leaf->DecodeLeafProperties(index.crt_level, properties) &&
+							(access != VirtualMemoryAccess::Write ||
+								(properties & PGPROP_writable)) &&
+							(access != VirtualMemoryAccess::Execute ||
+								!(properties & PGPROP_nonexecutable)))
+							result = process->paging[address];
+						break;
+					}
+					const stduint properties = vma.vm_flags & (PGPROP_present |
+						PGPROP_user_access | PGPROP_nonexecutable);
+					if (process->paging.Map(address, physical, PAGE_SIZE,
+						PAGESIZE_4KB, properties)) {
+						alias->next = page->aliases;
+						page->aliases = alias;
+						installed = true;
+						result = access == VirtualMemoryAccess::Write ?
+							nullptr : (void*)physical;
+					}
 					break;
 				}
-				const stduint properties = vma.vm_flags & (PGPROP_present |
-					PGPROP_user_access | PGPROP_nonexecutable);
-				if (process->paging.Map(address, physical, PAGE_SIZE,
-					PAGESIZE_4KB, properties)) {
-					alias->next = page->aliases;
-					page->aliases = alias;
-					installed = true;
-					result = access == VirtualMemoryAccess::Write ?
-						nullptr : (void*)physical;
-				}
-				break;
 			}
+			if (installed) Memory::InvalidateProcessPage(process, address);
+			else {
+				delete alias;
+				const bool released = Memory::ReleaseManagedPageMapping(physical);
+				KASSERT(released);
+				(void)released;
+			}
+			if (stale) continue;
+			return result;
 		}
-		if (installed) Memory::InvalidateProcessPage(process, address);
-		else {
-			delete alias;
-			KASSERT(Memory::ReleaseManagedPageMapping(physical));
-		}
-		return result;
 	}
 
 	// The caller holds process->mutex_mapping, or the child is unpublished.

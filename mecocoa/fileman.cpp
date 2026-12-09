@@ -89,7 +89,7 @@ static bool CloseFileSlotUnlocked(ProcFiles& files, int fd) {
 //// ---- ---- SYSCALL ---- ---- ////
 
 //{TODO} relative path
-stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode) {
+stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode, int directory_fd) {
 	const auto context = Userman::GetCreationContext(*this);
 	const auto& credentials = context.credentials;
 	FilesysCreateAttributes creation;
@@ -97,20 +97,26 @@ stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode) {
 	creation.gid = credentials.efct.gid;
 	creation.mode = (mode & 0777) & ~context.mask;
 	auto files = this->fileman.Lock();
+	uni::SharedPtr<uni::vfs_file> directory;
+	if (pathname && *pathname != '/' && directory_fd != AT_FDCWD) {
+		if (directory_fd < 0 || stduint(directory_fd) >= files->pfiles.Count() ||
+			!files->pfiles[directory_fd] || !files->pfiles[directory_fd]->owner) return -EBADF;
+		directory = files->pfiles[directory_fd]->owner;
+	}
 	int fd = AllocateProcessFdSlot(*files);
 	if (fd == -1) {
 		plogwarn("no file slot available");
-		return -1;
+		return -EMFILE;
 	}
 	FileDescriptor* pfd = AllocateGlobalFileDescriptor();
 	if (!pfd) {
 		plogwarn("no file desc slot available");
-		return -1;
+		return -ENFILE;
 	}
 	
 	vfs_file* file = nullptr;
 	// Use the requesting process's credentials and CWD even when Fileman runs the lookup.
-	int ret = Filesys::Open(pathname, flags, &file, files->cwd, &credentials, files->cwd_identity, &creation);
+	int ret = Filesys::Open(pathname, flags, &file, files->cwd, &credentials, files->cwd_identity, &creation, directory);
 	
 	if (ret < 0 || !file) {
 		ReleaseGlobalFileDescriptor(pfd);
@@ -124,6 +130,29 @@ stdsint ProcessBlock::Open(rostr pathname, int flags, stduint mode) {
 	}
 	return fd;
 }
+stdsint ProcessBlock::CreateDirectoryAt(int directory_fd, const char* path, stduint mode) {
+	const auto context = Userman::GetCreationContext(*this);
+	FilesysCreateAttributes creation;
+	creation.uid = context.credentials.efct.uid;
+	creation.gid = context.credentials.efct.gid;
+	creation.mode = (mode & 0777) & ~context.mask;
+	uni::vfs_file* opened = nullptr;
+	int status;
+	{
+		auto files = fileman.Lock();
+		uni::SharedPtr<uni::vfs_file> directory;
+		if (path && *path != '/' && directory_fd != AT_FDCWD) {
+			if (directory_fd < 0 || stduint(directory_fd) >= files->pfiles.Count() ||
+				!files->pfiles[directory_fd] || !files->pfiles[directory_fd]->owner) return -EBADF;
+			directory = files->pfiles[directory_fd]->owner;
+		}
+		status = Filesys::Open(path, O_CREAT | O_EXCL | O_DIRECTORY | O_RDONLY, &opened,
+			files->cwd, &context.credentials, files->cwd_identity, &creation, directory);
+	}
+	if (opened) Filesys::Close(opened);
+	return status;
+}
+
 auto ProcessBlock::OpenStandards(uni::Dnode* vtty) -> bool {
 	auto focus_tty = self.focus_tty.Lock();
 	if (vtty) *focus_tty = vtty;
@@ -344,7 +373,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 		return 0;
 	}
 	const auto io_credentials = Userman::GetCredentials(*this);
-	if (!PrepareUserBuffer(this, slice.address, slice.length, !wr_type)) return 0;
+	if (!PrepareUserBuffer(this, slice.address, slice.length, !wr_type)) return stduint(-EFAULT);
 	auto files = this->fileman.Lock();
 	if (fid >= files->pfiles.Count()) {
 		plogwarn("ProcessBlock::Rdwt BOOM pid=%u state=%u fd=%u count=%u",
@@ -724,6 +753,76 @@ static bool IsUSBStorageSource(stduint tid) {
 #endif
 
 #if 1
+// Copy all user input before acquiring descriptor or VFS locks.
+static stdsint HandleFileOperation(ProcessBlock& caller, SyscallExtendFile operation,
+	stdsint argument, stduint address, stduint capacity) {
+	union {
+		file_truncate_request_t resize;
+		file_access_at_request_t access;
+		file_remove_at_request_t remove;
+		file_rename_at_request_t rename;
+	} request{};
+	stduint length;
+	switch (operation) {
+	case SyscallExtendFile::TruncatePath:
+	case SyscallExtendFile::TruncateDescriptor: length = sizeof(request.resize); break;
+	case SyscallExtendFile::CheckAccessAt: length = sizeof(request.access); break;
+	case SyscallExtendFile::RemoveAt: length = sizeof(request.remove); break;
+	case SyscallExtendFile::RenameAt: length = sizeof(request.rename); break;
+	default: return -ENOSYS;
+	}
+	if (!address || MccaMemCopyP(&request, nullptr, true, (void*)address, &caller,
+		caller.ring == RING_M, length) != length) return -EFAULT;
+	const bool resizing = operation == SyscallExtendFile::TruncatePath || operation == SyscallExtendFile::TruncateDescriptor;
+	if (resizing && request.resize.length < 0) return -EINVAL;
+	if (resizing && uint64(stduint(request.resize.length)) != uint64(request.resize.length)) return -EFBIG;
+	if (operation == SyscallExtendFile::RemoveAt && (request.remove.flags & ~AT_REMOVEDIR)) return -EINVAL;
+	auto path = uni::make_unique<char[]>(capacity);
+	if (!path) return -ENOMEM;
+	stdsint status = -EFAULT;
+	if (operation != SyscallExtendFile::TruncateDescriptor &&
+		!MccaStrCopyP(path.get(), capacity, resizing ? request.resize.path :
+			operation == SyscallExtendFile::CheckAccessAt ? request.access.path :
+			operation == SyscallExtendFile::RemoveAt ? request.remove.path : request.rename.source,
+			&caller, nullptr, &status)) return status;
+	uni::UniquePtr<char[]> destination;
+	if (operation == SyscallExtendFile::RenameAt) {
+		destination = uni::make_unique<char[]>(capacity);
+		if (!destination) return -ENOMEM;
+		if (!MccaStrCopyP(destination.get(), capacity, request.rename.destination, &caller, nullptr, &status)) return status;
+	}
+	const auto credentials = Userman::GetCredentials(caller);
+	auto files = caller.fileman.Lock();
+	auto retain = [&](stdsint fd, uni::SharedPtr<uni::vfs_file>& result) -> int {
+		if (fd < 0 || stduint(fd) >= files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->owner) return -EBADF;
+		result = files->pfiles[fd]->owner;
+		return 0;
+	};
+	uni::SharedPtr<uni::vfs_file> directory;
+	if (operation == SyscallExtendFile::TruncateDescriptor) {
+		const int retained = retain(argument, directory);
+		return retained < 0 ? retained : Filesys::Truncate(directory.get(), stduint(request.resize.length), &credentials);
+	}
+	if (operation == SyscallExtendFile::TruncatePath)
+		return Filesys::TruncatePath(path.get(), stduint(request.resize.length), credentials, files->cwd, files->cwd_identity);
+	if (path[0] != '/' && argument != AT_FDCWD) {
+		const int retained = retain(argument, directory);
+		if (retained < 0) return retained;
+	}
+	if (operation == SyscallExtendFile::CheckAccessAt)
+		return Filesys::AccessAt(path.get(), request.access.mode, request.access.flags, directory, credentials, files->cwd, files->cwd_identity);
+	if (operation == SyscallExtendFile::RemoveAt)
+		return request.remove.flags & AT_REMOVEDIR ?
+			Filesys::RemoveDirectory(path.get(), files->cwd, &credentials, files->cwd_identity, directory) :
+			Filesys::Unlink(path.get(), files->cwd, &credentials, files->cwd_identity, directory);
+	uni::SharedPtr<uni::vfs_file> target_directory;
+	if (destination[0] != '/' && request.rename.destination_directory_fd != AT_FDCWD) {
+		const int retained = retain(request.rename.destination_directory_fd, target_directory);
+		if (retained < 0) return retained;
+	}
+	return Filesys::Rename(path.get(), destination.get(), files->cwd, &credentials, files->cwd_identity, directory, target_directory);
+}
+
 void serv_file_loop()// for IDE 0:0, 0:1
 {
 	{
@@ -1273,6 +1372,38 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			Consman_InitializeFreeType();
 			break;
 		#endif
+		case FilemanMsg::EXTEND:
+		{
+			stdsint status = -ESRCH;
+			auto* caller = ProcessBlock::AcquireActive(sig_src);
+			if (caller) {
+				const auto operation = SyscallExtendFile(to_args[0]);
+				const int directory_fd = int(stdsint(to_args[1]));
+				status = -ENOSYS;
+				if (operation == SyscallExtendFile::OpenAt || operation == SyscallExtendFile::CreateDirectoryAt) {
+					status = -EINVAL;
+					if (stdsint(directory_fd) == stdsint(to_args[1])) {
+						file_open_at_request_t opened{};
+						file_directory_at_request_t created{};
+						const bool opening = operation == SyscallExtendFile::OpenAt;
+						const stduint length = opening ? sizeof(opened) : sizeof(created);
+						void* destination = opening ? static_cast<void*>(&opened) : static_cast<void*>(&created);
+						status = -EFAULT;
+						if (to_args[2] && MccaMemCopyP(destination, nullptr, true, (void*)to_args[2],
+							caller, caller->ring == RING_M, length) == length &&
+							MccaStrCopyP((char*)pathbuf, pathbuf_size, opening ? opened.path : created.path,
+								caller, nullptr, &status)) {
+							status = opening ? caller->Open((rostr)pathbuf, opened.flags, opened.mode, directory_fd) :
+								caller->CreateDirectoryAt(directory_fd, (rostr)pathbuf, created.mode);
+						}
+					}
+				}
+				else status = HandleFileOperation(*caller, operation, stdsint(to_args[1]), to_args[2], pathbuf_size);
+				ProcessBlock::Release(caller);
+			}
+			syssend(sig_src, &status, sizeof(status));
+			break;
+		}
 		case FilemanMsg::TEMP:
 		{
 			ploginfo("- %s", to_args[0]);

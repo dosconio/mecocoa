@@ -26,7 +26,7 @@
 #endif
 #if (_MCCA & 0xFF00) == 0x8600
 #include "../include/devsman-storage.hpp"
-#include "devsman-acpi-gsi.h"
+#include "../include/devsman-acpi-gsi.hpp"
 #include "../devdriv/vmhost/vmci.hpp"
 #include "c/proctrl/IAx86_64.ext.h"
 #include "c/proctrl/IAx86_64.msr.h"

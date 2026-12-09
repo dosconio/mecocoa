@@ -11,7 +11,7 @@
 #endif
 #endif
 #if defined(_MCCA) && ((_MCCA & 0xFF00) == 0x8600)
-#include "../../mecocoa/devsman-acpi-gsi.h"
+#include "../../include/devsman-acpi-gsi.hpp"
 #endif
 
 #if defined(_MCCA) && (((_MCCA & 0xFF00) == 0x8600) || defined(_MCU_STM32H7x))

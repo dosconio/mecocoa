@@ -100,6 +100,7 @@ enum class FilemanMsg {
 	LOAD_DRIVER_FILE, // Load a driver image.
 	INITIALIZE_FREETYPE, // Initialize the font library.
 
+	EXTEND, // Execute FILE operations; [operation, argument, request].
 	TEMP, // Run temporary diagnostics.
 };
 

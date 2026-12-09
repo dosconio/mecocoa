@@ -227,7 +227,7 @@ namespace {
 				.setMckOverSampling(uni::SAIMckOverSampling_E::Disable)
 				.setAudioFreq(0)
 				.setMckDiv(BoardConfig::Sai::OutputMckDivider);
-			return block->canMode();
+			return block->setMode();
 		}
 
 		bool ConfigureDma() {

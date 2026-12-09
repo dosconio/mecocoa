@@ -199,10 +199,18 @@ static bool InsertELFLoadVma(ProcessBlock* pb, uni::vfs_file* file,
 		if (!vma.vfile) return false;
 		vma.file_offset = plan.file_offset;
 	}
-	bool inserted;
+	bool inserted = false;
 	{
-		SpinlockLocal vma_guard(&pb->vma_lock);
-		inserted = pb->InsertVmaSorted(vma);
+		MutexLocal file_guard(&uni::vfs_lock);
+		uni::UniquePtr<uni::Vector<uni::VFSFileMapping>> prepared;
+		if (!vma.vfile || uni::PrepareFileMapping(vma.vfile->f_inode.get(),
+			uni::VFSFileMapping { pb, vma.vm_start, vma.vm_end, vma.file_offset }, prepared)) {
+			{
+				SpinlockLocal vma_guard(&pb->vma_lock);
+				inserted = pb->InsertVmaSorted(vma);
+			}
+			if (inserted && prepared) uni::CommitFileMapping(vma.vfile->f_inode.get(), prepared);
+		}
 	}
 	if (!inserted && vma.vfile) uni::Filesys::Close(vma.vfile);
 	return inserted;

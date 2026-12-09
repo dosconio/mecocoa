@@ -560,6 +560,7 @@ ProcessBlock* Taskman::CreateFork(ProcessBlock* fo, const CallgateFrame* frame) 
 		for (stduint i = 0; i < cow_parent_pages.Count(); i++) {
 			const auto& cow_page = cow_parent_pages[i];
 			bool restored = false;
+			MutexLocal file_guard(&uni::vfs_lock);
 			{
 				SpinlockLocal guard(&fo->vma_lock);
 				pageint page = cow_page.address;
@@ -620,6 +621,7 @@ ProcessBlock* Taskman::CreateFork(ProcessBlock* fo, const CallgateFrame* frame) 
 		if (pb->vmas[i].vm_type == VirtualMemoryAreaType::File)
 			pb->vmas[i].vfile = nullptr;
 	}
+	if (pb->vmas.Count() != fo->vmas.Count()) return discard_child();
 	// Inherit device mappings with their decoded memory type and register each contiguous run.
 	for (stduint i = 0; i < pb->vmas.Count(); i++) {
 		const auto& vma = pb->vmas[i];
@@ -670,144 +672,162 @@ ProcessBlock* Taskman::CreateFork(ProcessBlock* fo, const CallgateFrame* frame) 
 		}
 	}
 	child_vmas_owned = true;
-	for (stduint i = 0; i < fo->vmas.Count(); i++) {
-		const auto& vma = fo->vmas[i];
-		for (stduint addr = vma.vm_start; addr < vma.vm_end; addr += 0x1000) {
-			void* parent_phy = (void*)~_IMM0;
-			stduint parent_properties = 0;
-			{
-				SpinlockLocal guard(&fo->vma_lock);
-				parent_phy = fo->paging[addr];
-				if (parent_phy != (void*)~_IMM0) {
-					pageint page = addr;
-					PageEntry* entry = fo->paging.getEntry(page);
-					if (_IMM(entry) == ~_IMM0 ||
-						!entry->DecodeLeafProperties(page.crt_level,
-							parent_properties)) parent_phy = (void*)~_IMM0;
-				}
-			}
-			if (parent_phy != (void*)~_IMM0) {
-				if (vma.vm_type == VirtualMemoryAreaType::Device) continue;
-				ManagedPageSource source = vma.vm_type == VirtualMemoryAreaType::File ?
-					ManagedPageSource::File : ManagedPageSource::Anonymous;
-				const bool cow_page =
-					(vma.vm_type == VirtualMemoryAreaType::Anonymous ||
-						vma.vm_type == VirtualMemoryAreaType::File) &&
-					vma.vm_mode == VirtualMemoryAreaMode::Private &&
-					(vma.vm_flags & PGPROP_writable);
-				const bool shared_file_page =
-					vma.vm_type == VirtualMemoryAreaType::File &&
-					vma.vm_mode == VirtualMemoryAreaMode::Shared;
-				#if _MCCA != 0x8632 && _SYS_MULTICORE
-				if (shared_file_page && (parent_properties & PGPROP_writable) &&
-					Taskman::PCU_CORES > 1) return discard_child();
-				#endif
-				const bool protect_parent = cow_page || shared_file_page;
-				if (!(vma.vm_flags & PGPROP_writable) || protect_parent) {
-					if (!Memory::RetainManagedPageMapping(_IMM(parent_phy))) {
-						plogerro("Failed to retain shared VMA page during fork at VA=%[x]",
-							addr);
-						return discard_child();
+	auto inherit_file_pages = [&]() -> bool {
+		MutexLocal copy_guard(&uni::shared_file_copy_lock);
+		MutexLocal file_guard(&uni::vfs_lock);
+		for (stduint i = 0; i < pb->vmas.Count(); ++i) {
+			const auto& vma = pb->vmas[i];
+			if (vma.vm_type != VirtualMemoryAreaType::File || !vma.vfile) continue;
+			uni::UniquePtr<uni::Vector<uni::VFSFileMapping>> prepared;
+			if (!uni::PrepareFileMapping(vma.vfile->f_inode.get(),
+				uni::VFSFileMapping { pb, vma.vm_start, vma.vm_end, vma.file_offset }, prepared)) return false;
+			uni::CommitFileMapping(vma.vfile->f_inode.get(), prepared);
+		}
+		for (stduint i = 0; i < fo->vmas.Count(); i++) {
+			const auto& vma = fo->vmas[i];
+			for (stduint addr = vma.vm_start; addr < vma.vm_end; addr += 0x1000) {
+				void* parent_phy = (void*)~_IMM0;
+				stduint parent_properties = 0;
+				{
+					SpinlockLocal guard(&fo->vma_lock);
+					parent_phy = fo->paging[addr];
+					if (parent_phy != (void*)~_IMM0) {
+						pageint page = addr;
+						PageEntry* entry = fo->paging.getEntry(page);
+						if (_IMM(entry) == ~_IMM0 ||
+							!entry->DecodeLeafProperties(page.crt_level,
+								parent_properties)) parent_phy = (void*)~_IMM0;
 					}
-					stduint child_properties = parent_properties;
-					if (protect_parent) child_properties &= ~PGPROP_writable;
-					if (protect_parent && (parent_properties & PGPROP_writable)) {
-						cow_parent_pages.Append({ addr, _IMM(parent_phy), parent_properties });
-						bool downgraded = false;
-						{
-							SpinlockLocal guard(&fo->vma_lock);
-							pageint page = addr;
-							PageEntry* entry = fo->paging.getEntry(page);
-							stduint current_properties;
-							if (_IMM(entry) != ~_IMM0 &&
-								entry->DecodeLeafProperties(page.crt_level,
-									current_properties) &&
-								_IMM(fo->paging[addr]) == _IMM(parent_phy) &&
-								current_properties == parent_properties) {
-								PageEntry replacement;
-								if (replacement.SetupAsLeaf(_IMM(parent_phy),
-									page.crt_level, child_properties)) {
-									entry->raw = replacement.raw;
-									downgraded = true;
+				}
+				if (parent_phy != (void*)~_IMM0) {
+					if (vma.vm_type == VirtualMemoryAreaType::Device) continue;
+					ManagedPageSource source = vma.vm_type == VirtualMemoryAreaType::File ?
+						ManagedPageSource::File : ManagedPageSource::Anonymous;
+					const bool cow_page =
+						(vma.vm_type == VirtualMemoryAreaType::Anonymous ||
+							vma.vm_type == VirtualMemoryAreaType::File) &&
+						vma.vm_mode == VirtualMemoryAreaMode::Private &&
+						(vma.vm_flags & PGPROP_writable);
+					const bool shared_file_page =
+						vma.vm_type == VirtualMemoryAreaType::File &&
+						vma.vm_mode == VirtualMemoryAreaMode::Shared;
+					#if _MCCA != 0x8632 && _SYS_MULTICORE
+					if (shared_file_page && (parent_properties & PGPROP_writable) &&
+						Taskman::PCU_CORES > 1) return false;
+					#endif
+					const bool protect_parent = cow_page || shared_file_page;
+					if (!(vma.vm_flags & PGPROP_writable) || protect_parent) {
+						if (!Memory::RetainManagedPageMapping(_IMM(parent_phy))) {
+							plogerro("Failed to retain shared VMA page during fork at VA=%[x]",
+								addr);
+							return false;
+						}
+						stduint child_properties = parent_properties;
+						if (protect_parent) child_properties &= ~PGPROP_writable;
+						if (protect_parent && (parent_properties & PGPROP_writable)) {
+							if (!cow_parent_pages.Append({ addr, _IMM(parent_phy), parent_properties })) {
+								Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
+								return false;
+							}
+							bool downgraded = false;
+							{
+								SpinlockLocal guard(&fo->vma_lock);
+								pageint page = addr;
+								PageEntry* entry = fo->paging.getEntry(page);
+								stduint current_properties;
+								if (_IMM(entry) != ~_IMM0 &&
+									entry->DecodeLeafProperties(page.crt_level,
+										current_properties) &&
+									_IMM(fo->paging[addr]) == _IMM(parent_phy) &&
+									current_properties == parent_properties) {
+									PageEntry replacement;
+									if (replacement.SetupAsLeaf(_IMM(parent_phy),
+										page.crt_level, child_properties)) {
+										entry->raw = replacement.raw;
+										downgraded = true;
+									}
 								}
 							}
+							if (!downgraded) {
+								cow_parent_pages.Remove(cow_parent_pages.Count() - 1);
+								Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
+								plogerro("Failed to protect COW parent page during fork at VA=%[x]",
+									addr);
+								return false;
+							}
+							Memory::InvalidateProcessPage(fo, addr);
+							uni::WaitForFileUserCopies();
 						}
-						if (!downgraded) {
-							cow_parent_pages.Remove(cow_parent_pages.Count() - 1);
+						if (!pb->paging.Map(addr, _IMM(parent_phy), PAGE_SIZE,
+							PAGESIZE_4KB, child_properties)) {
 							Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
-							plogerro("Failed to protect COW parent page during fork at VA=%[x]",
+							plogerro("Failed to share VMA page during fork at VA=%[x]",
 								addr);
-							return discard_child();
+							return false;
 						}
-						Memory::InvalidateProcessPage(fo, addr);
-					}
-					if (!pb->paging.Map(addr, _IMM(parent_phy), PAGE_SIZE,
-						PAGESIZE_4KB, child_properties)) {
-						Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
-						plogerro("Failed to share VMA page during fork at VA=%[x]",
-							addr);
-						return discard_child();
-					}
-					if (shared_file_page &&
-						!uni::RegisterSharedFileAlias(vma.vfile->f_inode.get(),
-							vma.file_offset + addr - vma.vm_start, pb, addr,
-							_IMM(parent_phy))) {
-						pb->paging.Unmap(addr, PAGE_SIZE);
-						Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
-						return discard_child();
-					}
-					ManagedPageInfo page_info;
-					// A private file VMA may already hold an anonymous COW page.
-				KASSERT(Memory::QueryManagedPage(_IMM(parent_phy), page_info) &&
-						(page_info.source == source ||
-							(cow_page && vma.vm_type == VirtualMemoryAreaType::File &&
-								page_info.source == ManagedPageSource::Anonymous)) &&
-						page_info.mapping_refs >= 2);
-					if (cow_page) {
-						bool cow_mapping_valid;
-						{
-							SpinlockLocal guard(&fo->vma_lock);
-							pageint parent_page = addr;
-							pageint child_page = addr;
-							PageEntry* parent_entry = fo->paging.getEntry(parent_page);
-							PageEntry* child_entry = pb->paging.getEntry(child_page);
-							stduint current_parent_properties;
-							stduint current_child_properties;
-							cow_mapping_valid = _IMM(fo->paging[addr]) == _IMM(parent_phy) &&
-								_IMM(pb->paging[addr]) == _IMM(parent_phy) &&
-								_IMM(parent_entry) != ~_IMM0 &&
-								_IMM(child_entry) != ~_IMM0 &&
-								parent_entry->DecodeLeafProperties(parent_page.crt_level,
-									current_parent_properties) &&
-								child_entry->DecodeLeafProperties(child_page.crt_level,
-									current_child_properties) &&
-								!(current_parent_properties & PGPROP_writable) &&
-								!(current_child_properties & PGPROP_writable);
+						if (shared_file_page &&
+							!uni::RegisterSharedFileAlias(vma.vfile->f_inode.get(),
+								vma.file_offset + addr - vma.vm_start, pb, addr,
+								_IMM(parent_phy))) {
+							pb->paging.Unmap(addr, PAGE_SIZE);
+							Memory::ReleaseManagedPageMapping(_IMM(parent_phy));
+							return false;
 						}
-						KASSERT(cow_mapping_valid);
+						ManagedPageInfo page_info;
+						// A private file VMA may already hold an anonymous COW page.
+					KASSERT(Memory::QueryManagedPage(_IMM(parent_phy), page_info) &&
+							(page_info.source == source ||
+								(cow_page && vma.vm_type == VirtualMemoryAreaType::File &&
+									page_info.source == ManagedPageSource::Anonymous)) &&
+							page_info.mapping_refs >= 2);
+						if (cow_page) {
+							bool cow_mapping_valid;
+							{
+								SpinlockLocal guard(&fo->vma_lock);
+								pageint parent_page = addr;
+								pageint child_page = addr;
+								PageEntry* parent_entry = fo->paging.getEntry(parent_page);
+								PageEntry* child_entry = pb->paging.getEntry(child_page);
+								stduint current_parent_properties;
+								stduint current_child_properties;
+								cow_mapping_valid = _IMM(fo->paging[addr]) == _IMM(parent_phy) &&
+									_IMM(pb->paging[addr]) == _IMM(parent_phy) &&
+									_IMM(parent_entry) != ~_IMM0 &&
+									_IMM(child_entry) != ~_IMM0 &&
+									parent_entry->DecodeLeafProperties(parent_page.crt_level,
+										current_parent_properties) &&
+									child_entry->DecodeLeafProperties(child_page.crt_level,
+										current_child_properties) &&
+									!(current_parent_properties & PGPROP_writable) &&
+									!(current_child_properties & PGPROP_writable);
+							}
+							KASSERT(cow_mapping_valid);
+						}
+						continue;
 					}
-					continue;
-				}
-				stduint properties = vma.vm_flags & (PGPROP_present |
-					PGPROP_writable | PGPROP_user_access | PGPROP_nonexecutable);
-				void* child_phy = mempool.allocate(0x1000, 12);
-				if (!child_phy || child_phy == (void*)~_IMM0) {
-					plogerro("Failed to allocate VMA page during fork at VA=%[x]", addr);
-					return discard_child();
-				}
-				MemSet((void*)(child_phy), 0, 0x1000); // Zero-fill child page
-				MemCopyP((void*)(child_phy), kernel_paging, (const void*)(parent_phy), kernel_paging, 0x1000);
-				if (!Memory::AdoptManagedPage(_IMM(child_phy), source))
-					return discard_child();
-				if (!pb->paging.Map(addr, _IMM(child_phy), PAGE_SIZE,
-					PAGESIZE_4KB, properties)) {
-					Memory::ReleaseManagedPageMapping(_IMM(child_phy));
-					plogerro("Failed to map copied VMA page during fork at VA=%[x]", addr);
-					return discard_child();
+					stduint properties = vma.vm_flags & (PGPROP_present |
+						PGPROP_writable | PGPROP_user_access | PGPROP_nonexecutable);
+					void* child_phy = mempool.allocate(0x1000, 12);
+					if (!child_phy || child_phy == (void*)~_IMM0) {
+						plogerro("Failed to allocate VMA page during fork at VA=%[x]", addr);
+						return false;
+					}
+					MemSet((void*)(child_phy), 0, 0x1000); // Zero-fill child page
+					MemCopyP((void*)(child_phy), kernel_paging, (const void*)(parent_phy), kernel_paging, 0x1000);
+					if (!Memory::AdoptManagedPage(_IMM(child_phy), source))
+						return false;
+					if (!pb->paging.Map(addr, _IMM(child_phy), PAGE_SIZE,
+						PAGESIZE_4KB, properties)) {
+						Memory::ReleaseManagedPageMapping(_IMM(child_phy));
+						plogerro("Failed to map copied VMA page during fork at VA=%[x]", addr);
+						return false;
+					}
 				}
 			}
 		}
-	}
+		return true;
+	};
+	if (!inherit_file_pages()) return discard_child();
 	for0a(i, fo->load_slices) {
 		if (!fo->load_slices[i].length) break;
 		pb->load_slices[i] = fo->load_slices[i];
@@ -1208,49 +1228,66 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 		MutexLocal mapping_guard(&current_pb->mutex_mapping);
 		// The replacement is complete; this is the only destructive commit point.
 		// Credentials are published only after the replacement image commits.
-		if (current_pb->ReleaseAllVmas()) {
+		bool mapping_storage_ready = true;
+		{
+			MutexLocal file_guard(&uni::vfs_lock);
+			SpinlockLocal guard(&current_pb->vma_lock);
+			const stduint original = current_pb->vmas.Count();
+			while (current_pb->vmas.Count() < replacement->vmas.Count()) {
+				if (!current_pb->vmas.Append(VirtualMemoryArea())) {
+					mapping_storage_ready = false;
+					break;
+				}
+			}
+			if (current_pb->vmas.Count() > original)
+				current_pb->vmas.Remove(original, current_pb->vmas.Count() - original);
+		}
+		if (mapping_storage_ready && current_pb->ReleaseAllVmas()) {
 			current_pb->ReleaseLoadslices();
 
-			auto* old_root = current_pb->paging.root_level_page;
-			current_pb->paging.root_level_page =
-				replacement->paging.root_level_page;
-			replacement->paging.root_level_page = old_root;
 			{
-				SpinlockLocal guard(&current_pb->vma_lock);
-				current_pb->vmas = replacement->vmas;
-			}
-			for (stduint i = 0; i < replacement->vmas.Count(); i++)
-				replacement->vmas[i].vfile = nullptr;
-			replacement->vmas.Clear();
-			for0a(i, current_pb->load_slices) {
-				current_pb->load_slices[i] = replacement->load_slices[i];
-				replacement->load_slices[i].address = 0;
-				replacement->load_slices[i].length = 0;
-			}
-			current_pb->heapbtm = replacement->heapbtm;
-			current_pb->heaptop = replacement->heaptop;
+				MutexLocal file_guard(&uni::vfs_lock);
+				auto* old_root = current_pb->paging.root_level_page;
+				current_pb->paging.root_level_page =
+					replacement->paging.root_level_page;
+				replacement->paging.root_level_page = old_root;
+				{
+					SpinlockLocal guard(&current_pb->vma_lock);
+					current_pb->vmas = replacement->vmas;
+				}
+				uni::TransferFileMappings(replacement, current_pb);
+				for (stduint i = 0; i < replacement->vmas.Count(); i++)
+					replacement->vmas[i].vfile = nullptr;
+				replacement->vmas.Clear();
+				for0a(i, current_pb->load_slices) {
+					current_pb->load_slices[i] = replacement->load_slices[i];
+					replacement->load_slices[i].address = 0;
+					replacement->load_slices[i].length = 0;
+				}
+				current_pb->heapbtm = replacement->heapbtm;
+				current_pb->heaptop = replacement->heaptop;
 
-			#if (_MCCA & 0xFF00) == 0x8600
-			current_pb->main_thread->context.CR3 =
-				replacement->main_thread->context.CR3;
-			current_pb->main_thread->context.IP =
-				replacement->main_thread->context.IP;
-			current_pb->main_thread->context.SP = new_sp;
-			current_pb->main_thread->context.AX = 0;
-			current_pb->main_thread->context.CX = 0;
-			treat<uint16>(&current_pb->main_thread->
-				context.floating_point_context[0]) = 0x037F;
-			treat<uint32>(&current_pb->main_thread->
-				context.floating_point_context[24]) = 0x1F80;
-			SetSegment(&current_pb->main_thread->context);
-			#elif (_MCCA & 0xFF00) == 0x1000
-			current_pb->main_thread->context.satp =
-				replacement->main_thread->context.satp;
-			current_pb->main_thread->context.IP =
-				replacement->main_thread->context.IP;
-			current_pb->main_thread->context.sp = new_sp;
-			#endif
-
+				#if (_MCCA & 0xFF00) == 0x8600
+				current_pb->main_thread->context.CR3 =
+					replacement->main_thread->context.CR3;
+				current_pb->main_thread->context.IP =
+					replacement->main_thread->context.IP;
+				current_pb->main_thread->context.SP = new_sp;
+				current_pb->main_thread->context.AX = 0;
+				current_pb->main_thread->context.CX = 0;
+				treat<uint16>(&current_pb->main_thread->
+					context.floating_point_context[0]) = 0x037F;
+				treat<uint32>(&current_pb->main_thread->
+					context.floating_point_context[24]) = 0x1F80;
+				SetSegment(&current_pb->main_thread->context);
+				#elif (_MCCA & 0xFF00) == 0x1000
+				current_pb->main_thread->context.satp =
+					replacement->main_thread->context.satp;
+				current_pb->main_thread->context.IP =
+					replacement->main_thread->context.IP;
+				current_pb->main_thread->context.sp = new_sp;
+				#endif
+			}
 			const bool pin_transferred =
 				uni::TransferExecutableImagePin(replacement, current_pb);
 			KASSERT(pin_transferred);

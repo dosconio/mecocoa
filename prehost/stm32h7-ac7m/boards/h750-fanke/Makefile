@@ -84,6 +84,7 @@ CPP_SOURCES := \
 	prehost/stm32h7-ac7m/mem.cpp \
 	devdriv/storage/sdcard.cpp \
 	devdriv/net/net-eth.cpp \
+	devdriv/net/net-w5500.cpp \
 	devdriv/dma/dma-mcu.cpp \
 	devdriv/audio/au-sai.cpp \
 	devdriv/timer/timer-rtc.cpp \
@@ -91,6 +92,7 @@ CPP_SOURCES := \
 	devdriv/video/video-ltdc.cpp \
 	devdriv/touch/touch-gtxxx.cpp \
 	devdriv/bus/bus-gpio.cpp \
+	devdriv/bus/bus-spi.cpp \
 	devdriv/mem/fmc-sdram.cpp \
 	depends/desktop.cpp \
 	depends/freetype.cpp \
