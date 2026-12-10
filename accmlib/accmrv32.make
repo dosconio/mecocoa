@@ -6,12 +6,19 @@ asmfile=$(wildcard accmlib/arch/riscv/*.S)
 asmobjs=$(patsubst %S, %o, $(asmfile))
 
 cplpref=_cc_
-cplfile=$(wildcard $(ulibpath)/c/*.c) $(wildcard accmlib/*.c)
+cplfile=$(wildcard $(ulibpath)/c/*.c) $(wildcard $(ulibpath)/c/**/*.c) $(wildcard $(ulibpath)/c/**/**/*.c) $(wildcard accmlib/*.c)
 cplobjs=$(patsubst %c, %o, $(cplfile))
 
 cpppref=_cx_
 cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) $(wildcard $(ulibpath)/cpp/Datype/*.cpp) $(wildcard accmlib/*.cpp) $(ulibpath)/cpp/lango/lango-cpp.cpp
+cppfile += $(ulibpath)/cpp/Auxiliary/TableToxxxer.cpp
 cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
+accm_lango_end_cpp := \
+	$(wildcard $(ulibpath)/cpp/MCU/*.cpp) \
+	$(wildcard $(ulibpath)/cpp/Lango/*end/*.cpp) \
+	$(wildcard $(ulibpath)/cpp/Lango/*end/**/*.cpp) \
+	$(wildcard $(ulibpath)/cpp/Lango/*end/**/**/*.cpp)
+cppfile := $(filter-out $(accm_lango_end_cpp),$(cppfile))
 cppobjs=$(patsubst %cpp, %o, $(cppfile))
 
 dest_obj=$(uobjpath)/accm-$(arch)
@@ -26,7 +33,7 @@ endif
 
 CFLAGS += -fno-builtin -Wall -Wno-unused-variable -Wno-unused-function -Wno-parentheses
 CFLAGS += -march=rv32g -mabi=ilp32
-CFLAGS += -I$(uincpath) -Iaccmlib/sysroot/usr/include -D_ACCM=0x1032 -D_OPT_RISCV32 -D_DEBUG
+CFLAGS += -I$(uincpath) -I$(uincpath)/c/ISO_IEC_STD -I$(uincpath)/c/API-POSIX -Iaccmlib/sysroot/usr/include -D_ACCM=0x1032 -D_OPT_RISCV32 -D_DEBUG
 CFLAGS += -fno-strict-aliasing -fno-exceptions -fno-stack-protector
 CFLAGS += -g
 XFLAGS  = $(CFLAGS) -fno-rtti -fno-use-cxa-atexit

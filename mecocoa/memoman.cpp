@@ -15,17 +15,17 @@ namespace uni {
 	extern Atomic<stduint> shared_file_active_user_copies[2];
 	bool UserBufferAccessibleWithoutFault(ProcessBlock* process, stduint address,
 		size_t length, bool write);
-	bool AcquireCachedFileMappingPage(vfs_inode* inode, stduint file_offset,
+	bool AcquireCachedFileMappingPage(vfs_inode* inode, uint64 file_offset,
 		uint64& version, stduint& physical_address);
 	void UnpinMappedExecutableImage(ProcessBlock* process, vfs_inode* inode);
 	void* MapSharedFileVmaPage(ProcessBlock* process, stduint address,
 		VirtualMemoryAccess access, stduint expected_flags, stduint expected_prot,
-		stduint file_offset, vfs_inode* inode, VmaFaultCause* cause);
+		uint64 file_offset, vfs_inode* inode, VmaFaultCause* cause);
 	void* ResolveSharedFileWrite(ProcessBlock* process, stduint address);
-	bool UnregisterSharedFileAlias(uint64 identity, stduint file_offset,
+	bool UnregisterSharedFileAlias(uint64 identity, uint64 file_offset,
 		ProcessBlock* process, stduint address);
-	bool FlushSharedFilePage(uint64 identity, stduint file_offset);
-	bool FlushSharedFilePageWithCopyLock(uint64 identity, stduint file_offset);
+	bool FlushSharedFilePage(uint64 identity, uint64 file_offset);
+	bool FlushSharedFilePageWithCopyLock(uint64 identity, uint64 file_offset);
 }
 #endif
 
@@ -444,7 +444,7 @@ struct VmaPageReleasePlan {
 	stduint address = 0;
 	void* physical = nullptr;
 	stduint properties = 0;
-	stduint file_offset = 0;
+	uint64 file_offset = 0;
 	uint64 shared_identity = 0;
 	bool release_physical = false;
 	bool unmapped = false;
@@ -1000,7 +1000,7 @@ static void ReleaseVmaReadFile(uni::vfs_file* file) {
 
 static void* MapCachedFileVmaPage(ProcessBlock* pb, stduint address,
 	VirtualMemoryAccess access, stduint expected_flags, stduint expected_prot,
-	VirtualMemoryAreaMode expected_mode, stduint file_offset,
+	VirtualMemoryAreaMode expected_mode, uint64 file_offset,
 	uni::vfs_file* read_file, VmaFaultCause* cause) {
 	uni::vfs_inode* inode = read_file->f_inode.get();
 	if (!inode) return nullptr;
@@ -1075,7 +1075,7 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access, V
 	VirtualMemoryAreaMode expected_mode = VirtualMemoryAreaMode::Private;
 	stduint expected_flags = 0;
 	stduint expected_prot = PROT_NONE;
-	stduint expected_file_offset = 0;
+	uint64 expected_file_offset = 0;
 	bool file_backed = false;
 	bool found = false;
 	{

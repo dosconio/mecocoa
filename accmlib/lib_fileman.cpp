@@ -173,7 +173,10 @@ stdsint write(int fd, const void* buf, size_t nbyte) {
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
-	return (off_t)syscall(syscall_t::SEEK, fd, (stduint)offset, (stduint)whence);
+	file_seek_request_t request{offset, 0};
+	const stdsint status = stdsint(syscall(syscall_t::SEEK, fd, _IMM(&request), (stduint)whence));
+	if (status < 0) { errno = int(-status); return -1; }
+	return request.result;
 }
 
 

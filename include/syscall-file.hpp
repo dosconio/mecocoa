@@ -1,7 +1,7 @@
 // included only by syscall.hpp
 
 struct file_proper_t {
-	stduint size = 0;					// File size in bytes
+	uint64 size = 0;					// File size in bytes
 	stduint mode = 0;					// File mode (type and permissions)
 	datime_t modified = {};			// Full calendar year in modified.year
 	byte modified_valid = 0;
@@ -119,6 +119,11 @@ struct file_open_at_request_t {
 struct file_directory_at_request_t {
 	const char* path;
 	uint32 mode;
+};
+
+struct file_seek_request_t {
+	sint64 offset;
+	sint64 result;
 };
 
 struct file_truncate_request_t {

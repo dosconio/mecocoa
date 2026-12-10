@@ -653,13 +653,19 @@ DEFSYSC sysc_SCLS(stduint fd, stduint how, stduint) {
 	return pb->ShutdownSocket((int)fd, how);
 }
 
-DEFSYSC sysc_SEEK(stduint fd, stduint off, stduint whence) {
+DEFSYSC sysc_SEEK(stduint fd, stduint address, stduint whence) {
 	ThreadBlock* th = Taskman::CurrentTB();
 	ProcessBlock* pb = th ? th->parent_process : nullptr;
-	if (!pb) return -1;
-	return pb->Seek((int)fd, (stdsint)off, (int)whence);
+	if (!pb) return -ESRCH;
+	file_seek_request_t request{};
+	const bool kernel = pb->ring == RING_M;
+	if (!address ||
+		MccaMemCopyP(&request, nullptr, true, (const void*)address, kernel ? nullptr : pb, kernel, sizeof(request)) != sizeof(request)) return -EFAULT;
+	if (!kernel && !PrepareUserBuffer(pb, address, sizeof(request), true)) return -EFAULT;
+	request.result = pb->Seek((int)fd, request.offset, (int)whence);
+	if (request.result < 0) return stdsint(request.result);
+	return MccaMemCopyP((void*)address, kernel ? nullptr : pb, kernel, &request, nullptr, true, sizeof(request)) == sizeof(request) ? 0 : -EFAULT;
 }
-
 
 DEFSYSC sysc_ROUT(stduint func, stduint p1, stduint p2) {
 	ThreadBlock* th = Taskman::CurrentTB();
@@ -1728,7 +1734,7 @@ DEFSYSC sysc_MMAP(stduint len, stduint flag, stduint fd) {
 	if (&pb->paging == &kernel_paging) {
 		return ~_IMM0; // Reject kernel page table
 	}
-	stduint offset = 0;
+	uint64 offset = 0;
 	stduint requested_prot = PROT_NONE;
 	VirtualMemoryAreaMode requested_mode = VirtualMemoryAreaMode::Shared;
 	stduint requested_address = 0;
@@ -1775,7 +1781,7 @@ DEFSYSC sysc_MMAP(stduint len, stduint flag, stduint fd) {
 			!uni::PagingNXEnabled()) return ~_IMM0;
 		#endif
 		fd = (stduint)req.fd;
-		offset = (stduint)req.offset;
+		offset = uint64(req.offset);
 	}
 	else {
 		stduint allowed = PGPROP_present | PGPROP_writable | PGPROP_user_access;
@@ -1790,7 +1796,7 @@ DEFSYSC sysc_MMAP(stduint len, stduint flag, stduint fd) {
 	}
 	if (!len || len > ~_IMM0 - 0xFFF) return ~_IMM0;
 	len = (len + 0xFFF) & ~_IMM(0xFFF); // Align to 4KB page size
-	if (offset > ~_IMM0 - len) return ~_IMM0;
+	if (offset > uint64(INT64_MAX) - len) return ~_IMM0;
 	#if _MCCA == 0x8664
 	const stduint user_end = 0x0000800000000000ull;
 	#else
@@ -2088,6 +2094,18 @@ void syscall_body(NormalTaskContext* cxt)
 		break;
 	case syscall_t::OPEN:
 		cxt->a0 = sysc_OPEN(cxt->a0, cxt->a1, cxt->a2);
+		break;
+	case syscall_t::CLOS:
+		cxt->a0 = sysc_CLOS(cxt->a0);
+		break;
+	case syscall_t::READ:
+		cxt->a0 = sysc_READ(cxt->a0, cxt->a1, cxt->a2);
+		break;
+	case syscall_t::WRIT:
+		cxt->a0 = sysc_WRIT(cxt->a0, cxt->a1, cxt->a2);
+		break;
+	case syscall_t::DELF:
+		cxt->a0 = sysc_DELF(cxt->a0, cxt->a1);
 		break;
 	case syscall_t::MOVE:
 		cxt->a0 = sysc_MOVE(cxt->a0, cxt->a1, cxt->a2);

@@ -256,7 +256,7 @@ struct syscall_mmap_request_t {
 	stduint prot = 0;
 	stduint flags = 0;
 	stdsint fd = -1;
-	stdsint offset = 0;
+	sint64 offset = 0;
 };
 
 struct dirent_t {

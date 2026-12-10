@@ -266,7 +266,7 @@ struct VirtualMemoryArea {
 	VirtualMemoryAreaType vm_type = VirtualMemoryAreaType::Anonymous;
 	VirtualMemoryAreaMode vm_mode = VirtualMemoryAreaMode::Private;
 	uni::vfs_file* vfile = nullptr;
-	stduint file_offset = 0;
+	uint64 file_offset = 0;
 
 	VirtualMemoryArea() : vm_start(0), vm_end(0), vm_flags(0), vm_type(VirtualMemoryAreaType::Anonymous), vm_mode(VirtualMemoryAreaMode::Private), vfile(nullptr), file_offset(0) {}
 	VirtualMemoryArea(stduint start, stduint end, stduint flags)
@@ -400,7 +400,7 @@ public:
 	auto ShutdownSocket(int fd, stduint how) -> stdsint;
 	auto Rdwt(bool wr_type, stduint fid, Slice slice) -> stduint;
 	auto Close(int fid) -> bool;
-	auto Seek(int fd, stdsint off, int whence) -> stdsint;
+	auto Seek(int fd, sint64 off, int whence) -> sint64;
 	auto Dup2(int oldfd, int newfd) -> stdsint;
 	auto Pipe(int pipefd[2]) -> stdsint;
 	auto Fcntl(int fd, int cmd, stduint arg) -> stdsint;
@@ -722,7 +722,7 @@ public:// x86_64
 		SetSegment(NormalTaskContext* ntc);
 public:// ELF
 	static bool
-		CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* source, stduint file_offset, stduint file_size, Paging& pg, byte* buffer, bool executable, bool writable, bool user);
+		CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* source, uint64 file_offset, uint64 file_size, Paging& pg, byte* buffer, bool executable, bool writable, bool user);
 	// static bool
 	// 	RelocatePIE(BlockTrait* source, const ELF_Header_t& header, stduint load_bias, Paging& pg, byte* block_buffer);
 public:

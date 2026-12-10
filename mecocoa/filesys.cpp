@@ -42,12 +42,12 @@ namespace uni {
 	void InvalidateFileCacheVersions(uint64 identity, uint64 current_version);
 	void ForgetFileCacheInode(uint64 identity);
 	extern Mutex shared_file_copy_lock;
-	bool PrepareSharedFileWrite(vfs_inode* inode, stduint position, stduint length);
-	void UpdateSharedFilePages(vfs_inode* inode, stduint position,
+	bool PrepareSharedFileWrite(vfs_inode* inode, uint64 position, stduint length);
+	void UpdateSharedFilePages(vfs_inode* inode, uint64 position,
 		const byte* data, stduint length);
 	bool PrepareSharedFileTruncate(vfs_inode* inode);
-	void CompleteSharedFileTruncate(vfs_inode* inode, stduint old_size,
-		stduint new_size);
+	void CompleteSharedFileTruncate(vfs_inode* inode, uint64 old_size,
+		uint64 new_size);
 	#endif
 
 	// Take the shared-page copy lock before vfs_lock only when the operation
@@ -472,7 +472,7 @@ namespace uni {
 	}
 
 	// Caller holds vfs_lock.
-	static int TruncateInode(vfs_inode* inode, stduint size, const ProcessCredentials* credentials = nullptr) {
+	static int TruncateInode(vfs_inode* inode, uint64 size, const ProcessCredentials* credentials = nullptr) {
 		if (!inode) return -EBADF;
 		if ((inode->i_mode & I_TYPE_MASK) == I_DIRECTORY) return -EISDIR;
 		if ((inode->i_mode & I_TYPE_MASK) != I_REGULAR) return -EINVAL;
@@ -492,7 +492,7 @@ namespace uni {
 		VFSFileTruncatePlan truncate_plan;
 		const int prepared = PrepareFileTruncate(inode, size, truncate_plan);
 		if (prepared < 0) return prepared;
-		const stduint old_size = inode->i_size;
+		const uint64 old_size = inode->i_size;
 		#endif
 		const stduint old_mode = inode->i_mode;
 		const bool clear = credentials && credentials->efct.uid && (old_mode & 06000);
@@ -533,7 +533,7 @@ namespace uni {
 		stduint mode = 0;
 		vfs_dentry* entry = nullptr; // Directories only
 		byte* data = nullptr;
-		stduint size = 0;
+		uint64 size = 0;
 		stduint capacity = 0;
 		FilesysMetadata metadata;
 		RootFsNode() {
@@ -549,7 +549,8 @@ namespace uni {
 	};
 
 	// Caller holds vfs_lock; zero new storage so holes and truncate expansion never expose old data.
-	static bool ReserveRootFs(RootFsNode& node, stduint size) {
+	static bool ReserveRootFs(RootFsNode& node, uint64 size) {
+		if (uint64(stduint(size)) != size) return false;
 		if (size <= node.capacity) return true;
 		stduint capacity = node.capacity ? node.capacity : 64;
 		while (capacity < size) {
@@ -687,7 +688,7 @@ namespace uni {
 			return true;
 		}
 		// VFS holds vfs_lock and owns permission, file-size, executable-pin and page-cache checks.
-		virtual stduint readfl(void* handler, Slice range, byte* dst) override {
+		virtual stduint readfl(void* handler, Slice64 range, byte* dst) override {
 			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || ((node->mode & I_TYPE_MASK) != I_REGULAR && (node->mode & I_TYPE_MASK) != I_LNK) || range.address >= node->size) return 0;
@@ -695,17 +696,18 @@ namespace uni {
 			if (count) MemCopyN(dst, node->data + range.address, count);
 			return count;
 		}
-		virtual stduint writfl(void* handler, Slice range, const byte* src) override {
+		virtual stduint writfl(void* handler, Slice64 range, const byte* src) override {
 			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
-			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || !range.length || range.address > ~stduint(0) - range.length) return 0;
-			const stduint end = range.address + range.length;
-			if (!ReserveRootFs(*node, end)) return 0;
+			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR || !range.length) return 0;
+			if (range.address > UINT64_MAX - range.length) { error = FilesysError::Overflow; return 0; }
+			const uint64 end = range.address + range.length;
+			if (!ReserveRootFs(*node, end)) { error = FilesysError::NoMemory; return 0; }
 			MemCopyN(node->data + range.address, src, range.length);
 			if (end > node->size) node->size = end;
 			return range.length;
 		}
-		virtual bool truncate(void* handler, stduint size) override {
+		virtual bool truncate(void* handler, uint64 size) override {
 			error = FilesysError::Success;
 			auto* node = static_cast<RootFsNode*>(handler);
 			if (!node || (node->mode & I_TYPE_MASK) != I_REGULAR) { error = FilesysError::InvalidArgument; return false; }
@@ -1054,7 +1056,7 @@ namespace uni {
 				return true;
 			}
 			if (cmd == (stduint)FilesysCmd::FS_CMD_GET_SIZE) {
-				if (auto* p_size = (stduint*)moreinfo) {
+				if (auto* p_size = (uint64*)moreinfo) {
 					if (device_tree_handle_is_property(handler)) {
 						char text[128];
 						*p_size = device_tree_property_text(
@@ -1118,7 +1120,7 @@ namespace uni {
 			if (state) state->mark_finished();
 			return true;
 		}
-		virtual stduint readfl(void* fil_handler, Slice file_slice, byte* dst) override {
+		virtual stduint readfl(void* fil_handler, Slice64 file_slice, byte* dst) override {
 			error = FilesysError::Success;
 			if (!device_tree_handle_is_property(fil_handler) || !dst) return 0;
 			char text[128];
@@ -1132,8 +1134,10 @@ namespace uni {
 			MemCopyN(dst, text + file_slice.address, copy_len);
 			return copy_len;
 		}
-		virtual stduint writfl(void* fil_handler, Slice file_slice, const byte* src) override {
-			error = FilesysError::Success; return 0; }
+		virtual stduint writfl(void* fil_handler, Slice64 file_slice, const byte* src) override {
+			error = FilesysError::Success;
+			return 0;
+		}
 	};
 
 	static RootFs global_rootfs_driver;
@@ -1319,7 +1323,7 @@ struct vfs_lookup_ctx {
 };
 
 // Cache one component reported by the backend while the caller holds vfs_lock.
-static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_dir, stduint size, void* user_data) {
+static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_dir, uint64 size, void* user_data) {
 	vfs_lookup_ctx* ctx = (vfs_lookup_ctx*)user_data;
 	if (!ctx || !ctx->current || ctx->status) return 0;
 	const auto length = name ? StrLength(name) : 0;
@@ -1350,7 +1354,7 @@ static stduint vfs_on_search_segment(void* handle, const char* name, stduint is_
 		}
 		auto new_inod = alloc_inode(ctx->sb);
 
-		new_inod->i_size = (stduint)size;
+		new_inod->i_size = size;
 		const stduint type = is_dir == 1 ? I_DIRECTORY :
 			(is_dir == 2 || is_dir == 4) ? I_CHAR_SPECIAL :
 			is_dir == 3 ? I_BLOCK_SPECIAL : I_REGULAR;
@@ -1520,12 +1524,12 @@ static int ResolvePath(const char* pathname, vfs_dentry* base,
 			if (!child->d_inode) return -ENOENT;
 			if ((child->d_inode->i_mode & I_TYPE_MASK) == I_LNK && (follow_final || *end)) {
 				if (++links > 40) return -ELOOP;
-				const stduint size = child->d_inode->i_size;
+				const uint64 size = child->d_inode->i_size;
 				const stduint suffix = StrLength(end);
 				if (!size) return -ENOENT;
 				if (size >= 512 || suffix >= 512 - size) return -ENAMETOOLONG;
 				auto* fs = GetInodeFilesystem(child->d_inode.get());
-				if (!fs || fs->readfl(child->d_inode->internal_handler, Slice{0, size}, reinterpret_cast<byte*>(expanded)) != size) return -EIO;
+				if (!fs || fs->readfl(child->d_inode->internal_handler, Slice64 {0, stduint(size)}, reinterpret_cast<byte*>(expanded)) != size) return -EIO;
 				for (stduint i = 0; i < size; ++i) if (!expanded[i]) return -EIO;
 				StrCopy(expanded + size, end);
 				if (*expanded == '/') {
@@ -1794,7 +1798,7 @@ stdsint Filesys::Readlink(const char* path, void* buffer, stduint capacity,
 	auto* fs = GetInodeFilesystem(inode.get());
 	if (!fs) return -EIO;
 	const stduint count = minof(capacity, inode->i_size);
-	const auto read = fs->readfl(inode->internal_handler, Slice{0, count}, static_cast<byte*>(buffer));
+	const auto read = fs->readfl(inode->internal_handler, Slice64 {0, count}, static_cast<byte*>(buffer));
 	if (read) UpdateInodeTimesUnlocked(inode.get(), FILESYS_METADATA_ACCESSED);
 	return read == count ? stdsint(count) : -EIO;
 }
@@ -2258,8 +2262,8 @@ struct EnumContext {
 	ProcessBlock* pb;
 	void* buffer_addr;        // User-space address of dirent_t array, or kernel address for RING_M
 	stduint max_count;        // Maximum number of entries to read
-	stduint skip_count;       // Entries to skip (file->f_pos)
-	stduint current_idx;      // Current item being enumerated in VFS call
+	uint64 skip_count;       // Entries to skip (file->f_pos)
+	uint64 current_idx;      // Current item being enumerated in VFS call
 	stduint filled_count;     // Number of entries successfully copied to user space or a kernel buffer
 	bool copy_failed;
 	bool kernel_buffer;
@@ -2613,13 +2617,14 @@ int Filesys::Read(vfs_file* file, void* buf, stduint count) {
 	if (!fs) return -1;
 	if (fs == &global_devfs) {
 		if (auto* node = DevFs::GetDeviceNode(file->f_inode->internal_handler)) {
-			const stdsint bytes = Devsman::Read(node, buf, count, file->f_pos);
+			if (uint64(stduint(file->f_pos)) != file->f_pos) return -EOVERFLOW;
+			const stdsint bytes = Devsman::Read(node, buf, count, stduint(file->f_pos));
 			if (bytes > 0) file->f_pos += stduint(bytes);
 			return bytes;
 		}
 	}
 	
-	stduint bytes = fs->readfl(file->f_inode->internal_handler, Slice{ file->f_pos, count }, (byte*)buf);
+	stduint bytes = fs->readfl(file->f_inode->internal_handler, Slice64 { file->f_pos, count }, (byte*)buf);
 	const auto read_error = fs->error;
 	if (!bytes && read_error != FilesysError::Success) return -Filesys::GetErrorNumber(read_error);
 	file->f_pos += bytes;
@@ -2650,7 +2655,8 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	if (regular && fs->getFaultState() != FilesysFaultState::Healthy) return -EIO;
 	if (fs == &global_devfs) {
 		if (auto* node = DevFs::GetDeviceNode(file->f_inode->internal_handler)) {
-			const stdsint bytes = Devsman::Send(node, buf, count, file->f_pos);
+			if (uint64(stduint(file->f_pos)) != file->f_pos) return -EOVERFLOW;
+			const stdsint bytes = Devsman::Send(node, buf, count, stduint(file->f_pos));
 			if (bytes > 0) file->f_pos += stduint(bytes);
 			return bytes;
 		}
@@ -2662,8 +2668,9 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	}
 
 	if (regular && (file->f_mode & O_APPEND)) file->f_pos = file->f_inode->i_size;
-	const stduint write_position = file->f_pos;
-	const stduint old_size = file->f_inode->i_size;
+	if (regular && (file->f_pos > uint64(INT64_MAX) || uint64(count) > uint64(INT64_MAX) - file->f_pos)) return -EFBIG;
+	const uint64 write_position = file->f_pos;
+	const uint64 old_size = file->f_inode->i_size;
 	const bool fill_gap = regular && count && write_position > old_size;
 	#if CONFIG_ENABLE_MMU
 	if (fill_gap && !PrepareSharedFileTruncate(file->f_inode.get())) return -1;
@@ -2672,43 +2679,24 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	#endif
 	if (fill_gap) {
 		// Do not expose stale backend sectors when a regular-file write skips EOF.
-		static const byte zeroes[256] = {};
-		stduint filled_end = old_size;
-		while (filled_end < write_position) {
-			const stduint chunk = minof(stduint(sizeof(zeroes)),
-				write_position - filled_end);
-			const stduint filled = fs->writfl(file->f_inode->internal_handler,
-				Slice { filled_end, chunk }, zeroes);
-			if (filled > chunk) return -1;
-			filled_end += filled;
-			if (filled) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
-			if (filled != chunk) {
-				if (filled_end != old_size) {
-					#if CONFIG_ENABLE_MMU
-					CompleteSharedFileTruncate(file->f_inode.get(), old_size,
-						filled_end);
-					#endif
-					file->f_inode->i_size = filled_end;
-					AdvanceContentVersion(file->f_inode.get());
-				}
-				return -1;
-			}
-		}
+		if (!fs->truncate(file->f_inode->internal_handler, write_position))
+			return -(fs->error == FilesysError::Overflow ? EFBIG : fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error));
 		#if CONFIG_ENABLE_MMU
-		CompleteSharedFileTruncate(file->f_inode.get(), old_size,
-			write_position);
+		CompleteSharedFileTruncate(file->f_inode.get(), old_size, write_position);
 		#endif
 		file->f_inode->i_size = write_position;
+		UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
+		AdvanceContentVersion(file->f_inode.get());
 	}
-	stduint bytes = fs->writfl(file->f_inode->internal_handler, Slice{ file->f_pos, count }, (const byte*)buf);
+	stduint bytes = fs->writfl(file->f_inode->internal_handler, Slice64 { file->f_pos, count }, (const byte*)buf);
 	const auto write_error = fs->error;
-	if (!bytes && write_error != FilesysError::Success) return -Filesys::GetErrorNumber(write_error);
+	if (!bytes && write_error != FilesysError::Success) return -(regular && write_error == FilesysError::Overflow ? EFBIG : Filesys::GetErrorNumber(write_error));
 	if (bytes) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	if (!bytes && fs->getFaultState() != FilesysFaultState::Healthy) {
 		if (fill_gap) AdvanceContentVersion(file->f_inode.get());
 		return -EIO;
 	}
-	if (bytes > count || bytes > ~_IMM0 - write_position) {
+	if (bytes > count || uint64(bytes) > UINT64_MAX - write_position) {
 		if (fill_gap) AdvanceContentVersion(file->f_inode.get());
 		return -1;
 	}
@@ -2731,7 +2719,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	return bytes;
 }
 
-int Filesys::Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials) {
+int Filesys::Truncate(vfs_file* file, uint64 size, const ProcessCredentials* credentials) {
 	if (!file || !file->f_inode) return -EBADF;
 	OptionalWriteRequestLock request_guard(true);
 	OptionalSharedFileCopyLock copy_guard(true);
@@ -2742,7 +2730,7 @@ int Filesys::Truncate(vfs_file* file, stduint size, const ProcessCredentials* cr
 }
 
 // POSIX truncate: https://pubs.opengroup.org/onlinepubs/9799919799/functions/truncate.html.
-int Filesys::TruncatePath(const char* path, stduint size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity) {
+int Filesys::TruncatePath(const char* path, uint64 size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity) {
 	OptionalWriteRequestLock request_guard(true);
 	OptionalSharedFileCopyLock copy_guard(true);
 	MutexLocal guard(&vfs_lock);
@@ -3280,11 +3268,11 @@ namespace {
 			handle->marker_inverse == DevFsDeviceHandleMarkerInverse ? handle->node : nullptr;
 	}
 
-	stduint devfs_device_size(DeviceNode* node) {
+	uint64 devfs_device_size(DeviceNode* node) {
 		uint64 byte_size = 0;
 		if (!node || Devsman::Ctrl(node,
 			(stduint)DeviceCtrlCommand::GetByteSize, &byte_size) != 0) return 0;
-		return byte_size > uint64(stduint(-1)) ? stduint(-1) : stduint(byte_size);
+		return byte_size;
 	}
 
 	bool devfs_enumerate_aliases(DeviceNode* node, _tocall_ft callback, FilesysEnumState* state) {
@@ -3362,7 +3350,7 @@ void* DevFs::search(rostr fullpath, FilesysSearchArgs* args) {
 			auto* handle = devfs_set_device_handle(args ? args->handle_buffer : nullptr, node);
 			if (!handle) return nullptr;
 			const bool is_block = DeviceNodeType(node->fields.node_type) == DeviceNodeType::StorageDevice;
-			const stduint size = is_block ? devfs_device_size(node) : 0;
+			const uint64 size = is_block ? devfs_device_size(node) : 0;
 			if (args && args->on_segment &&
 				!args->on_segment(handle, fullpath + 1, is_block ? 3 : 4, size, args->user_data))
 				return handle;
@@ -3389,7 +3377,7 @@ bool DevFs::proper(void* handler, stduint cmd, const void* moreinfo) {
 		return true;
 	}
 	if (cmd == (stduint)FilesysCmd::FS_CMD_GET_SIZE) {
-		if (auto* p_size = (stduint*)moreinfo) {
+		if (auto* p_size = (uint64*)moreinfo) {
 			*p_size = devfs_device_size(devfs_device_node(handler));
 		}
 		return true;
@@ -3424,9 +3412,11 @@ bool DevFs::enumer(void* dir_handler, _tocall_ft _fn, FilesysEnumState* state) {
 	return false;
 }
 
-stduint DevFs::readfl(void* fil_handler, Slice file_slice, byte* dst) {
+stduint DevFs::readfl(void* fil_handler, Slice64 file_slice, byte* dst) {
+	error = FilesysError::Success;
 	if (auto* node = devfs_device_node(fil_handler)) {
-		const stdsint bytes = Devsman::Read(node, dst, file_slice.length, file_slice.address);
+		if (uint64(stduint(file_slice.address)) != file_slice.address) { error = FilesysError::Overflow; return 0; }
+		const stdsint bytes = Devsman::Read(node, dst, file_slice.length, stduint(file_slice.address));
 		return bytes > 0 ? stduint(bytes) : 0;
 	}
 	stduint tty_id = (stduint)fil_handler;
@@ -3477,9 +3467,11 @@ stduint DevFs::readfl(void* fil_handler, Slice file_slice, byte* dst) {
 	return bytes_read;
 }
 
-stduint DevFs::writfl(void* fil_handler, Slice file_slice, const byte* src) {
+stduint DevFs::writfl(void* fil_handler, Slice64 file_slice, const byte* src) {
+	error = FilesysError::Success;
 	if (auto* node = devfs_device_node(fil_handler)) {
-		const stdsint bytes = Devsman::Send(node, src, file_slice.length, file_slice.address);
+		if (uint64(stduint(file_slice.address)) != file_slice.address) { error = FilesysError::Overflow; return 0; }
+		const stdsint bytes = Devsman::Send(node, src, stduint(file_slice.length), stduint(file_slice.address));
 		return bytes > 0 ? stduint(bytes) : 0;
 	}
 	stduint tty_id = (stduint)fil_handler;

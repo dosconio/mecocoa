@@ -517,7 +517,7 @@ namespace {
 			return false;
 		}
 
-		uint32 file_size = 0;
+		uint64 file_size = 0;
 		{
 			auto files = pb->fileman.Lock();
 			if (fd < 0 || fd >= (stdsint)files->pfiles.Count() ||
@@ -526,21 +526,21 @@ namespace {
 				pb->Close(fd);
 				return false;
 			}
-			file_size = uint32(files->pfiles[fd]->vfile->f_inode->i_size);
+			file_size = files->pfiles[fd]->vfile->f_inode->i_size;
 		}
-		if (!file_size) {
+		if (!file_size || file_size > UINT32_MAX) {
 			pb->Close(fd);
 			return false;
 		}
 
-		byte* buffer = new byte[file_size];
+		byte* buffer = new byte[stduint(file_size)];
 		if (!buffer) {
 			pb->Close(fd);
 			return false;
 		}
 
 		const stduint read_bytes = pb->Rdwt(false, fd, uni::Slice{
-			(stduint)buffer, file_size });
+			(stduint)buffer, stduint(file_size) });
 		pb->Close(fd);
 		if (read_bytes != file_size) {
 			delete[] buffer;
@@ -550,7 +550,7 @@ namespace {
 		}
 
 		out_data = buffer;
-		out_size = file_size;
+		out_size = uint32(file_size);
 		return true;
 	}
 }

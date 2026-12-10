@@ -5,6 +5,7 @@
 #include "../include/mecocoa.hpp"
 #include "../include/sysinfo.hpp"
 #include "../include/filesys.hpp"
+#include <cpp/integer>
 
 #if CONFIG_ENABLE_MMU
 namespace uni { void UnpinExecutableImage(ProcessBlock* process); }
@@ -214,8 +215,8 @@ namespace uni {
 					tail->args.mou_event.btn_middle == item.args.mou_event.btn_middle)
 				{
 					stdsint new_x, new_y;
-					if (!__builtin_add_overflow(tail->args.mou_event.movement.x, item.args.mou_event.movement.x, &new_x) &&
-						!__builtin_add_overflow(tail->args.mou_event.movement.y, item.args.mou_event.movement.y, &new_y)) {
+					if (!uni::IntegerAdd(tail->args.mou_event.movement.x, item.args.mou_event.movement.x, &new_x) &&
+						!uni::IntegerAdd(tail->args.mou_event.movement.y, item.args.mou_event.movement.y, &new_y)) {
 						tail->args.mou_event.movement = uni::Size2dif(new_x, new_y);
 						return true;
 					}

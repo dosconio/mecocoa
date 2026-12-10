@@ -483,7 +483,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 			}
 			else if (file->f_inode && (file->f_inode->i_mode & I_TYPE_MASK) == I_CHAR_SPECIAL) {
 				// Bypass global vfs_lock spinlock for character special devices to avoid deadlocks.
-				bytes_processed = file->f_inode->i_sb->fs->writfl(file->f_inode->internal_handler, Slice{ file->f_pos, (stduint)chunk }, (const byte*)buffer);
+				bytes_processed = file->f_inode->i_sb->fs->writfl(file->f_inode->internal_handler, Slice64{ file->f_pos, (stduint)chunk }, (const byte*)buffer);
 			}
 			else {
 				bytes_processed = Filesys::Write(file, buffer, chunk, regular, &io_credentials);
@@ -495,7 +495,7 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 			}
 			else if (file->f_inode && (file->f_inode->i_mode & I_TYPE_MASK) == I_CHAR_SPECIAL) {
 				// Bypass global vfs_lock spinlock for character special devices to avoid deadlocks.
-				bytes_processed = file->f_inode->i_sb->fs->readfl(file->f_inode->internal_handler, Slice{ file->f_pos, (stduint)chunk }, (byte*)buffer);
+				bytes_processed = file->f_inode->i_sb->fs->readfl(file->f_inode->internal_handler, Slice64{ file->f_pos, (stduint)chunk }, (byte*)buffer);
 			}
 			else {
 				bytes_processed = Filesys::Read(file, buffer, chunk);
@@ -553,51 +553,42 @@ bool ProcessBlock::Close(int fid)
 }
 
 //{} unchk unused
-stdsint ProcessBlock::Seek(int fd, stdsint off, int whence) {
+sint64 ProcessBlock::Seek(int fd, sint64 off, int whence) {
 	auto files = this->fileman.Lock();
-	ProcessBlock* const pb = this;
-
 	// Validate ProcessBlock and File Descriptor
-	if (!pb || fd < 0 || fd >= (stdsint)files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->vfile) {
-		return -1;
-	}
-
+	if (fd < 0 || stduint(fd) >= files->pfiles.Count() || !files->pfiles[fd] || !files->pfiles[fd]->vfile) return -EBADF;
 	vfs_file* file = files->pfiles[fd]->vfile;
-	if (!file->f_inode) return -1;
-
+	if (!file->f_inode) return -EBADF;
+	const stduint type = file->f_inode->i_mode & I_TYPE_MASK;
+	if (type == I_NAMED_PIPE || type == I_SOCK) return -ESPIPE;
 	MutexLocal position_guard(&file->position_lock);
-	stdsint pos = file->f_pos;
-	stdsint f_size = file->f_inode->i_size;
-
+	const uint64 size = file->f_inode->i_size;
+	uint64 base;
 	// SEEK_SET: 0, SEEK_CUR: 1, SEEK_END: 2
 	switch (whence) {
-	case 0: // SEEK_SET
-		pos = off;
-		break;
-	case 1: // SEEK_CUR
-		pos += off;
-		break;
-	case 2: // SEEK_END
-		pos = f_size + off;
-		break;
-	default:
-		return -1; // Invalid whence
+	case 0: base = 0; break;
+	case 1: base = file->f_pos; break;
+	case 2: base = size; break;
+	default: return -EINVAL; // Invalid whence
 	}
-
 	// POSIX allows seeking past the end of a file (creates a hole on next write),
 	// but seeking before the beginning of the file is strictly an error.
-	if (pos < 0) {
-		return -1;
+	uint64 position;
+	if (off < 0) {
+		const uint64 distance = uint64(-(off + 1)) + 1;
+		if (distance > base) return -EINVAL;
+		position = base - distance;
 	}
-
+	else {
+		if (base > uint64(INT64_MAX) || uint64(off) > uint64(INT64_MAX) - base) return -EOVERFLOW;
+		position = base + uint64(off);
+	}
+	if (position > uint64(INT64_MAX)) return -EOVERFLOW;
 	// Regular files may seek past EOF; the write path zero-fills the gap.
-	if ((file->f_inode->i_mode & I_TYPE_MASK) != I_REGULAR)
-		MIN(pos, f_size);
-
+	if (type != I_REGULAR) position = minof(position, size);
 	// All descriptor aliases observe this one open-file offset.
-	file->f_pos = pos;
-
-	return pos;
+	file->f_pos = position;
+	return sint64(position);
 }
 
 stdsint ProcessBlock::Dup2(int oldfd, int newfd) {
@@ -775,7 +766,6 @@ static stdsint HandleFileOperation(ProcessBlock& caller, SyscallExtendFile opera
 		caller.ring == RING_M, length) != length) return -EFAULT;
 	const bool resizing = operation == SyscallExtendFile::TruncatePath || operation == SyscallExtendFile::TruncateDescriptor;
 	if (resizing && request.resize.length < 0) return -EINVAL;
-	if (resizing && uint64(stduint(request.resize.length)) != uint64(request.resize.length)) return -EFBIG;
 	if (operation == SyscallExtendFile::RemoveAt && (request.remove.flags & ~AT_REMOVEDIR)) return -EINVAL;
 	auto path = uni::make_unique<char[]>(capacity);
 	if (!path) return -ENOMEM;
@@ -801,10 +791,10 @@ static stdsint HandleFileOperation(ProcessBlock& caller, SyscallExtendFile opera
 	uni::SharedPtr<uni::vfs_file> directory;
 	if (operation == SyscallExtendFile::TruncateDescriptor) {
 		const int retained = retain(argument, directory);
-		return retained < 0 ? retained : Filesys::Truncate(directory.get(), stduint(request.resize.length), &credentials);
+		return retained < 0 ? retained : Filesys::Truncate(directory.get(), uint64(request.resize.length), &credentials);
 	}
 	if (operation == SyscallExtendFile::TruncatePath)
-		return Filesys::TruncatePath(path.get(), stduint(request.resize.length), credentials, files->cwd, files->cwd_identity);
+		return Filesys::TruncatePath(path.get(), uint64(request.resize.length), credentials, files->cwd, files->cwd_identity);
 	if (path[0] != '/' && argument != AT_FDCWD) {
 		const int retained = retain(argument, directory);
 		if (retained < 0) return retained;
@@ -918,7 +908,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			#elif (_MCCA & 0xFF00) == 0x1000
 			ProcessBlock* p;
 			p = Taskman::CreateFile(("/md0/lpa.elf"), RING_U, Task_Kernel, nullptr, false);
-			*p->focus_tty.Lock() = vttys[0];
+			p->OpenStandards(vttys[0]);
 			Taskman::Append(p);
 			Taskman::AppendThread(p->main_thread);
 

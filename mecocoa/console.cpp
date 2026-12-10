@@ -216,10 +216,10 @@ static stdsint ConsoleMsg_RDWR(const FMT_ConsoleMsg_RDWR* data, bool wr_type) {
 		if (wr_type) {
 			if (MccaMemCopyP(rw_buffer, nullptr, true,
 				(void*)curr_addr, pb, false, chunk) != chunk) break;
-			bytes_processed = (stdsint)global_devfs.writfl(tty_node, Slice{ 0, chunk }, rw_buffer);
+			bytes_processed = (stdsint)global_devfs.writfl(tty_node, Slice64{ 0, chunk }, rw_buffer);
 		}
 		else {
-			bytes_processed = (stdsint)global_devfs.readfl(tty_node, Slice{ 0, chunk }, rw_buffer);
+			bytes_processed = (stdsint)global_devfs.readfl(tty_node, Slice64{ 0, chunk }, rw_buffer);
 			if (bytes_processed > 0) {
 				if (MccaMemCopyP((void*)curr_addr, pb, false,
 					rw_buffer, nullptr, true, bytes_processed) !=

@@ -351,9 +351,9 @@ namespace {
 					inode->mount_state->filesystem :
 					(inode->i_sb ? inode->i_sb->fs : nullptr);
 				const stduint length = minof(_IMM(PAGE_SIZE),
-					inode->i_size - stduint(key.file_offset));
+					inode->i_size - key.file_offset);
 				filled = fs && fs->readfl(inode->internal_handler,
-					Slice { stduint(key.file_offset), length },
+					Slice64 { key.file_offset, length },
 					(byte*)physical) == length;
 				result->error = fs ? fs->error : uni::FilesysError::IoError;
 				if (result->error != uni::FilesysError::Success) filled = false;
@@ -565,26 +565,26 @@ namespace {
 			return count;
 		}
 
-		bool SnapshotInode(uint64 identity, uni::Vector<stduint>& offsets) {
+		bool SnapshotInode(uint64 identity, uni::Vector<uint64>& offsets) {
 			MutexLocal guard(&lock);
 			for (stduint bucket = 0; bucket < BucketCount; bucket++)
 				for (auto* record = buckets[bucket]; record; record = record->next)
 					if (record->page->key.identity == identity &&
 						record->page->state == FileCacheEntryState::Ready &&
-						!offsets.Append(stduint(record->page->key.file_offset)))
+						!offsets.Append(record->page->key.file_offset))
 						return false;
 			return true;
 		}
 
-		void CompleteTruncate(uint64 identity, stduint old_size,
-			stduint new_size) {
+		void CompleteTruncate(uint64 identity, uint64 old_size,
+			uint64 new_size) {
 			MutexLocal guard(&lock);
 			for (stduint bucket = 0; bucket < BucketCount; bucket++) {
 				for (auto* record = buckets[bucket]; record; record = record->next) {
 					SharedFilePage* page = record->page.get();
 					if (page->key.identity != identity ||
 						page->state != FileCacheEntryState::Ready) continue;
-					const stduint offset = stduint(page->key.file_offset);
+					const uint64 offset = page->key.file_offset;
 					MutexLocal page_guard(&page->lock);
 					if (new_size < old_size && offset < new_size &&
 						new_size - offset < PAGE_SIZE)
@@ -680,9 +680,9 @@ namespace {
 					inode->mount_state->filesystem :
 					(inode->i_sb ? inode->i_sb->fs : nullptr);
 				const stduint length = key.file_offset < inode->i_size ?
-					minof(_IMM(PAGE_SIZE), inode->i_size - stduint(key.file_offset)) : 0;
+					minof(_IMM(PAGE_SIZE), inode->i_size - key.file_offset) : 0;
 				filled = !length || (fs && fs->readfl(inode->internal_handler,
-					Slice { stduint(key.file_offset), length },
+					Slice64 { key.file_offset, length },
 					(byte*)physical) == length);
 				page->error = !length ? uni::FilesysError::Success : fs ? fs->error : uni::FilesysError::IoError;
 				if (page->error != uni::FilesysError::Success) filled = false;
@@ -775,7 +775,7 @@ namespace {
 
 namespace uni {
 	bool PrepareSharedFileTruncate(vfs_inode* inode);
-	bool UnregisterSharedFileAlias(uint64 identity, stduint file_offset, ProcessBlock* process, stduint address);
+	bool UnregisterSharedFileAlias(uint64 identity, uint64 file_offset, ProcessBlock* process, stduint address);
 
 	bool PrepareFileMapping(vfs_inode* inode, const VFSFileMapping& mapping,
 		UniquePtr<Vector<VFSFileMapping>>& prepared) {
@@ -895,7 +895,7 @@ namespace uni {
 		if (detached) RestoreFileTruncate(*this);
 	}
 
-	int PrepareFileTruncate(vfs_inode* inode, stduint size, VFSFileTruncatePlan& plan) {
+	int PrepareFileTruncate(vfs_inode* inode, uint64 size, VFSFileTruncatePlan& plan) {
 		if (size >= inode->i_size) return PrepareSharedFileTruncate(inode) ? 0 : -EIO;
 		if (!inode->file_mappings) return PrepareSharedFileTruncate(inode) ? 0 : -EIO;
 		stduint capacity = 0;
@@ -904,7 +904,7 @@ namespace uni {
 			const auto& mapping = mappings[i];
 			SpinlockLocal guard(&mapping.process->vma_lock);
 			for (stduint address = mapping.begin; address < mapping.end; address += PAGE_SIZE) {
-				const stduint offset = mapping.file_offset + address - mapping.begin;
+				const uint64 offset = mapping.file_offset + address - mapping.begin;
 				if (offset < size || _IMM(mapping.process->paging[address]) == ~_IMM0) continue;
 				++capacity;
 			}
@@ -919,7 +919,7 @@ namespace uni {
 			const auto& mapping = mappings[i];
 			SpinlockLocal guard(&mapping.process->vma_lock);
 			for (stduint address = mapping.begin; address < mapping.end; address += PAGE_SIZE) {
-				const stduint offset = mapping.file_offset + address - mapping.begin;
+				const uint64 offset = mapping.file_offset + address - mapping.begin;
 				if (offset < size || _IMM(mapping.process->paging[address]) == ~_IMM0) continue;
 				pageint index = address;
 				auto* leaf = mapping.process->paging.getEntry(index);
@@ -1031,7 +1031,7 @@ namespace uni {
 			bool clean = !already_pinned && (mapped_file ||
 				file->f_inode->content_version == expected_version) &&
 				PrepareSharedFileTruncate(file->f_inode.get());
-			uni::Vector<stduint> offsets;
+			uni::Vector<uint64> offsets;
 			if (clean && !shared_file_pages.SnapshotInode(
 				file->f_inode->identity, offsets)) clean = false;
 			// Dirty shared pages would make the backend ELF image inconsistent.
@@ -1160,7 +1160,7 @@ namespace uni {
 
 	// Caller holds vfs_lock. A loading page will observe the completed I/O
 	// before publication because its filler also publishes under vfs_lock.
-	bool ReadSharedFilePageIfPresent(vfs_inode* inode, stduint file_offset,
+	bool ReadSharedFilePageIfPresent(vfs_inode* inode, uint64 file_offset,
 		stduint page_offset, void* destination, stduint length) {
 		auto page = FindReadySharedFilePageWithoutWait(
 			{ inode->identity, uint64(file_offset) });
@@ -1172,13 +1172,13 @@ namespace uni {
 	}
 
 	// Caller holds shared_file_copy_lock, then vfs_lock.
-	bool PrepareSharedFileWrite(vfs_inode* inode, stduint position,
+	bool PrepareSharedFileWrite(vfs_inode* inode, uint64 position,
 		stduint length) {
 		if (!length) return true;
-		if (length > ~_IMM0 - position) return false;
-		const stduint end = position + length;
+		if (uint64(length) > UINT64_MAX - position) return false;
+		const uint64 end = position + length;
 		bool shared_page_found = false;
-		for (stduint offset = position & ~_IMM(PAGE_SIZE - 1);
+		for (uint64 offset = position & ~uint64(PAGE_SIZE - 1);
 			offset < end;) {
 			auto page = FindReadySharedFilePageWithoutWait(
 				{ inode->identity, uint64(offset) });
@@ -1196,10 +1196,10 @@ namespace uni {
 
 	// Caller holds shared_file_copy_lock, then vfs_lock. Only bytes actually
 	// accepted by the backend are copied into already-published shared pages.
-	void UpdateSharedFilePages(vfs_inode* inode, stduint position,
+	void UpdateSharedFilePages(vfs_inode* inode, uint64 position,
 		const byte* data, stduint length) {
 		while (length) {
-			const stduint offset = position & ~_IMM(PAGE_SIZE - 1);
+			const uint64 offset = position & ~uint64(PAGE_SIZE - 1);
 			const stduint within = position - offset;
 			const stduint chunk = minof(length, _IMM(PAGE_SIZE) - within);
 			auto page = FindReadySharedFilePageWithoutWait(
@@ -1217,7 +1217,7 @@ namespace uni {
 	// Caller holds shared_file_copy_lock, then vfs_lock. Protection is done
 	// before the backend changes size; failure leaves the inode unchanged.
 	bool PrepareSharedFileTruncate(vfs_inode* inode) {
-		uni::Vector<stduint> offsets;
+		uni::Vector<uint64> offsets;
 		if (!shared_file_pages.SnapshotInode(inode->identity, offsets)) return false;
 		bool shared_page_found = false;
 		for (stduint i = 0; i < offsets.Count(); i++) {
@@ -1245,8 +1245,8 @@ namespace uni {
 	}
 
 	// Caller holds shared_file_copy_lock, then vfs_lock.
-	void CompleteSharedFileTruncate(vfs_inode* inode, stduint old_size,
-		stduint new_size) {
+	void CompleteSharedFileTruncate(vfs_inode* inode, uint64 old_size,
+		uint64 new_size) {
 		shared_file_pages.CompleteTruncate(inode->identity, old_size, new_size);
 	}
 
@@ -1261,7 +1261,7 @@ namespace uni {
 
 	// The caller owns one mapping reference after success. The shared table owns
 	// an independent cache reference until the inode is forgotten.
-	bool AcquireSharedFileMappingPage(vfs_inode* inode, stduint file_offset,
+	bool AcquireSharedFileMappingPage(vfs_inode* inode, uint64 file_offset,
 		stduint& physical_address) {
 		physical_address = 0;
 		if (!inode || (file_offset & (PAGE_SIZE - 1))) return false;
@@ -1281,7 +1281,7 @@ namespace uni {
 	// A first write faults so ResolveSharedFileWrite can pin and dirty the page.
 	void* MapSharedFileVmaPage(ProcessBlock* process, stduint address,
 		VirtualMemoryAccess access, stduint expected_flags, stduint expected_prot,
-		stduint file_offset, vfs_inode* inode, VmaFaultCause* cause) {
+		uint64 file_offset, vfs_inode* inode, VmaFaultCause* cause) {
 		for (;;) {
 			uint64 version;
 			{
@@ -1356,7 +1356,7 @@ namespace uni {
 
 	// The caller holds process->mutex_mapping, or the child is unpublished.
 	// The PTE has already been installed read-only.
-	bool RegisterSharedFileAlias(vfs_inode* inode, stduint file_offset,
+	bool RegisterSharedFileAlias(vfs_inode* inode, uint64 file_offset,
 		ProcessBlock* process, stduint address, stduint physical_address) {
 		if (!inode || !process || (address & (PAGE_SIZE - 1))) return false;
 		auto page = FindReadySharedFilePage({ inode->identity, uint64(file_offset) });
@@ -1388,7 +1388,7 @@ namespace uni {
 	}
 
 	// The caller holds process->mutex_mapping and unregisters before unmapping.
-	bool UnregisterSharedFileAlias(uint64 identity, stduint file_offset,
+	bool UnregisterSharedFileAlias(uint64 identity, uint64 file_offset,
 		ProcessBlock* process, stduint address) {
 		auto page = FindReadySharedFilePage({ identity, uint64(file_offset) });
 		if (!page) return false;
@@ -1470,7 +1470,7 @@ namespace uni {
 	// Caller holds the copy mutex; take vfs_lock, then the page lock. Protect aliases and
 	// drain the previous physical-copy epoch before reading page bytes.
 	// A failed write preserves the dirty bit and inode pin for a later retry.
-	bool FlushSharedFilePageWithCopyLock(uint64 identity, stduint file_offset) {
+	bool FlushSharedFilePageWithCopyLock(uint64 identity, uint64 file_offset) {
 		auto page = FindReadySharedFilePage({ identity, uint64(file_offset) });
 		if (!page) return true;
 		MutexLocal file_guard(&vfs_lock);
@@ -1491,7 +1491,7 @@ namespace uni {
 			if (!fs || fs->getFaultState() != FilesysFaultState::Healthy) return false;
 			if (page->unprivileged_write && Filesys::ClearSetIdForWrite(inode.get()) < 0) return false;
 			const stduint written = fs->writfl(inode->internal_handler,
-				Slice { file_offset, length },
+				Slice64 { file_offset, length },
 				(const byte*)page->physical_address);
 			page->error = fs->error;
 			if (written) {
@@ -1510,14 +1510,14 @@ namespace uni {
 		return true;
 	}
 
-	bool FlushSharedFilePage(uint64 identity, stduint file_offset) {
+	bool FlushSharedFilePage(uint64 identity, uint64 file_offset) {
 		MutexLocal copy_guard(&shared_file_copy_lock);
 		return FlushSharedFilePageWithCopyLock(identity, file_offset);
 	}
 
 	// A successful call transfers one managed mapping reference to the caller.
 	// A zero physical address denotes a page wholly beyond the current EOF.
-	bool AcquireCachedFileMappingPage(vfs_inode* inode, stduint file_offset,
+	bool AcquireCachedFileMappingPage(vfs_inode* inode, uint64 file_offset,
 		uint64& version, stduint& physical_address) {
 		version = 0;
 		physical_address = 0;
@@ -1571,11 +1571,11 @@ namespace uni {
 				UpdateInodeTimesUnlocked(inode, FILESYS_METADATA_ACCESSED);
 			}
 		} completion { file->f_inode.get(), total };
-		stduint expected_position = 0;
+		uint64 expected_position = 0;
 		uint64 read_version = 0;
 		while (total < count) {
 			FileCacheKey key = {};
-			stduint position = 0;
+			uint64 position = 0;
 			stduint page_offset = 0;
 			stduint length = 0;
 			{
@@ -1591,7 +1591,7 @@ namespace uni {
 					uint64(file->f_pos - page_offset) };
 				length = minof(count - total, minof(
 					_IMM(PAGE_SIZE) - page_offset, inode->i_size - file->f_pos));
-				if (ReadSharedFilePageIfPresent(inode, stduint(key.file_offset),
+				if (ReadSharedFilePageIfPresent(inode, key.file_offset,
 					page_offset, destination + total, length)) {
 					file->f_pos += length;
 					total += length;
@@ -1612,7 +1612,7 @@ namespace uni {
 					inode->content_version != key.content_version ||
 					file->f_pos != position) continue;
 				length = minof(length, inode->i_size - file->f_pos);
-				if (!ReadSharedFilePageIfPresent(inode, stduint(key.file_offset),
+				if (!ReadSharedFilePageIfPresent(inode, key.file_offset,
 					page_offset, destination + total, length))
 					MemCopyN(destination + total,
 						(const byte*)entry->physical_address + page_offset, length);

@@ -74,13 +74,13 @@ void body() {
 	ploginfo("[IA32E] %s", support_ia32e ? "Supported" : "No");
 	if (support_ia32e && pfs_fat0.search("mx64.elf", &args)) {
 		printlog(_LOG_INFO, "Found : long64 %[x]", filhan.size);
-		auto len = pfs_fat0.readfl(&filhan, Slice{ 0,filhan.size }, kernel_addr);
+		auto len = pfs_fat0.readfl(&filhan, Slice64{ 0,filhan.size }, kernel_addr);
 		printlog(_LOG_INFO, "Loaded: long64 %[x]", len);
 	}
 	else if (pfs_fat0.search("mx86.elf", &args)) {
 		printlog(_LOG_INFO, "Found : flap32");
 		support_ia32e = false;
-		pfs_fat0.readfl(&filhan, Slice{ 0,filhan.size }, kernel_addr);
+		pfs_fat0.readfl(&filhan, Slice64{ 0,filhan.size }, kernel_addr);
 	}
 	else {
 		printlog(_LOG_ERROR, "Kernel not found");
@@ -90,7 +90,7 @@ void body() {
 	if (support_ia32e) {
 		ploginfo("Loading ladder...");
 		if (pfs_fat0.search("ladder", &args)) {
-			pfs_fat0.readfl(&filhan, Slice{ 0,filhan.size }, 0x8000_addr);
+			pfs_fat0.readfl(&filhan, Slice64{ 0,filhan.size }, 0x8000_addr);
 		}
 		else plogerro("No ladder for x64l");
 	}
@@ -126,13 +126,13 @@ PartitionSlice Harddisk_PATA::getSlice(stduint dev) {
 }
 
 // to be thin, redefine to avoid including unisym's version:
-stduint FilesysFAT::writfl(void* fil_handler, Slice file_slice, const byte* sors) { return nil; }
+stduint FilesysFAT::writfl(void* fil_handler, Slice64 file_slice, const byte* sors) { return nil; }
 bool FilesysFAT::remove(rostr pathname) { return false; }
 FilesysDirectoryRemoveResult FilesysFAT::rmdir(rostr pathname, void* handler) { return FilesysDirectoryRemoveResult::Unsupported; }
 // The loader has no mutation backend or directory inspection workspace.
 FilesysDirectoryState FilesysFAT::CheckDirectoryContents(void* handler, byte* sector, FAT_TableScratch* fat_cache) { return FilesysDirectoryState::Unsupported; }
 bool FilesysFAT::create(rostr fullpath, stduint flags, FilesysCreateParameter& parameter) { return false; }
-bool FilesysFAT::truncate(void* fil_handler, stduint size) { return false; }
+bool FilesysFAT::truncate(void* fil_handler, uint64 size) { return false; }
 bool FilesysFAT::rename(rostr src_path, rostr dst_path, FilesysRenameParameter& parameter) { return false; }
 
 void* operator new[](size_t size) { return 0; }

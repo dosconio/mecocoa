@@ -5,12 +5,13 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include "c/ustring.h"
+#include <c/ISO_IEC_STD/errno.h>
 
 struct __mcca_FILE {
 	int fd;
 	unsigned flags;
-	size_t pos;
-	size_t size;
+	uint64 pos;
+	uint64 size;
 	char* buffer;
 };
 
@@ -43,30 +44,31 @@ static bool mcca_mode_has_char(const char* mode, char target)
 	return false;
 }
 
-static int mcca_calc_seek_pos(FILE* stream, long offset, int whence, size_t* out_pos)
+static int mcca_calc_seek_pos(FILE* stream, long offset, int whence, uint64* out_pos)
 {
 	if (!stream || !out_pos) return -1;
 
-	long base = 0;
+	sint64 base = 0;
 	switch (whence) {
 	case SEEK_SET:
 		base = 0;
 		break;
 	case SEEK_CUR:
-		base = (long)stream->pos;
+		base = sint64(stream->pos);
 		break;
 	case SEEK_END:
-		base = (long)stream->size;
+		base = sint64(stream->size);
 		break;
 	default:
 		return -1;
 	}
 
-	long next = base + offset;
+	if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && uint64(base) < uint64(-(sint64(offset) + 1)) + 1)) return -1;
+	sint64 next = base + offset;
 	if (next < 0) return -1;
-	if ((size_t)next > stream->size) return -1;
+	if (uint64(next) > stream->size) return -1;
 
-	*out_pos = (size_t)next;
+	*out_pos = uint64(next);
 	return 0;
 }
 
@@ -231,7 +233,7 @@ extern "C" int fseek(FILE* stream, long offset, int whence)
 	if (!stream) return -1;
 
 	if (stream->flags & MCCA_FILE_MEMORY) {
-		size_t next_pos = 0;
+		uint64 next_pos = 0;
 		if (mcca_calc_seek_pos(stream, offset, whence, &next_pos) < 0) {
 			return -1;
 		}
@@ -241,13 +243,14 @@ extern "C" int fseek(FILE* stream, long offset, int whence)
 
 	off_t res = lseek(stream->fd, (off_t)offset, whence);
 	if (res < 0) return -1;
-	stream->pos = (size_t)res;
+	stream->pos = uint64(res);
 	return 0;
 }
 
 extern "C" long ftell(FILE* stream)
 {
 	if (!stream) return -1;
+	if (stream->pos > uint64(LONG_MAX)) { errno = EOVERFLOW; return -1; }
 	return (long)stream->pos;
 }
 
@@ -261,7 +264,16 @@ extern "C" int fgetpos(FILE* stream, fpos_t* pos)
 extern "C" int fsetpos(FILE* stream, const fpos_t* pos)
 {
 	if (!stream || !pos) return -1;
-	return fseek(stream, (long)*pos, SEEK_SET);
+	if (*pos < 0) { errno = EINVAL; return -1; }
+	if (stream->flags & MCCA_FILE_MEMORY) {
+		if (uint64(*pos) > stream->size) { errno = EINVAL; return -1; }
+		stream->pos = uint64(*pos);
+		return 0;
+	}
+	const off_t result = lseek(stream->fd, *pos, SEEK_SET);
+	if (result < 0) return -1;
+	stream->pos = uint64(result);
+	return 0;
 }
 
 extern "C" void rewind(FILE* stream)

@@ -8,7 +8,7 @@
 #include "../include/filesys.hpp"
 #if CONFIG_ENABLE_MMU
 namespace uni {
-	bool RegisterSharedFileAlias(vfs_inode* inode, stduint file_offset,
+	bool RegisterSharedFileAlias(vfs_inode* inode, uint64 file_offset,
 		ProcessBlock* process, stduint address, stduint physical_address);
 	bool CloneExecutableImagePin(ProcessBlock* parent, ProcessBlock* child);
 	void UnpinExecutableImage(ProcessBlock* process);

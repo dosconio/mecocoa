@@ -8,13 +8,13 @@
 class FileBlockDevice : public StorageTrait {
 private:
 	FILE*   m_fp;
-	stduint m_size;
-	stduint m_cur_offset;
+	uint64 m_size;
+	uint64 m_cur_offset;
 	stduint m_cache_block;
 	byte*   m_cache_buf;
 
 public:
-	FileBlockDevice(FILE* fp, stduint size, stduint blockSize = 4096)
+	FileBlockDevice(FILE* fp, uint64 size, stduint blockSize = 4096)
 		: m_fp(fp), m_size(size), m_cur_offset(0),
 		  m_cache_block((stduint)~0), m_cache_buf(nullptr) {
 		Block_Size = blockSize ? blockSize : 4096;
@@ -31,16 +31,24 @@ public:
 	}
 
 	virtual bool Read(stduint BlockIden, void* Dest, stduint Times = 1) override {
-		if (BlockIden + Times > getUnits()) return false;
-		stduint target_offset = BlockIden * Block_Size;
+		if (!Times || !Block_Size || Times > stduint(-1) / Block_Size) return false;
+		const stduint units = getUnits();
+		if (BlockIden >= units || Times > units - BlockIden) return false;
+		uint64 target_offset = uint64(BlockIden) * Block_Size;
 		if (target_offset != m_cur_offset) {
-			if (fseek(m_fp, (long)target_offset, SEEK_SET) != 0) return false;
+			#if defined(_ACCM) || defined(_MCCA)
+			if (target_offset > uint64(INT64_MAX)) return false;
+			const fpos_t position = fpos_t(target_offset);
+			if (fsetpos(m_fp, &position)) return false;
+#else
+			if (target_offset > uint64(LONG_MAX) || fseek(m_fp, (long)target_offset, SEEK_SET) != 0) return false;
+#endif
 			m_cur_offset = target_offset;
 		}
 		stduint total_bytes = Times * Block_Size;
 		size_t rd = fread(Dest, 1, total_bytes, m_fp);
 		m_cur_offset += rd;
-		return rd == total_bytes || (rd > 0 && BlockIden + Times == getUnits());
+		return rd == total_bytes || (rd > 0 && uint64(BlockIden) + Times == getUnits());
 	}
 
 	virtual bool Write(stduint BlockIden, const void* Sors, stduint Times = 1) override {
@@ -48,7 +56,8 @@ public:
 	}
 
 	virtual stduint getUnits() override {
-		return (m_size + Block_Size - 1) / Block_Size;
+		const uint64 units = m_size / Block_Size + !!(m_size % Block_Size);
+		return stduint(minof(units, uint64(stduint(-1))));
 	}
 
 	virtual int operator[](uint64 bytid) override {

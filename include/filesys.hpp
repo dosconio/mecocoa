@@ -40,7 +40,7 @@ struct VFSFileMapping {
 	ProcessBlock* process = nullptr;
 	stduint begin = 0;
 	stduint end = 0;
-	stduint file_offset = 0;
+	uint64 file_offset = 0;
 };
 #endif
 struct vfs_super_block;
@@ -129,7 +129,7 @@ struct vfs_inode {
 	bool i_rdev_valid = false;
 	uint32 i_uid = 0;
 	uint32 i_gid = 0;
-	stduint i_size = 0;               // File size in bytes
+	uint64 i_size = 0;               // File size in bytes
 	uint32 i_nlink = 0;
 	bool i_nlink_valid = false;
 	#if CONFIG_ENABLE_MMU
@@ -161,7 +161,7 @@ struct VFSFileTruncatePage {
 	stduint address = 0;
 	stduint physical = 0;
 	stduint raw = 0;
-	stduint file_offset = 0;
+	uint64 file_offset = 0;
 	bool shared = false;
 };
 struct VFSFileTruncatePlan {
@@ -179,7 +179,7 @@ void CommitFileUnmap(VFSFileMappingPlan& plan);
 void TransferFileMappings(ProcessBlock* source, ProcessBlock* destination);
 void ForgetFileMappings(ProcessBlock* process, vfs_inode* inode);
 // Caller holds shared_file_copy_lock and vfs_lock; detached pages retain their mapping references.
-int PrepareFileTruncate(vfs_inode* inode, stduint size, VFSFileTruncatePlan& plan);
+int PrepareFileTruncate(vfs_inode* inode, uint64 size, VFSFileTruncatePlan& plan);
 void RestoreFileTruncate(VFSFileTruncatePlan& plan);
 void CompleteFileTruncate(vfs_inode* inode, VFSFileTruncatePlan& plan);
 void WaitForFileUserCopies();
@@ -230,7 +230,7 @@ struct vfs_file {
 		f_mode(other.f_mode.load()), f_enum_state(other.f_enum_state) {}
 	SharedPtr<vfs_inode> f_inode;
 	vfs_dentry* f_directory = nullptr; // Borrowed; validate the retained inode under vfs_lock before dereferencing.
-	stduint f_pos = 0;                // Current read/write position
+	uint64 f_pos = 0;                // Current read/write position
 	Atomic<stduint> f_mode{0};        // Shared status flags; also read by blocking pipe/socket I/O.
 	FilesysEnumState f_enum_state = {};
 };
@@ -354,8 +354,8 @@ public:
 	static int Read(vfs_file* file, void* buf, stduint count);
 	// request_locked is reserved for Fileman's multi-chunk writes holding file_write_request_lock.
 	static int Write(vfs_file* file, const void* buf, stduint count, bool request_locked = false, const ProcessCredentials* credentials = nullptr);
-	static int Truncate(vfs_file* file, stduint size, const ProcessCredentials* credentials = nullptr);
-	static int TruncatePath(const char* path, stduint size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity);
+	static int Truncate(vfs_file* file, uint64 size, const ProcessCredentials* credentials = nullptr);
+	static int TruncatePath(const char* path, uint64 size, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity);
 	static int AccessAt(const char* path, int mode, int flags, const SharedPtr<vfs_file>& directory, const ProcessCredentials& credentials, vfs_dentry* base, uint64 identity);
 	static int ClearSetIdForWrite(vfs_inode* inode);
 	static bool PrepareCredentialChange(ProcessBlock& process);
@@ -412,8 +412,8 @@ public:
 	virtual void* search(rostr fullpath, FilesysSearchArgs* args) override;
 	virtual bool proper(void* handler, stduint cmd, const void* moreinfo = 0) override;
 	virtual bool enumer(void* dir_handler, _tocall_ft _fn, FilesysEnumState* state = nullptr) override;
-	virtual stduint readfl(void* fil_handler, Slice file_slice, byte* dst) override;
-	virtual stduint writfl(void* fil_handler, Slice file_slice, const byte* src) override;
+	virtual stduint readfl(void* fil_handler, Slice64 file_slice, byte* dst) override;
+	virtual stduint writfl(void* fil_handler, Slice64 file_slice, const byte* src) override;
 public:
 	static DeviceNode* GetDeviceNode(void* handler);
 	static int allocate_tty_id();

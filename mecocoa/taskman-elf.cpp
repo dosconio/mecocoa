@@ -27,10 +27,10 @@ namespace uni {
 class LockedInterpreterFileBlockBridge : public BlockTrait {
 	FilesysTrait* filesystem;
 	void* file_handler;
-	stduint file_size;
+	uint64 file_size;
 public:
 	LockedInterpreterFileBlockBridge(FilesysTrait* fs, void* handler,
-		stduint size) : filesystem(fs), file_handler(handler), file_size(size) {
+		uint64 size) : filesystem(fs), file_handler(handler), file_size(size) {
 		Block_Size = 512;
 		readable = true;
 		writable = false;
@@ -39,14 +39,14 @@ public:
 	using BlockTrait::Write;
 	bool Read(stduint block, void* destination, stduint times = 1) override {
 		if (!filesystem || !file_handler || !times ||
-			block > ~_IMM0 / Block_Size || times > ~_IMM0 / Block_Size)
+			times > ~_IMM0 / Block_Size)
 			return false;
-		const stduint offset = block * Block_Size;
+		const uint64 offset = uint64(block) * Block_Size;
 		if (offset >= file_size) return false;
 		const stduint requested = times * Block_Size;
 		const stduint valid = minof(requested, file_size - offset);
 		MutexLocal guard(&uni::vfs_lock);
-		if (filesystem->readfl(file_handler, Slice { offset, valid },
+		if (filesystem->readfl(file_handler, Slice64 { offset, valid },
 			(byte*)destination) != valid) return false;
 		if (valid < requested)
 			MemSet((byte*)destination + valid, 0, requested - valid);
@@ -56,7 +56,8 @@ public:
 		return false;
 	}
 	stduint getUnits() override {
-		return file_size / Block_Size + !!(file_size % Block_Size);
+		const uint64 units = file_size / Block_Size + !!(file_size % Block_Size);
+		return stduint(minof(units, uint64(stduint(-1))));
 	}
 };
 
@@ -98,7 +99,7 @@ struct ELFLoadPagePlan {
 	stduint address = 0;
 	stduint flags = 0;
 	stduint prot = PROT_NONE;
-	stduint file_offset = 0;
+	uint64 file_offset = 0;
 	ELFLoadPageKind kind = ELFLoadPageKind::Zero;
 };
 
@@ -170,7 +171,7 @@ static bool DescribeELFLoadPage(const ELF_PHT_t* headers, stduint count,
 	if (full_file_segment != ~_IMM0) {
 		const auto& ph = headers[full_file_segment];
 		result.kind = ELFLoadPageKind::File;
-		result.file_offset = ph.p_offset + page -
+		result.file_offset = uint64(ph.p_offset) + page -
 			(ph.p_vaddr + load_bias);
 	}
 	else result.kind = has_file_bytes ?
@@ -245,11 +246,12 @@ static bool PopulateELFPrivatePage(ProcessBlock* pb, BlockTrait* source,
 }
 
 static bool PlanELFFileLoads(BlockTrait* source, const ELF_Header_t& header,
-	stduint file_size, stduint load_bias, byte* buffer,
+	uint64 file_size, stduint load_bias, byte* buffer,
 	ELF_PHT_t* headers) {
 	if ((header.e_type != ET_EXEC && header.e_type != ET_DYN) ||
 		!header.e_phnum || header.e_phentsize != sizeof(ELF_PHT_t) ||
 		header.e_phoff > file_size ||
+		uint64(header.e_phoff) > uint64(stduint(-1)) - (uint64(header.e_phnum) * sizeof(ELF_PHT_t) - 1) ||
 		stduint(header.e_phnum) >
 			(file_size - header.e_phoff) / sizeof(ELF_PHT_t)) return false;
 	bool has_load = false;
@@ -370,8 +372,11 @@ static void RollbackELFPages(Paging& paging, const stduint* addresses,
 }
 #endif
 
-bool Taskman::CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* source, stduint file_offset, stduint file_size, Paging& pg, byte* buffer, bool executable, bool writable, bool user) {
+bool Taskman::CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* source, uint64 file_offset, uint64 file_size, Paging& pg, byte* buffer, bool executable, bool writable, bool user) {
 	// if page !exist, map it; write it.
+	const uint64 read_size = minof(file_size, uint64(mem_length));
+	if (read_size && (file_offset > uint64(stduint(-1)) ||
+		read_size - 1 > uint64(stduint(-1)) - file_offset)) return false;
 	stduint compensation = _IMM(vaddr) & 0xFFF;
 	stduint v_start1 = _IMM(vaddr) & ~_IMM(0xFFF);
 	if (_IMM(vaddr) < 0x10000) {
@@ -546,14 +551,16 @@ static bool ProtectELFVmaRange(ProcessBlock* pb, stduint begin,
 }
 
 static bool ELFFileRange(const ELF_PHT_t* headers, stduint count,
-	stduint address, stduint length, stduint& file_offset) {
+	stduint address, stduint length, uint64& file_offset) {
 	if (!length || length > ~_IMM0 - address) return false;
 	for (stduint i = 0; i < count; i++) {
 		const auto& ph = headers[i];
 		if (ph.p_type != PT_LOAD || address < ph.p_vaddr) continue;
 		const stduint offset = address - ph.p_vaddr;
 		if (offset <= ph.p_filesz && length <= ph.p_filesz - offset) {
-			file_offset = ph.p_offset + offset;
+			file_offset = uint64(ph.p_offset) + offset;
+			if (file_offset < ph.p_offset || file_offset > uint64(stduint(-1)) ||
+				length - 1 > uint64(stduint(-1)) - file_offset) return false;
 			return true;
 		}
 	}
@@ -638,7 +645,7 @@ bool _Taskman_Relocate_PIE(BlockTrait* source, const ELF_Header_t& header,
 		if (rel_size) {
 			if (rel_entry != sizeof(Elf32_Rel) ||
 				rel_size % sizeof(Elf32_Rel)) return false;
-			stduint rel_file_offset;
+			uint64 rel_file_offset;
 			if (!ELFFileRange(headers.get(), header.e_phnum, rel_vaddr,
 				rel_size, rel_file_offset)) return false;
 			for (stduint offset = 0; offset < rel_size;
@@ -680,7 +687,7 @@ bool _Taskman_Relocate_PIE(BlockTrait* source, const ELF_Header_t& header,
 		if (rela_size) {
 			if (rela_entry != sizeof(Elf64_Rela) ||
 				rela_size % sizeof(Elf64_Rela)) return false;
-			stduint rela_file_offset;
+			uint64 rela_file_offset;
 			if (!ELFFileRange(headers.get(), header.e_phnum, rela_vaddr,
 				rela_size, rela_file_offset)) return false;
 			for (stduint offset = 0; offset < rela_size;
@@ -798,11 +805,12 @@ bool _Taskman_Relocate_PIE_Flat(BlockTrait* source, const ELF_Header_t& header, 
 
 // Resolve PT_INTERP to an opened file, so its inode survives namespace changes.
 static bool _Taskman_Resolve_Interp(BlockTrait* source, const ELF_Header_t& header,
-	stduint file_size, byte* block_buffer, const ProcessCredentials& credentials,
+	uint64 file_size, byte* block_buffer, const ProcessCredentials& credentials,
 	uni::vfs_file** out_interp) {
 	*out_interp = nullptr;
 	if (!header.e_phnum || header.e_phentsize != sizeof(ELF_PHT_t) ||
 		header.e_phoff > file_size ||
+		uint64(header.e_phoff) > uint64(stduint(-1)) - (uint64(header.e_phnum) * sizeof(ELF_PHT_t) - 1) ||
 		stduint(header.e_phnum) >
 			(file_size - header.e_phoff) / sizeof(ELF_PHT_t)) return false;
 	String interp_buf(String::Charset::Memory, 256);
@@ -889,7 +897,7 @@ static bool _Taskman_Load_Interp(uni::vfs_file* file, ProcessBlock* pb,
 	stduint expected_machine, byte* block_buffer, stduint* out_entry) {
 	#if CONFIG_ENABLE_MMU
 	if (!file || !file->f_inode) return false;
-	stduint file_size;
+	uint64 file_size;
 	uint64 file_version;
 	FilesysTrait* filesystem;
 	void* file_handler;
@@ -968,7 +976,7 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000
 	#if CONFIG_ENABLE_MMU
 	uint64 image_version = 0;
-	stduint image_size = 0;
+	uint64 image_size = 0;
 	if (image_file) {
 		MutexLocal guard(&uni::vfs_lock);
 		image_version = info ? info->content_version : image_file->f_inode->content_version;
@@ -984,7 +992,7 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 		plogerro("%s: Invalid ELF File Magic Number", __FUNCIDEN__);
 		return nullptr;
 	}
-	stduint source_size = 0;
+	uint64 source_size = 0;
 	#if CONFIG_ENABLE_MMU
 	if (image_file) source_size = image_size;
 	#endif
@@ -992,7 +1000,7 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 		const stduint unit_size = source->Block_Size ? source->Block_Size : 512;
 		const stduint units = source->getUnits();
 		if (units > ~_IMM0 / unit_size) return nullptr;
-		source_size = units * unit_size;
+		source_size = uint64(units) * unit_size;
 	}
 	const bool map_main_file = CONFIG_ENABLE_MMU && image_file && ring != RING_M;
 	#if CONFIG_ENABLE_MMU
@@ -1198,16 +1206,17 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 		plogerro("%s: only ET_DYN (static PIE) is loadable without MMU", __FUNCIDEN__);
 		return nullptr;
 	}
-	stduint file_size;
+	uint64 file_size;
 	if (image_file) {
 		MutexLocal guard(&uni::vfs_lock);
 		file_size = image_file->f_inode->i_size;
 	}
 	else {
 		if (!source->Block_Size || source->getUnits() > ~_IMM0 / source->Block_Size) return nullptr;
-		file_size = source->getUnits() * source->Block_Size;
+		file_size = uint64(source->getUnits()) * source->Block_Size;
 	}
 	if (header.e_phentsize != sizeof(ELF_PHT_t) || header.e_phoff > file_size ||
+		(header.e_phnum && uint64(header.e_phoff) > uint64(stduint(-1)) - (uint64(header.e_phnum) * sizeof(ELF_PHT_t) - 1)) ||
 		stduint(header.e_phnum) > (file_size - header.e_phoff) / sizeof(ELF_PHT_t)) return nullptr;
 	stduint image_span = 0, image_align = 0x1000;
 	for0(i, header.e_phnum) {
