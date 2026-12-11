@@ -11,6 +11,9 @@
 static bool vm_supported = false;
 bool Virtman::Initialize() {
 	vm_supported = false;
+	#if !defined(CONFIG_ENABLE_VIRTUALIZATION) || CONFIG_ENABLE_VIRTUALIZATION == 0
+	return vm_supported;
+	#endif
 	#if (_MCCA & 0xFF00) == 0x8600
 	extern rostr text_cpu_factory();
 	extern Procontroller_t cpu_type;

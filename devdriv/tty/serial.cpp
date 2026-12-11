@@ -25,10 +25,58 @@ Send 0x3FA (FCR) 0xC7（Enable and Clear FIFO）,  Read 0x3FA MS2B (IIR)。
 #endif
 #endif
 
-_ESYM_C void R_COM1_INIT();
-bool SerialCom1Available();
+// Any Serial may be chosen to output system log.
 
 void sysinfo_classic(OstreamTrait& com1, byte func);
+
+bool SerialObject::AttachVTTY() {
+	if (!available || type == SerialType::Distributed || !console) return false;
+	if (vtty) return true;
+	vtty = VTTY_Append(console);
+	return vtty != nullptr;
+}
+
+bool SerialObject::MakeDefaultVTTY() {
+	if (!available || type == SerialType::Distributed || !vtty) return false;
+	default_vtty = vtty;
+	return true;
+}
+
+bool SerialObject::AttachTerminal() {
+	if (type != SerialType::Terminal) return false;
+	return AttachVTTY();
+}
+
+void SerialObject::Receive(byte data) {
+	switch (type) {
+	case SerialType::Debug:
+		if (!console) return;
+		if (data == '\r') console->OutFormat("\n");
+		console->OutFormat("%c", data);
+		sysinfo_classic(*console, data);
+		break;
+	case SerialType::Terminal:
+		if (!vtty) return;
+		#if (_MCCA & 0xFF00) == 0x8600
+		if (!cot) {
+			if (data == '\r') console->OutFormat("\n");
+			console->OutFormat("%c", data);
+		}
+		#endif
+		if (auto* q = VTTY_INNQ(vtty)) q->Enqueue({data == '\r' ? '\n' : data, 0});
+		#if (_MCCA & 0xFF00) == 0x8600
+		cot = EnsureCotForVtty(vtty, &cot);
+		#endif
+		break;
+	case SerialType::Distributed:
+	case SerialType::Echo:
+	case SerialType::Device:
+		break;
+	}
+}
+
+_ESYM_C void R_COM1_INIT();
+bool SerialCom1Available();
 
 #if (_MCCA & 0xFF00) == 0x8600
 #if 1
@@ -41,48 +89,30 @@ RMOD_LIST RMOD_LIST_COM1{
 
 UART_t com1(PORT_COM1_DATA);
 UART_t com2(0x02F8);
+UART_t com3(0x03E8);
+UART_t com4(0x02E8);
 
 namespace {
 	bool g_com1_available = false;
-	bool g_com2_vtty_initialized = false;
-	Dnode* g_com2_vtty = nullptr;
-	ProcessBlock* g_com2_cot = nullptr;
-
-	enum class SerialInputPolicy : uint8 {
-		Com1Console,
-		LazyCotConsole,
-		EchoOnly,
-	};
 
 	struct LegacyComPort {
 		const char* name;
 		stduint base;
 		stduint irq;
-		bool available;
-		SerialInputPolicy input_policy;
+		SerialObject* object;
 	};
+
+	SerialObject serial_com1(&com1, SerialType::Debug);
+	SerialObject serial_com2(&com2, SerialType::Terminal);
+	SerialObject serial_com3(&com3, SerialType::Terminal);
+	SerialObject serial_com4(&com4, SerialType::Terminal);
 
 	LegacyComPort legacy_com_ports[] = {
-		{"uart@com1", 0x03F8, IRQ_COM13_RS232_P1, false, SerialInputPolicy::Com1Console},
-		{"uart@com2", 0x02F8, IRQ_COM24_Serial, false, SerialInputPolicy::LazyCotConsole},
-		{"uart@com3", 0x03E8, IRQ_COM13_RS232_P1, false, SerialInputPolicy::EchoOnly},
-		{"uart@com4", 0x02E8, IRQ_COM24_Serial, false, SerialInputPolicy::EchoOnly},
+		{"uart@com1", 0x03F8, IRQ_COM13_RS232_P1, &serial_com1},
+		{"uart@com2", 0x02F8, IRQ_COM24_Serial, &serial_com2},
+		{"uart@com3", 0x03E8, IRQ_COM13_RS232_P1, &serial_com3},
+		{"uart@com4", 0x02E8, IRQ_COM24_Serial, &serial_com4},
 	};
-
-	Console_t* serial_console_for_port(const LegacyComPort& port) {
-		if (port.base == 0x03F8) return &com1;
-		if (port.base == 0x02F8) return &com2;
-		return nullptr;
-	}
-
-	void ensure_serial_lazy_vtty(LegacyComPort& port) {
-		if (port.input_policy != SerialInputPolicy::LazyCotConsole || !port.available) return;
-		if (port.base != 0x02F8 || g_com2_vtty_initialized) return;
-		auto* con = serial_console_for_port(port);
-		if (!con) return;
-		g_com2_vtty = VTTY_Append(con);
-		g_com2_vtty_initialized = g_com2_vtty != nullptr;
-	}
 
 	bool probe_legacy_uart_scratch(stduint base) {
 		// Legacy UART SCR is a software scratch register, so a read/write
@@ -102,7 +132,7 @@ namespace {
 		if (!Devsman::Root()) return;
 		for0a(i, legacy_com_ports) {
 			auto& port = legacy_com_ports[i];
-			if (!port.available) continue;
+			if (!port.object->IsAvailable()) continue;
 			ploginfo("[UART] %s detected at %[16H]", port.name, port.base);
 			if (auto* node = Devsman::RegisterPlatformDevice(port.name)) {
 				Devsman::AddIoPortResource(node, 0, port.base, 8);
@@ -126,7 +156,7 @@ namespace {
 	bool serial_irq_has_available_port(stduint irq) {
 		for0a(i, legacy_com_ports) {
 			const auto& port = legacy_com_ports[i];
-			if (port.available && port.irq == irq) return true;
+			if (port.object->IsAvailable() && port.irq == irq) return true;
 		}
 		return false;
 	}
@@ -146,44 +176,16 @@ namespace {
 
 	void handle_serial_input(LegacyComPort& port) {
 		const uint8 data = serial_in_byte(port);
-		if (port.input_policy == SerialInputPolicy::Com1Console) {
-			if (data == '\r') {
-				com1.OutFormat("\n");
-			}
-			com1.OutFormat("%c", data);// com1.OutFormat("Receive %c\n\r", data);
-			sysinfo_classic(com1, data);
-			return;
-		}
-		if (port.input_policy == SerialInputPolicy::LazyCotConsole) {
-			ensure_serial_lazy_vtty(port);
-			if (!g_com2_vtty) return;
-
-			byte queued = data == '\r' ? '\n' : data;
-			if (!g_com2_cot) {
-				// Provide immediate visible feedback for the first trigger before cot
-				// has a chance to drain and echo the queued character itself.
-				if (data == '\r') {
-					serial_out_byte(port, '\n');
-				}
-				serial_out_byte(port, data);
-			}
-			if (auto* q = VTTY_INNQ(g_com2_vtty)) {
-				q->Enqueue({queued, 0});
-			}
-			EnsureCotForVtty(g_com2_vtty, &g_com2_cot);
+		port.object->Receive(data);
+		if (port.object->GetType() == SerialType::Terminal) {
 			Consman::WakeBlockedWaitersDeferred();
-			return;
 		}
-		if (data == '\r') {
-			serial_out_byte(port, '\n');
-		}
-		serial_out_byte(port, data);
 	}
 
 	void drain_serial_interrupts(stduint irq) {
 		for0a(i, legacy_com_ports) {
 			auto& port = legacy_com_ports[i];
-			if (!port.available || port.irq != irq) continue;
+			if (!port.object->IsAvailable() || port.irq != irq) continue;
 			uint8 iir = innpb(port.base + 2);
 			while ((iir & 0x01) == 0) {// Pending
 				const uint8 int_id = (iir >> 1) & 0x07;// reason
@@ -207,16 +209,22 @@ namespace {
 	}
 }
 
+void SerialInitializeTerminals() {
+	if (Consman::ento_gui && serial_com1.IsAvailable()) {
+		serial_com1.AttachVTTY();
+		serial_com1.MakeDefaultVTTY();
+	}
+	for0a(i, legacy_com_ports) {
+		auto* object = legacy_com_ports[i].object;
+		if (object->IsAvailable()) object->AttachTerminal();
+	}
+}
+
 auto ProbeLegacyUart(stduint base) -> bool { return probe_legacy_uart_scratch(base); }
 bool SerialCom1Available() {
 	return g_com1_available;
 }
 
-void SerialInitializeLazyCotVttys() {
-	for0a(i, legacy_com_ports) {
-		ensure_serial_lazy_vtty(legacy_com_ports[i]);
-	}
-}
 //
 
 _ESYM_C void ScreenLogAttach();
@@ -226,12 +234,13 @@ _ESYM_C void ScreenLogAttach();
 bool R_COM1_ENTO() {
 	for0a(i, legacy_com_ports) {
 		auto& port = legacy_com_ports[i];
-		port.available = probe_legacy_uart_scratch(port.base);
-		if (port.available) {
+		const bool available = probe_legacy_uart_scratch(port.base);
+		port.object->SetAvailable(available);
+		if (available) {
 			initialize_legacy_uart_port(port);
 		}
 	}
-	g_com1_available = legacy_com_ports[0].available;
+	g_com1_available = legacy_com_ports[0].object->IsAvailable();
 	if (g_com1_available) {
 		con0_out = &com1;
 	}
@@ -340,14 +349,7 @@ namespace {
 	}
 	#endif
 
-	bool g_xart1_vtty_initialized = false;
-	Dnode* g_xart1_vtty = nullptr;
-
-	void ensure_serial_lazy_vtty() {
-		if (g_xart1_vtty_initialized) return;
-		g_xart1_vtty = VTTY_Append(&XART1);
-		g_xart1_vtty_initialized = g_xart1_vtty != nullptr;
-	}
+	SerialObject serial_xart1(&XART1, SerialType::Terminal);
 }
 
 // Runs from the USART1 vector, which calls the handler installed by XART1.setInterrupt.
@@ -356,22 +358,23 @@ void Handint_XART1() {
 	bool interrupt_foreground = false;
 	while (XART1[XARTReg::ISR].bitof(5)) {
 		byte data = (byte)((uint16)XART1[XARTReg::RDR] & 0xFF);
-		if (!g_xart1_vtty) continue;// no TTY yet: drop it, but keep RXNE cleared
+		if (!serial_xart1.GetVTTY()) continue;// no TTY yet: drop it, but keep RXNE cleared
 		if (data == 0x03) {
 			interrupt_foreground = true;
 			continue;
 		}
-		byte queued = (data == '\r') ? '\n' : data;// CR is the terminal's newline
-		if (auto* q = VTTY_INNQ(g_xart1_vtty)) q->Enqueue({queued, 0});
+		serial_xart1.Receive(data);
 	}
-	if (!g_xart1_vtty) return;
-	if (interrupt_foreground) Consman::InterruptForeground(g_xart1_vtty, true);
+	if (!serial_xart1.GetVTTY()) return;
+	if (interrupt_foreground) Consman::InterruptForeground(serial_xart1.GetVTTY(), true);
 	Consman::WakeBlockedWaitersDeferred();
 }
 
 void R_XART1_INIT() {
 	// Registered here, not lazily: a process takes its console from vttys when loaded.
-	ensure_serial_lazy_vtty();
+	serial_xart1.SetAvailable(true);
+	serial_xart1.AttachTerminal();
+	serial_xart1.MakeDefaultVTTY();
 	XART1.setInterrupt(Handint_XART1);
 	USART_CR1_RXNEIE(XART1) = 1;
 	XART1.enInterrupt(true);

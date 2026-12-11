@@ -375,7 +375,7 @@ void Taskman::Initialize(stduint cpuid) {
 	kernel_thread->priority = 12;
 	kernel_thread->time_slice = 4;
 	kernel_thread->name.reset(StrHeap("kernel"));
-	*kernel_task->focus_tty.Lock() = vttys[0];
+	*kernel_task->focus_tty.Lock() = default_vtty;
 	Taskman::AppendThread(kernel_thread);
 
 	for0(cpu_i, PCU_CORES) {

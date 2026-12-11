@@ -155,13 +155,21 @@ stdsint ProcessBlock::CreateDirectoryAt(int directory_fd, const char* path, stdu
 
 auto ProcessBlock::OpenStandards(uni::Dnode* vtty) -> bool {
 	auto focus_tty = self.focus_tty.Lock();
-	if (vtty) *focus_tty = vtty;
-	if (*focus_tty) {
-		self.Open("/dev/tty", O_RDONLY); // stdin
-		self.Open("/dev/tty", O_WRONLY); // stdout
-		self.Open("/dev/tty", O_WRONLY); // stderr
+	if (!vtty) {
+		*focus_tty = nullptr;
+		return false;
 	}
-	return true;
+	*focus_tty = vtty;
+	const stdsint stdin_fd = self.Open("/dev/tty", O_RDONLY); // stdin
+	const stdsint stdout_fd = self.Open("/dev/tty", O_WRONLY); // stdout
+	const stdsint stderr_fd = self.Open("/dev/tty", O_WRONLY); // stderr
+	if (stdin_fd == 0 && stdout_fd == 1 && stderr_fd == 2) return true;
+	plogwarn("ProcessBlock::OpenStandards");
+	if (stderr_fd >= 0) self.Close(stderr_fd);
+	if (stdout_fd >= 0) self.Close(stdout_fd);
+	if (stdin_fd >= 0) self.Close(stdin_fd);
+	*focus_tty = nullptr;
+	return false;
 }
 
 stdsint ProcessBlock::Socket(stduint domain, stduint type, stduint protocol) {
@@ -376,11 +384,10 @@ stduint ProcessBlock::Rdwt(bool wr_type, stduint fid, Slice slice)
 	if (!PrepareUserBuffer(this, slice.address, slice.length, !wr_type)) return stduint(-EFAULT);
 	auto files = this->fileman.Lock();
 	if (fid >= files->pfiles.Count()) {
-		plogwarn("ProcessBlock::Rdwt BOOM pid=%u state=%u fd=%u count=%u",
-			this->getID(), this->state, fid, files->pfiles.Count());
-		return 0;
+		return stduint(-EBADF);
 	}
-	if (!pb || fid >= files->pfiles.Count() || !files->pfiles[fid] || !files->pfiles[fid]->vfile) return 0;
+	if (!pb || fid >= files->pfiles.Count() || !files->pfiles[fid] || !files->pfiles[fid]->vfile)
+		return stduint(-EBADF);
 	// I/O uses the access granted at open time, including for inherited descriptors.
 	const int mode = files->pfiles[fid]->vfile->f_mode & O_ACCMODE;
 	if (wr_type ? (mode != O_WRONLY && mode != O_RDWR) : mode == O_WRONLY)
@@ -707,11 +714,11 @@ static bool _StartUserApp(const String& runtime_root, const char* name, bool tty
 		return false;
 	}
 	pb->main_thread->name.reset(StrHeap(name));
-	pb->OpenStandards(vttys[0]);
+	pb->OpenStandards(default_vtty);
 	Taskman::Append(pb);
 	Taskman::AppendThread(pb->main_thread);
-	if (tty_master && vttys[0] && vttys[0]->type) {
-		auto tty = (vtty_type_t*)vttys[0]->type;
+	if (tty_master && default_vtty && default_vtty->type) {
+		auto tty = (vtty_type_t*)default_vtty->type;
 		tty->master_pid = pb->pid;
 		tty->proc_group.Append(pb->pid);
 	}
@@ -867,7 +874,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 				init_p->main_thread->name.reset(StrHeap("init"));
 				{
 					auto focus_tty = init_p->focus_tty.Lock();
-					*focus_tty = vttys[0];
+					*focus_tty = default_vtty;
 					if (*focus_tty) {
 						init_p->Open("/dev/tty", O_RDWR); // stdin
 						init_p->Open("/dev/tty", O_RDWR); // stdout
@@ -891,7 +898,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			}
 			else {
 				ribbon->main_thread->name.reset(StrHeap("ribbon"));
-				ribbon->OpenStandards(vttys[0]);
+				ribbon->OpenStandards(default_vtty);
 			}
 			Taskman::Append(ribbon);
 			Taskman::AppendThread(ribbon->main_thread);
@@ -908,7 +915,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			#elif (_MCCA & 0xFF00) == 0x1000
 			ProcessBlock* p;
 			p = Taskman::CreateFile(("/md0/lpa.elf"), RING_U, Task_Kernel, nullptr, false);
-			p->OpenStandards(vttys[0]);
+			p->OpenStandards(default_vtty);
 			Taskman::Append(p);
 			Taskman::AppendThread(p->main_thread);
 

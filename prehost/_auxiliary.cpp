@@ -113,6 +113,42 @@ int64_t __moddi3(int64_t a, int64_t b) {
 	return neg ? -r : r;
 }
 
+#ifdef _OPT_RISCV32
+extern "C" uint64_t __ashldi3(uint64_t value, int shift) {
+	union {
+		uint64_t value;
+		uint32_t word[2];
+	} source = { value }, result = {};
+	const unsigned count = (unsigned)shift;
+	if (count >= 64) return 0;
+	if (!count) return value;
+	if (count < 32) {
+		result.word[1] = (source.word[1] << count) | (source.word[0] >> (32 - count));
+		result.word[0] = source.word[0] << count;
+	}
+	else if (count == 32) result.word[1] = source.word[0];
+	else result.word[1] = source.word[0] << (count - 32);
+	return result.value;
+}
+
+extern "C" uint64_t __lshrdi3(uint64_t value, int shift) {
+	union {
+		uint64_t value;
+		uint32_t word[2];
+	} source = { value }, result = {};
+	const unsigned count = (unsigned)shift;
+	if (count >= 64) return 0;
+	if (!count) return value;
+	if (count < 32) {
+		result.word[0] = (source.word[0] >> count) | (source.word[1] << (32 - count));
+		result.word[1] = source.word[1] >> count;
+	}
+	else if (count == 32) result.word[0] = source.word[1];
+	else result.word[0] = source.word[1] >> (count - 32);
+	return result.value;
+}
+#endif
+
 _ESYM_C unsigned int __ctzsi2(unsigned int x)
 {
 	if (x == 0) return 32;

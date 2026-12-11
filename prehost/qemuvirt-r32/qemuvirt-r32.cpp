@@ -38,7 +38,7 @@ void _entry()
 	// UART0
 	UART0.enInterrupt();
 	UART0.setInterruptPriority(1, nil);
-	VTTY_Append((&Console));
+	default_vtty = VTTY_Append((&Console));
 
 	if constexpr(0) {
 		plogwarn("levstack offset size:%u addr:%u", offsetof(ThreadBlock, stack_size), offsetof(ThreadBlock, stack_levladdr));

@@ -33,6 +33,8 @@ LOGO+r 切换分辨率
 
 ### 调试配置
 
+**分布式上位机** `/her/alicewiki/station`
+
 **网络** (QEMU, flap32)
 
 ```bash

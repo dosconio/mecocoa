@@ -4748,15 +4748,21 @@ namespace {
 			}
 		}
 		task->main_thread->name.reset(StrHeap(driver_task_name[0] ? driver_task_name : record.name));
+		stdsint stdin_fd = -1;
+		stdsint stdout_fd = -1;
+		stdsint stderr_fd = -1;
 		{
 			auto focus_tty = task->focus_tty.Lock();
-			*focus_tty = vttys[0];
+			*focus_tty = default_vtty;
 			if (*focus_tty) {
-				task->Open("/dev/tty", O_RDWR);
-				task->Open("/dev/tty", O_RDWR);
-				task->Open("/dev/tty", O_RDWR);
+				stdin_fd = task->Open("/dev/tty", O_RDWR);
+				stdout_fd = task->Open("/dev/tty", O_RDWR);
+				stderr_fd = task->Open("/dev/tty", O_RDWR);
 			}
 		}
+		if (default_vtty && (stdin_fd != 0 || stdout_fd != 1 || stderr_fd != 2))
+			plogwarn("[Devsman] driver stdio setup failed pid=%u fd=%d/%d/%d",
+				task->pid, (int)stdin_fd, (int)stdout_fd, (int)stderr_fd);
 		Taskman::Append(task);
 		if (auto* node = Devsman::FindBoundNode(driver_task_name))
 			node->fields.binding.owner_pid = uint32(task->pid);

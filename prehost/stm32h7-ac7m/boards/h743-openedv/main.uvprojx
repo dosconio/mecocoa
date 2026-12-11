@@ -461,6 +461,11 @@
               <FilePath>..\..\..\..\mecocoa\filesys.cpp</FilePath>
             </File>
             <File>
+              <FileName>filesys-list.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\mecocoa\filesys-list.cpp</FilePath>
+            </File>
+            <File>
               <FileName>graphic.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\..\..\..\mecocoa\graphic.cpp</FilePath>
@@ -694,6 +699,46 @@
               <FileName>freetype.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\..\..\..\depends\freetype.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-create.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-create.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-directory.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-directory.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-read.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-read.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-remove.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-remove.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-truncate.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-truncate.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-write.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-write.cpp</FilePath>
+            </File>
+            <File>
+              <FileName>exFAT-rename.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\..\unisym\lib\cpp\Format\Filesys\exFAT\exFAT-rename.cpp</FilePath>
             </File>
           </Files>
         </Group>

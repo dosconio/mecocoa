@@ -63,6 +63,7 @@ Dnode* VTTY_Append(Console_t* con) {
 	return p;
 }
 Dchain vttys = { VTTY_Free };// offs->ConT*, type->vtty_type_t
+Dnode* default_vtty = nullptr; // This must never point to a Distributed SerialObject's VTTY.
 
 #endif
 

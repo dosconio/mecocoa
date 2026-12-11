@@ -409,6 +409,13 @@ namespace uni {
 		return inode->i_sb ? inode->i_sb->fs : nullptr;
 	}
 
+	static void RefreshBackendSizeUnlocked(vfs_inode* inode) {
+		auto* fs = GetInodeFilesystem(inode);
+		if (!fs || !inode->internal_handler) return;
+		uint64 size = 0;
+		if (fs->proper(inode->internal_handler, stduint(FilesysCmd::FS_CMD_GET_SIZE), &size)) inode->i_size = size;
+	}
+
 	// Metadata overlays survive unlink and never invalidate cached file contents.
 	static int RefreshInodeMetadataUnlocked(vfs_inode* inode, uint32 selected = ~uint32(0)) {
 		auto* fs = GetInodeFilesystem(inode);
@@ -503,6 +510,7 @@ namespace uni {
 			if (!fs->permit(inode->internal_handler, update, true)) return -(fs->error == FilesysError::Success ? EOPNOTSUPP : Filesys::GetErrorNumber(fs->error));
 		}
 		if (!fs->truncate(inode->internal_handler, size)) {
+			if (fs->getFaultState() != FilesysFaultState::Healthy) AdvanceContentVersion(inode);
 			const int error = fs->error == FilesysError::Overflow ? EFBIG :
 				fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error);
 			if (clear) {
@@ -1147,6 +1155,7 @@ namespace uni {
 extern file_system_type fs_fat;
 extern file_system_type fs_iso9660;
 extern file_system_type fs_udf;
+extern file_system_type fs_exfat;
 
 
 void Filesys::Initialize() {
@@ -1157,6 +1166,9 @@ void Filesys::Initialize() {
 	#endif
 	#if CONFIG_FILESYS_UDF
 	Filesys::Register(&fs_udf);
+	#endif
+	#if CONFIG_FILESYS_EXFAT
+	Filesys::Register(&fs_exfat);
 	#endif
 
 	vfs_root = alloc_dentry(nullptr, "/");
@@ -1290,6 +1302,8 @@ static void RetireNameUnlocked(vfs_inode& inode) {
 		if ((inode.i_mode & I_TYPE_MASK) == I_DIRECTORY) inode.i_nlink = 0;
 		else if (--inode.i_nlink) return;
 	}
+	inode.i_nlink = 0;
+	inode.i_nlink_valid = true;
 	inode.is_unlinked = true;
 	inode.i_sb = nullptr;
 }
@@ -1809,6 +1823,7 @@ static int FillStatFullUnlocked(const SharedPtr<vfs_inode>& inode, file_status_f
 	if (!inode) return -EBADF;
 	const int status = RefreshPermissionsUnlocked(*inode);
 	if (status < 0) return status;
+	if ((inode->i_mode & I_TYPE_MASK) == I_DIRECTORY) RefreshBackendSizeUnlocked(inode.get());
 	result.size = inode->i_size;
 	result.mode = inode->i_mode;
 	result.uid = inode->i_uid;
@@ -2137,6 +2152,9 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	#if CONFIG_FILESYS_UDF
 	if (type == &fs_udf) permissions.read_only = true;
 	#endif
+	#if CONFIG_FILESYS_EXFAT
+	if (type == &fs_exfat && (/*!_FILESYS_EXFAT_WRITE || */ !fs->storage->writable)) permissions.read_only = true;
+	#endif
 	if (fs == &global_devtreefs_driver) permissions.read_only = true;
 	sb->permissions = permissions;
 	mount_state->read_only = permissions.read_only;
@@ -2158,6 +2176,9 @@ bool Filesys::MountFilesys(FilesysTrait* fs, file_system_type* type, const char*
 	if (root_handler) {
 		s_root->d_inode->handle_owner = root_handle;
 		s_root->d_inode->internal_handler = root_handle.get();
+		uint64 root_size = 0;
+		if (fs->proper(root_handler, stduint(FilesysCmd::FS_CMD_GET_SIZE), &root_size))
+			s_root->d_inode->i_size = root_size;
 	}
 	
 	sb->s_root = s_root;
@@ -2309,6 +2330,7 @@ static void tree_callback(void* is_dir, void* name) {
 	if (!g_harvest_tail) return;
 	PathHarvest* n = new PathHarvest();
 	if (!n) return;
+	if (StrLength((const char*)name) >= sizeof(n->name)) { delete n; return; }
 	StrCopy(n->name, (const char*)name);
 	n->is_dir = (bool)(stduint)is_dir;
 	n->next = nullptr;
@@ -2567,6 +2589,8 @@ int Filesys::Open(const char* pathname, int flags, vfs_file** out_file, vfs_dent
 		}
 		inode->handle_owner = parameter.handler;
 		inode->internal_handler = inode->handle_owner.get();
+		RefreshBackendSizeUnlocked(inode.get());
+		RefreshBackendSizeUnlocked(parent->d_inode.get());
 		if (sb->fs == &global_rootfs_driver) {
 			auto* node = reinterpret_cast<RootFsNode*>(parameter.handler.get());
 			node->entry = type == I_DIRECTORY ? dentry : nullptr;
@@ -2690,6 +2714,7 @@ int Filesys::Write(vfs_file* file, const void* buf, stduint count, bool request_
 	}
 	stduint bytes = fs->writfl(file->f_inode->internal_handler, Slice64 { file->f_pos, count }, (const byte*)buf);
 	const auto write_error = fs->error;
+	if (regular && fs->getFaultState() != FilesysFaultState::Healthy) AdvanceContentVersion(file->f_inode.get());
 	if (!bytes && write_error != FilesysError::Success) return -(regular && write_error == FilesysError::Overflow ? EFBIG : Filesys::GetErrorNumber(write_error));
 	if (bytes) UpdateInodeTimesUnlocked(file->f_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
 	if (!bytes && fs->getFaultState() != FilesysFaultState::Healthy) {
@@ -3052,11 +3077,13 @@ int Filesys::RemoveDirectory(const char* pathname, vfs_dentry* base, const Proce
 	const int metadata_status = RefreshInodeMetadataUnlocked(inode.get());
 	if (metadata_status < 0) return metadata_status;
 	if (!PrepareReclaimUnlocked(*inode)) return -ENOMEM;
+	// Legacy enum-only backends may leave error untouched.
+	fs->error = FilesysError::Success;
 	switch (fs->rmdir(relative.get(), inode->internal_handler)) {
 	case FilesysDirectoryRemoveResult::Success: break;
 	case FilesysDirectoryRemoveResult::NotEmpty: return -ENOTEMPTY;
 	case FilesysDirectoryRemoveResult::Unsupported: return -EOPNOTSUPP;
-	default: return -EIO;
+	default: return -(fs->error == FilesysError::Success ? EIO : Filesys::GetErrorNumber(fs->error));
 	}
 	KASSERT(DetachDentry(entry));
 	UpdateInodeTimesUnlocked(parent->d_inode.get(), FILESYS_METADATA_MODIFIED | FILESYS_METADATA_CHANGED);
@@ -3093,15 +3120,32 @@ int Filesys::Rename(const char* source, const char* destination, vfs_dentry* bas
 	while (source_name > source && source_name[-1] != '/') --source_name;
 	const stduint source_length = source_end - source_name;
 	if ((source_length == 1 && source_name[0] == '.') || (source_length == 2 && source_name[0] == '.' && source_name[1] == '.')) return -EINVAL;
+
+	// POSIX rename(): trim the destination leaf while preserving trailing-slash directory checks.
+	const stduint destination_size = StrLength(destination);
+	stduint destination_length = destination_size;
+	while (destination_length > 1 && destination[destination_length - 1] == '/') --destination_length;
+	if (destination_length == 1 && destination[0] == '/') return -EBUSY;
+	uni::UniquePtr<char[]> destination_copy;
+	const char* destination_leaf = destination;
+	if (destination_length != destination_size) {
+		destination_copy = uni::make_unique<char[]>(destination_length + 1);
+		if (!destination_copy) return -ENOMEM;
+		MemCopyN(destination_copy.get(), destination, destination_length);
+		destination_copy[destination_length] = 0;
+		destination_leaf = destination_copy.get();
+	}
+
 	vfs_dentry* destination_parent = nullptr;
 	const char* destination_name = nullptr;
-	const int parent_lookup = ResolveParentAndName(destination, destination_base, credentials, &destination_parent, &destination_name);
+	const int parent_lookup = ResolveParentAndName(destination_leaf, destination_base, credentials, &destination_parent, &destination_name);
 	if (parent_lookup < 0) return parent_lookup;
 	if (!destination_parent->d_inode || !destination_parent->d_inode->i_sb ||
 		(destination_parent->d_inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return -ENOTDIR;
 	vfs_dentry* existing_destination = nullptr;
 	const int destination_lookup = ResolveEntryPath(destination, destination_base, credentials, existing_destination);
 	if (destination_lookup < 0 && destination_lookup != -ENOENT) return destination_lookup;
+	if (destination_length != destination_size && destination_lookup < 0) return destination_lookup;
 	// Keep references inside the lock's lifetime so final reclamation cannot race namespace updates.
 	auto source_inode = source_dentry->d_inode;
 	SharedPtr<vfs_inode> target_inode;
@@ -3492,110 +3536,6 @@ stduint DevFs::writfl(void* fil_handler, Slice64 file_slice, const byte* src) {
 }
 
 // FS
-#include <c/format/filesys/FAT.h>
-#include <c/format/filesys/CD.h>
-
-
-#if CONFIG_FILESYS_UDF
-file_system_type fs_udf = { "udf", [](StorageTrait& storage, stduint dev) -> FilesysTrait* {
-		DiscPartition part(storage, dev);
-		if (part.Block_Size != 2048) {
-			return nullptr;
-		}
-		plogtrac("[UDF] probe dev=%u block=%u", dev, part.Block_Size);
-		PartitionSlice slice = part.getSlice();
-		ploginfo("[UDF] slice addr=%u len=%u type=%x", slice.address, slice.length, slice.sys_id);
-		if (slice.length == 0) {
-			ploginfo("[UDF] skip: empty slice");
-			return nullptr;
-		}
-
-		DiscPartition* p_part = new DiscPartition(storage, dev);
-		p_part->getSlice();
-		byte* sec_buf = new byte[p_part->Block_Size];
-		FilesysUDF* fs = new FilesysUDF(*p_part, sec_buf);
-
-		if (fs->loadfs()) {
-			return fs;
-		}
-
-		delete fs;
-		delete p_part;
-		return nullptr;
-	},
-	nullptr
-};
-#endif
-
-#if CONFIG_FILESYS_ISO9660
-file_system_type fs_iso9660 = { "iso9660", [](StorageTrait& storage, stduint dev) -> FilesysTrait* {
-		DiscPartition part(storage, dev);
-		if (part.Block_Size != 2048) {
-			return nullptr;
-		}
-		ploginfo("[ISO9660] probe dev=%u block=%u", dev, part.Block_Size);
-		PartitionSlice slice = part.getSlice();
-		ploginfo("[ISO9660] slice addr=%u len=%u type=%x", slice.address, slice.length, slice.sys_id);
-		if (slice.length == 0) {
-			ploginfo("[ISO9660] skip: empty slice");
-			return nullptr;
-		}
-
-		DiscPartition* p_part = new DiscPartition(storage, dev);
-		p_part->getSlice();
-		byte* sec_buf = new byte[p_part->Block_Size];
-		FilesysISO9660* fs = new FilesysISO9660(*p_part, sec_buf);
-
-		if (fs->loadfs()) {
-			return fs;
-		}
-
-		delete fs;
-		delete p_part;
-		return nullptr;
-	},
-	nullptr
-};
-#endif
-
-file_system_type fs_fat = { "fat", [](StorageTrait& storage, stduint dev) -> FilesysTrait* {
-		DiscPartition part(storage, dev);
-		if (part.getSlice().length == 0) return nullptr;
-		ClassicFilesysType sys_id = part.getSlice().sys_id;
-		auto try_fat = [&](int fat_ver) -> FilesysTrait* {
-			DiscPartition* p_part = new DiscPartition(storage, dev);
-			p_part->getSlice(); // initialize internal slice
-
-			stduint sec_size = p_part->Block_Size > 0 ? p_part->Block_Size : 512;
-			byte* fat_sec_buf = new byte[sec_size];
-			byte* fat_buf = new byte[0x1000];
-			FilesysFAT* fs = new FilesysFAT(fat_ver, *p_part, fat_sec_buf, fat_buf);
-			fs->allow_allocate = true;
-
-			if (fs->loadfs()) {
-				return fs;
-			}
-
-			delete fs;
-			delete p_part;
-			delete[] fat_buf;
-			delete[] fat_sec_buf;
-			return nullptr;
-		};
-
-		// Prefer explicit type declaration. ESP is allowed to directly try FAT.
-		if (sys_id == ClassicFilesysType::FAT12) return try_fat(12);
-		if (sys_id == ClassicFilesysType::FAT16_CHS || sys_id == ClassicFilesysType::FAT16_CHSX || sys_id == ClassicFilesysType::FAT16_LBA) return try_fat(16);
-		if (sys_id == ClassicFilesysType::FAT32_CHS || sys_id == ClassicFilesysType::FAT32_LBA) return try_fat(32);
-		if (sys_id == ClassicFilesysType::EFI_SYS) {
-			if (auto fs = try_fat(32)) return fs;
-			if (auto fs = try_fat(16)) return fs;
-			if (auto fs = try_fat(12)) return fs;
-		}
-		return nullptr;
-	},
-	nullptr
-};
 
 
 // ---- VFS Pipe Implementation ----

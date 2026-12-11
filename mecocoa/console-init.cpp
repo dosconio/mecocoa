@@ -93,9 +93,6 @@ static uni::BitmapFontEngine fallback_engine(1);
 static uni::BitmapFontEngine loader_font_engine(1);
 #endif
 
-extern UART_t com1;
-extern bool SerialCom1Available();
-extern void SerialInitializeLazyCotVttys();
 #endif
 
 
@@ -139,14 +136,15 @@ _WEAK bool Consman::Initialize() {
 		// con0_out = &Bcons[0];
 		Bcons[0].Scroll(24);
 		for0a(i, Bcons) ttys.Append(dynamic_cast<Console_t*>(&Bcons[i]));
-		for0a(i, Bcons) VTTY_Append((&Bcons[i]));
-		SerialInitializeLazyCotVttys();
+		for0a(i, Bcons) {
+			auto* tty = VTTY_Append(&Bcons[i]);
+			if (i == 0) default_vtty = tty;
+		}
+		SerialInitializeTerminals();
 		plogwarn("There is no default 800xN-8888 Video Mode");
 		return true;
 	}
-	else if (SerialCom1Available()) VTTY_Append(&com1);
-	else plogwarn("COM1 unavailable, skip serial VTTY append");
-	SerialInitializeLazyCotVttys();
+	SerialInitializeTerminals();
 
 	// config layman
 	#if !defined(_UEFI)

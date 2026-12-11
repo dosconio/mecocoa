@@ -58,11 +58,15 @@ menu "Function"
 		default y
 
 	config ENABLE_NETWORK
-		bool "(TODO) Enable Network Support"
+		bool "Enable Network Support"
+		default y
+
+	config ENABLE_DISTRIBUTED
+		bool "Enable Distributed Support"
 		default y
 
 	config ENABLE_VIRTUALIZATION
-		bool "(TODO) Enable Virtualization Support"
+		bool "Enable Virtualization Support"
 		default y
 		help
 			Enable virtual terminal tracking through process blocks.
@@ -76,6 +80,9 @@ menu "Filesys"
 	config FILESYS_UDF
 		bool "UDF"
 		default y
+	config FILESYS_EXFAT
+		bool "exFAT"
+		default n
 	endmenu
 	
 menu "Debugging"

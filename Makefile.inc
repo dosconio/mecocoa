@@ -46,6 +46,7 @@ cppfile+=$(wildcard mecocoa/*.cpp) prehost/_auxiliary.cpp $(wildcard devdriv/*.c
 	$(ulibpath)/cpp/Datype/nnode.cpp $(wildcard $(ulibpath)/cpp/Datype/nnode/*.cpp) \
 	$(ulibpath)/cpp/Device/Storage.cpp $(ulibpath)/cpp/Device/Storage/Storage-GPT.cpp \
 	$(ulibpath)/cpp/Format/Filesys/FAT.cpp $(wildcard $(ulibpath)/cpp/Format/Filesys/FAT/*.cpp) \
+	$(ulibpath)/cpp/Format/Filesys/exFAT.cpp $(wildcard $(ulibpath)/cpp/Format/Filesys/exFAT/*.cpp) \
 
 kernel_excluded_cpp+=devdriv/video/video-bochs.cpp
 kernel_excluded_cpp+=devdriv/net/e1000.cpp

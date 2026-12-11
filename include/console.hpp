@@ -15,6 +15,43 @@ extern OstreamTrait* con0_out;
 extern FramebufferInfo sys_framebuffer;
 
 extern Dchain ttys, vttys;
+extern Dnode* default_vtty;
+enum class SerialType {
+	Debug,// any character received will be treated in sysinfo_classic
+	Terminal,// will processed by a vtty-cot
+	Distributed,// Mecocoa(SMP/AMP) will become a distributed node in the computing network
+
+	// now cancelled:
+	Echo,
+
+	// todo
+	Device,// can used as a in/out device
+};
+
+// Any Serial may be chosen to output system log.
+
+class ProcessBlock;
+class SerialObject {
+	Console_t* console = nullptr;
+	SerialType type;
+	Dnode* vtty = nullptr;
+	ProcessBlock* cot = nullptr;
+	bool available = false;
+public:
+	SerialObject(Console_t* console, SerialType type) : console(console), type(type) {}
+	void SetAvailable(bool value) { available = value; }
+	bool IsAvailable() const { return available; }
+	SerialType GetType() const { return type; }
+	Console_t* GetConsole() const { return console; }
+	Dnode* GetVTTY() const { return vtty; }
+	ProcessBlock* GetCot() const { return cot; }
+	bool AttachVTTY();
+	bool MakeDefaultVTTY();
+	bool AttachTerminal();
+	void Receive(byte data);
+};
+void SerialInitializeTerminals();
+
 // tty input element: first is char (0 means none), second is keycode, first bit of char marks release
 enum {
 	_VTTY_MASK_INN_UP = 0x80,
@@ -270,7 +307,6 @@ void hand_mouse_usb(MouseGeneralMessage mmsg);
 void hand_kboard(keyboard_event_t mmsg);
 
 
-class ProcessBlock;
 class Spinlock;
 extern ProcessBlock* Bcons_pcot[TTY_NUMBER];
 ProcessBlock* EnsureCotForVtty(Dnode* tty_node, ProcessBlock** cache_slot);

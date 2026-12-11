@@ -73,6 +73,7 @@ CPP_SOURCES := \
 	mecocoa/console-init.cpp \
 	mecocoa/fileman.cpp \
 	mecocoa/filesys.cpp \
+	mecocoa/filesys-list.cpp \
 	mecocoa/graphic.cpp \
 	mecocoa/schedul.cpp \
 	archits/arm32/cortex-m/arch-schedul.cpp \

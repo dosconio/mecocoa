@@ -25,7 +25,14 @@ UNIS_UTIL_C_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.c)
 UNIS_UTIL_CPP_SRCS = $(wildcard $(UNIS_UTIL_DIR)/*.cpp)
 UNIS_UTIL_APPS = $(sort $(addprefix $(BIN_DIR)/,$(basename $(notdir $(UNIS_UTIL_C_SRCS) $(UNIS_UTIL_CPP_SRCS)))))
 
+apps=\
+	$(BIN_DIR)/test_fileop
+
 # x64 keeps the math bridge in its own libm.a
 MCCA_LIBM = -lm
 
 include subapps/Makefile.gui
+
+$(BIN_DIR)/test_fileop: subapps/_test/fileop.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK test_fileop"
+	$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
