@@ -3,6 +3,7 @@
 
 #include "console.com.hpp"
 #include <cpp/ISO_IEC_STD/pair>
+#include <cpp/atomic>
 #include <cpp/Device/_Video.hpp>
 #include <c/driver/mouse.h>
 #include <cpp/Witch/Form.hpp>
@@ -35,7 +36,8 @@ class SerialObject {
 	Console_t* console = nullptr;
 	SerialType type;
 	Dnode* vtty = nullptr;
-	ProcessBlock* cot = nullptr;
+	// Non-owning cache; process exit clears it through bindings.
+	uni::Atomic<pureptr_t> cot{nullptr};
 	bool available = false;
 public:
 	SerialObject(Console_t* console, SerialType type) : console(console), type(type) {}
@@ -44,13 +46,18 @@ public:
 	SerialType GetType() const { return type; }
 	Console_t* GetConsole() const { return console; }
 	Dnode* GetVTTY() const { return vtty; }
-	ProcessBlock* GetCot() const { return cot; }
+	ProcessBlock* GetCot() const { return static_cast<ProcessBlock*>(cot.load(uni::MemoryOrder_Acquire)); }
+	bool BindVTTY(Dnode* node);
+	void EnsureCot();
 	bool AttachVTTY();
 	bool MakeDefaultVTTY();
 	bool AttachTerminal();
 	void Receive(byte data);
+	void Receive(const byte* data, stduint length);
 };
 void SerialInitializeTerminals();
+SerialObject& SerialRiscvUART0();
+SerialObject& SerialSTM32H7UART1();
 
 // tty input element: first is char (0 means none), second is keycode, first bit of char marks release
 enum {
@@ -66,6 +73,7 @@ struct vtty_type_t {
 	stduint id = 0; // Fixed TTY ID from Bitmap
 };
 Dnode* VTTY_Append(Console_t* con);
+ProcessBlock* VTTY_EnsureTerminalShell(Dnode* tty_node, uni::Atomic<pureptr_t>* cache_slot);
 inline static uni::Queue<uni::Pair<byte, byte>>* VTTY_INNQ(Dnode* nod) {
 	if (!nod || !nod->type) return nullptr;
 	auto& block = *(vtty_type_t*)nod->type;
@@ -308,8 +316,7 @@ void hand_kboard(keyboard_event_t mmsg);
 
 
 class Spinlock;
-extern ProcessBlock* Bcons_pcot[TTY_NUMBER];
-ProcessBlock* EnsureCotForVtty(Dnode* tty_node, ProcessBlock** cache_slot);
+extern uni::Atomic<pureptr_t> Bcons_pcot[TTY_NUMBER];
 ProcessBlock* Bcons_EnsureCot(unsigned tty_no);
 
 void Global_CleanProcessForms(ProcessBlock* pb);

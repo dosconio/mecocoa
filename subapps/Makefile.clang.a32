@@ -42,6 +42,19 @@ apps=\
 	$(BIN_DIR)/ls \
 	$(BIN_DIR)/echo \
 	$(BIN_DIR)/cat \
+	$(BIN_DIR)/cp \
+	$(BIN_DIR)/clear \
+	$(BIN_DIR)/grep \
+	$(BIN_DIR)/mkdir \
+	$(BIN_DIR)/mv \
+	$(BIN_DIR)/pwd \
+	$(BIN_DIR)/rm \
+	$(BIN_DIR)/sleep \
+	$(BIN_DIR)/whoami \
+	$(BIN_DIR)/id \
+	$(BIN_DIR)/netinfo \
+	$(BIN_DIR)/testudp \
+	$(BIN_DIR)/testtcp \
 	$(BIN_DIR)/sysc \
 	$(BIN_DIR)/playmzk \
 	$(BIN_DIR)/playmov \
@@ -84,6 +97,71 @@ $(BIN_DIR)/echo: $(UNISYM_UTILITIES_DIR)/echo.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 
 $(BIN_DIR)/cat: $(UNISYM_UTILITIES_DIR)/cat.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK cat (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/cp: $(UNISYM_UTILITIES_DIR)/cp.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK cp (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/clear: $(UNISYM_UTILITIES_DIR)/clear.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK clear (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/grep: $(UNISYM_UTILITIES_DIR)/grep.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK grep (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/mkdir: $(UNISYM_UTILITIES_DIR)/mkdir.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK mkdir (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/mv: $(UNISYM_UTILITIES_DIR)/mv.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK mv (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/pwd: $(UNISYM_UTILITIES_DIR)/pwd.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK pwd (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/rm: $(UNISYM_UTILITIES_DIR)/rm.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK rm (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/sleep: $(UNISYM_UTILITIES_DIR)/sleep.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK sleep (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/whoami: $(UNISYM_UTILITIES_DIR)/whoami.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK whoami (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/id: $(UNISYM_UTILITIES_DIR)/id.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK id (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/netinfo: subapps/netinfo.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK netinfo (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/testudp: subapps/testudp.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK testudp (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/testtcp: subapps/testtcp.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK testtcp (NoMMU PIE)"
 	@mkdir -p $(BIN_DIR)
 	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
 

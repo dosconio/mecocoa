@@ -190,13 +190,13 @@ namespace uni {
 	}
 
 	static void RecordSocketTimeoutError() {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		Devsman::RecordSocketError(Devsman::NetSocketErrorSource::Timeout);
 		#endif
 	}
 
 	static void RecordSocketShutdownError() {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		Devsman::RecordSocketError(Devsman::NetSocketErrorSource::Shutdown);
 		#endif
 	}
@@ -206,7 +206,7 @@ namespace uni {
 		if (!socket->is_bound || (!socket->is_connected && !socket->is_connecting)) return true;
 		if (socket->type != Network::SocketType::Stream ||
 			socket->protocol != Network::SocketProtocol::TCP) return false;
-		#if (_MCCA & 0xFF00) != 0x8600
+		#if !CONFIG_ENABLE_NETWORK
 		return false;
 		#else
 		Network::TCPConnectionContext context{
@@ -223,7 +223,7 @@ namespace uni {
 
 	static bool IsLocalBindIPv4AddressAllowed(const Network::IPv4Address& address) {
 		if (address.isZero()) return true;
-		#if (_MCCA & 0xFF00) != 0x8600
+		#if !CONFIG_ENABLE_NETWORK
 		return false;
 		#else
 		syscall_net_route_ipv4_t route{};
@@ -3658,7 +3658,7 @@ int Filesys::BindSocket(vfs_file* file, const Network::SocketAddress& address) {
 
 	const auto& ipv4 = reinterpret_cast<const Network::SocketAddressIPv4&>(address);
 	if (!IsLocalBindIPv4AddressAllowed(ipv4.address)) return -1;
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)ipv4;
 	return -1;
 	#else
@@ -3721,7 +3721,7 @@ int Filesys::ListenSocket(vfs_file* file, stduint backlog) {
 		socket->protocol != Network::SocketProtocol::TCP) return -1;
 	if (!socket->local_ipv4.port) return -1;
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)backlog;
 	return -1;
 	#else
@@ -3758,7 +3758,7 @@ static void SleepSocketPollStep(stduint start_tick, stduint timeout_ms) {
 
 static bool RefreshTcpConnect(SocketHandle* socket) {
 	if (!socket || !socket->is_connecting) return socket && socket->is_connected;
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	return false;
 	#else
 	Network::TCPConnectionContext context{
@@ -3791,7 +3791,7 @@ int Filesys::AcceptSocket(vfs_file* file, vfs_file** out_file,
 	if (socket->protocol != Network::SocketProtocol::TCP &&
 		socket->protocol != Network::SocketProtocol::Default) return -1;
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)address;
 	(void)address_length;
 	return -1;
@@ -3867,7 +3867,7 @@ int Filesys::ConnectSocket(vfs_file* file, const Network::SocketAddress& address
 	const auto& target = reinterpret_cast<const Network::SocketAddressIPv4&>(address);
 	if (!target.port || target.address.isZero()) return -1;
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)target;
 	return -1;
 	#else
@@ -3981,7 +3981,7 @@ int Filesys::SendSocket(vfs_file* file, const void* payload, stduint length, con
 		}
 		if (socket->protocol != Network::SocketProtocol::TCP &&
 			socket->protocol != Network::SocketProtocol::Default) return -1;
-		#if (_MCCA & 0xFF00) != 0x8600
+		#if !CONFIG_ENABLE_NETWORK
 		(void)payload;
 		(void)length;
 		return -1;
@@ -4095,7 +4095,7 @@ int Filesys::SendSocket(vfs_file* file, const void* payload, stduint length, con
 		return -1;
 	}
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)payload;
 	(void)length;
 	return -1;
@@ -4145,7 +4145,7 @@ int Filesys::RecvSocket(vfs_file* file, void* payload, stduint capacity,
 		if (socket->protocol != Network::SocketProtocol::TCP &&
 			socket->protocol != Network::SocketProtocol::Default) return -1;
 		if (!capacity) return 0;
-		#if (_MCCA & 0xFF00) != 0x8600
+		#if !CONFIG_ENABLE_NETWORK
 		(void)payload;
 		(void)capacity;
 		(void)address;
@@ -4226,7 +4226,7 @@ int Filesys::RecvSocket(vfs_file* file, void* payload, stduint capacity,
 	if (socket->protocol != Network::SocketProtocol::UDP &&
 		socket->protocol != Network::SocketProtocol::Default) return -1;
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)payload;
 	(void)capacity;
 	(void)address;
@@ -4328,7 +4328,7 @@ int Filesys::Poll(vfs_file* file, stduint events, stduint* revents) {
 	if (socket->type == Network::SocketType::Stream) {
 		if (socket->protocol != Network::SocketProtocol::TCP &&
 			socket->protocol != Network::SocketProtocol::Default) return -1;
-		#if (_MCCA & 0xFF00) != 0x8600
+		#if !CONFIG_ENABLE_NETWORK
 		(void)events;
 		return -1;
 		#else
@@ -4399,7 +4399,7 @@ int Filesys::Poll(vfs_file* file, stduint events, stduint* revents) {
 	if (socket->protocol != Network::SocketProtocol::UDP &&
 		socket->protocol != Network::SocketProtocol::Default) return -1;
 
-	#if (_MCCA & 0xFF00) != 0x8600
+	#if !CONFIG_ENABLE_NETWORK
 	(void)events;
 	return -1;
 	#else
@@ -4444,7 +4444,7 @@ int Filesys::GetSocketAddress(vfs_file* file, bool peer,
 	}
 	else {
 		if (socket->is_bound) endpoint = socket->local_ipv4;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		if (endpoint.address.isZero() && (socket->flags & SocketHandleFlagLocalAddressAuto)) {
 			syscall_net_route_ipv4_t route{};
 			syscall_net_interface_ipv4_t iface{};
@@ -4548,7 +4548,7 @@ int Filesys::GetSocketOption(vfs_file* file, stduint level, stduint option_name,
 	case syscall_net_socket_option_error: {
 		if (socket->is_connecting) RefreshTcpConnect(socket);
 		*value = socket->last_error;
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		bool has_tcp_error = false;
 		if (!*value &&
 			socket->domain == Network::SocketDomain::IPv4 &&
@@ -4605,7 +4605,7 @@ int Filesys::ShutdownSocket(vfs_file* file, stduint how) {
 		if (!(socket->flags & SocketHandleFlagWriteShutdown)) {
 			if (socket->type == Network::SocketType::Stream &&
 				socket->protocol == Network::SocketProtocol::TCP) {
-				#if (_MCCA & 0xFF00) == 0x8600
+				#if CONFIG_ENABLE_NETWORK
 				Network::TCPConnectionContext context{
 					{ socket->local_ipv4.address, socket->local_ipv4.port },
 					{ socket->remote_ipv4.address, socket->remote_ipv4.port },
@@ -4623,7 +4623,7 @@ int Filesys::ShutdownSocket(vfs_file* file, stduint how) {
 			if (socket->type == Network::SocketType::Stream &&
 				socket->protocol == Network::SocketProtocol::TCP &&
 				socket->is_connected) {
-				#if (_MCCA & 0xFF00) == 0x8600
+				#if CONFIG_ENABLE_NETWORK
 				Network::TCPConnectionContext context{
 					{ socket->local_ipv4.address, socket->local_ipv4.port },
 					{ socket->remote_ipv4.address, socket->remote_ipv4.port },
@@ -4960,7 +4960,7 @@ int Filesys::CloseSocket(vfs_file* file) {
 	delete file;
 
 	if (destroy) {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if CONFIG_ENABLE_NETWORK
 		if (domain == Network::SocketDomain::IPv4 &&
 			is_bound && protocol == Network::SocketProtocol::UDP && local_ipv4.port) {
 			Devsman::CloseUdpPort(local_ipv4.port, udp_inbox_id);

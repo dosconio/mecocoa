@@ -1,6 +1,6 @@
 ## 2026-12-11
 
-- RV32 在 `prehost/_auxiliary.cpp` 补充 64 位左右移编译器辅助函数，仅 `_OPT_RISCV32` 架构启用，不依赖外部运行库。
+- 统一 x86/x64、STM32H7 与 RISC-V 串口输入经 `SerialObject::Receive()` 按 `SerialType` 处理；不新增 RX 队列或串口事件。
 
 ## 2026-12-10
 

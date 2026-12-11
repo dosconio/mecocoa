@@ -62,6 +62,62 @@ Dnode* VTTY_Append(Console_t* con) {
 
 	return p;
 }
+
+ProcessBlock* VTTY_EnsureTerminalShell(Dnode* tty_node, uni::Atomic<pureptr_t>* cache_slot) {
+	if (!tty_node || !tty_node->type || !cache_slot) return nullptr;
+	auto* cached = static_cast<ProcessBlock*>(cache_slot->load(uni::MemoryOrder_Acquire));
+	if (cached) return cached;
+
+	auto is_regular_file = [](const char* path) {
+		vfs_file* file = nullptr;
+		if (Filesys::Open(path, O_RDONLY, &file) < 0) return false;
+		const bool regular = file && file->f_inode &&
+			(file->f_inode->i_mode & I_TYPE_MASK) == I_REGULAR;
+		if (file) Filesys::Close(file);
+		return regular;
+	};
+	String runtime_path;
+	const char* image_path = nullptr;
+	#if (_MCCA & 0xFF00) == 0x1000
+	image_path = "/md0/lpa.elf";
+	if (!is_regular_file(image_path)) return nullptr;
+	#elif defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x8600
+	if (is_regular_file("/md0/cot")) image_path = "/md0/cot";
+	else {
+		const auto& root = Filesys::GetSystemRuntimeRootPath();
+		if (!root.getByteCount()) return nullptr;
+		runtime_path = String::newFormat("%s/apps/cot", root.reference());
+		if (!is_regular_file(runtime_path.reference())) return nullptr;
+		image_path = runtime_path.reference();
+	}
+	#else
+	return nullptr;
+	#endif
+
+	ProcessBlock* process = Taskman::CreateFile(image_path, RING_U, Task_Kernel, nullptr, false);
+	if (!process) return nullptr;
+	bool standards_ready;
+	{
+		auto focus_tty = process->focus_tty.Lock();
+		*focus_tty = tty_node;
+		const stdsint stdin_fd = process->Open("/dev/tty", O_RDWR);
+		const stdsint stdout_fd = process->Open("/dev/tty", O_RDWR);
+		const stdsint stderr_fd = process->Open("/dev/tty", O_RDWR);
+		standards_ready = stdin_fd == 0 && stdout_fd == 1 && stderr_fd == 2;
+	}
+	if (!standards_ready || !process->BindReference(cache_slot)) {
+		Taskman::DiscardUnstartedProcess(process);
+		return nullptr;
+	}
+	Taskman::Append(process);
+	auto* terminal = (vtty_type_t*)tty_node->type;
+	terminal->master_pid = process->pid;
+	terminal->proc_group.Append(process->pid);
+	// Publish the runnable thread only after the cache and terminal ownership are ready.
+	Taskman::AppendThread(process->main_thread);
+	return process;
+}
+
 Dchain vttys = { VTTY_Free };// offs->ConT*, type->vtty_type_t
 Dnode* default_vtty = nullptr; // This must never point to a Distributed SerialObject's VTTY.
 

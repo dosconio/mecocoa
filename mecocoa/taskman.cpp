@@ -244,6 +244,50 @@ auto Taskman::AllocateTask() -> ProcessBlock* {
 	return ppb;
 }
 
+bool ProcessBlock::BindReference(uni::Atomic<pureptr_t>* slot) {
+	if (!slot) return false;
+	auto references = bindings.Lock();
+	stduint index = 0;
+	while (index < references->Count() && (*references)[index] != slot) ++index;
+	const bool registered = index < references->Count();
+	if (!registered && !references->Append(slot)) return false;
+
+	bool published = false;
+	{
+		SpinlockLocal guard(&scheduler_lock);
+		if (state == State::Active) {
+			pureptr_t expected = nullptr;
+			published = slot->compare_exchange(expected, static_cast<pureptr_t>(this), uni::MemoryOrder_Acq_Rel, uni::MemoryOrder_Acquire);
+			if (!published && expected == static_cast<pureptr_t>(this)) published = true;
+		}
+	}
+	if (!published && !registered) references->Remove(index);
+	return published;
+}
+
+void ProcessBlock::UnbindReference(uni::Atomic<pureptr_t>* slot) {
+	if (!slot) return;
+	auto references = bindings.Lock();
+	for (stduint index = 0; index < references->Count(); ++index) {
+		if ((*references)[index] != slot) continue;
+		pureptr_t expected = static_cast<pureptr_t>(this);
+		slot->compare_exchange(expected, nullptr, uni::MemoryOrder_Acq_Rel, uni::MemoryOrder_Acquire);
+		references->Remove(index);
+		return;
+	}
+}
+
+void ProcessBlock::InvalidateBindings() {
+	auto references = bindings.Lock();
+	for (stduint index = 0; index < references->Count(); ++index) {
+		auto* slot = (*references)[index];
+		if (!slot) continue;
+		pureptr_t expected = static_cast<pureptr_t>(this);
+		slot->compare_exchange(expected, nullptr, uni::MemoryOrder_Acq_Rel, uni::MemoryOrder_Acquire);
+	}
+	references->Clear();
+}
+
 void ProcessBlock::Release(ProcessBlock* pb) {
 	if (!pb) return;
 	KASSERT(pb->ref_count > 0);
@@ -540,6 +584,7 @@ static void _Exit_Cleanup(stduint pid)
 		if (ppb->state == ProcessBlock::State::Invalid) return;
 		ppb->state = ProcessBlock::State::Invalid;
 	}
+	ppb->InvalidateBindings();
 	// Force-release mutexes and wake any waiters so they don't deadlock.
 	// Directly clearing locked=0 without waking waiters leaves them
 	// permanently stuck in the Mutex wait_queue.
@@ -841,6 +886,8 @@ bool Taskman::Exit(ProcessBlock* p, stdsint exit_code)
 			Systime::CancelThreadTimers(th->timer_state);
 		}
 	}
+	// Exit invalidates caches even when the process remains a zombie.
+	p->InvalidateBindings();
 
 	const auto pid = p->getID();
 	auto parent_pid = p->parent_id;

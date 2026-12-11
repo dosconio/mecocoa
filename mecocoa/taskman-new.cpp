@@ -1020,8 +1020,15 @@ ProcessBlock* Taskman::CreateFile(const char* path, byte ring, stduint parent, v
 }
 
 // The new image is not yet on the task or thread chain.
-static void DiscardUnstartedImage(ProcessBlock* process) {
+void Taskman::DiscardUnstartedProcess(ProcessBlock* process) {
 	if (!process) return;
+	process->InvalidateBindings();
+	stduint file_count;
+	{
+		auto files = process->fileman.Lock();
+		file_count = files->pfiles.Count();
+	}
+	for (stduint index = 0; index < file_count; ++index) process->Close(index);
 	ThreadBlock* thread = process->main_thread;
 	#if CONFIG_ENABLE_MMU
 	void* user_stack = thread ?
@@ -1086,7 +1093,7 @@ ProcessBlock* Taskman::Exec(ProcessBlock* parent_pb, rostr usr_fullpath, char** 
 	stduint new_sp = Taskman::SetupStack(new_pb, parent_pb, usr_argv, usr_envp,
 		info.entry, info.phdr, info.phnum, info.phent);
 	if (!new_sp) {
-		DiscardUnstartedImage(new_pb);
+		DiscardUnstartedProcess(new_pb);
 		return nullptr;
 	}
 
@@ -1157,7 +1164,7 @@ ProcessBlock* Taskman::Exec(ProcessBlock* parent_pb, rostr usr_fullpath, char** 
 		for (stduint fd = 0; fd < numsof(standard_cloned); fd++) {
 			if (standard_cloned[fd]) new_pb->Close(fd);
 		}
-		DiscardUnstartedImage(new_pb);
+		DiscardUnstartedProcess(new_pb);
 		return nullptr;
 	}
 	#endif
@@ -1213,7 +1220,7 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 	const stduint new_sp = Taskman::SetupStack(replacement, current_pb,
 		usr_argv, usr_envp, info.entry, info.phdr, info.phnum, info.phent);
 	if (!new_sp) {
-		DiscardUnstartedImage(replacement);
+		DiscardUnstartedProcess(replacement);
 		return nullptr;
 	}
 
@@ -1296,10 +1303,10 @@ ProcessBlock* Taskman::Exet(ProcessBlock* current_pb, rostr usr_fullpath,
 		}
 	}
 	if (!old_image_released) {
-		DiscardUnstartedImage(replacement);
+		DiscardUnstartedProcess(replacement);
 		return nullptr;
 	}
-	DiscardUnstartedImage(replacement);
+	DiscardUnstartedProcess(replacement);
 
 	{
 		extern Spinlock comm_lock;

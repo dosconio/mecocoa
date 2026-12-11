@@ -99,6 +99,7 @@ enum class FilemanMsg {
 	USB_MSC_UNMOUNT, // Unmount a USB mass-storage device.
 	LOAD_DRIVER_FILE, // Load a driver image.
 	INITIALIZE_FREETYPE, // Initialize the font library.
+	START_SERIAL_COT, // Start a shell for a serial terminal.
 
 	EXTEND, // Execute FILE operations; [operation, argument, request].
 	TEMP, // Run temporary diagnostics.

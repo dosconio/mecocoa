@@ -36,9 +36,12 @@ void _entry()
 
 	IC.Reset();
 	// UART0
+	default_vtty = VTTY_Append((&Console));
+	auto& uart0_serial = SerialRiscvUART0();
+	uart0_serial.SetAvailable(true);
+	uart0_serial.BindVTTY(default_vtty);
 	UART0.enInterrupt();
 	UART0.setInterruptPriority(1, nil);
-	default_vtty = VTTY_Append((&Console));
 
 	if constexpr(0) {
 		plogwarn("levstack offset size:%u addr:%u", offsetof(ThreadBlock, stack_size), offsetof(ThreadBlock, stack_levladdr));

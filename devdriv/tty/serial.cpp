@@ -29,6 +29,12 @@ Send 0x3FA (FCR) 0xC7（Enable and Clear FIFO）,  Read 0x3FA MS2B (IIR)。
 
 void sysinfo_classic(OstreamTrait& com1, byte func);
 
+bool SerialObject::BindVTTY(Dnode* node) {
+	if (!available || type == SerialType::Distributed || !node) return false;
+	vtty = node;
+	return true;
+}
+
 bool SerialObject::AttachVTTY() {
 	if (!available || type == SerialType::Distributed || !console) return false;
 	if (vtty) return true;
@@ -47,27 +53,56 @@ bool SerialObject::AttachTerminal() {
 	return AttachVTTY();
 }
 
-void SerialObject::Receive(byte data) {
+void SerialObject::EnsureCot() {
+	if (type != SerialType::Terminal || !vtty) return;
+	// The helper publishes the cache; assigning its return could restore an exited process.
+	VTTY_EnsureTerminalShell(vtty, &cot);
+}
+
+void SerialObject::Receive(byte data) { Receive(&data, 1); }
+
+void SerialObject::Receive(const byte* data, stduint length) {
+	if (!data || !length) return;
 	switch (type) {
 	case SerialType::Debug:
 		if (!console) return;
-		if (data == '\r') console->OutFormat("\n");
-		console->OutFormat("%c", data);
-		sysinfo_classic(*console, data);
+		for (stduint index = 0; index < length; ++index) {
+			const byte ch = data[index];
+			if (ch == '\r') console->OutFormat("\n");
+			console->OutFormat("%c", ch);
+			sysinfo_classic(*console, ch);
+		}
 		break;
 	case SerialType::Terminal:
+	{
 		if (!vtty) return;
-		#if (_MCCA & 0xFF00) == 0x8600
-		if (!cot) {
-			if (data == '\r') console->OutFormat("\n");
-			console->OutFormat("%c", data);
+		auto* q = VTTY_INNQ(vtty);
+		bool has_input = false;
+		bool interrupt_foreground = false;
+		for (stduint index = 0; index < length; ++index) {
+			byte ch = data[index];
+			if (ch == 0x03) {
+				interrupt_foreground = true;
+				continue;
+			}
+			if (ch == '\r') ch = '\n';
+			else if (ch == 127) ch = '\b';
+			if (q) q->Enqueue({ch, 0});
+			has_input = true;
 		}
-		#endif
-		if (auto* q = VTTY_INNQ(vtty)) q->Enqueue({data == '\r' ? '\n' : data, 0});
-		#if (_MCCA & 0xFF00) == 0x8600
-		cot = EnsureCotForVtty(vtty, &cot);
-		#endif
+		// Handle terminal actions once after the input batch has been queued.
+		if (interrupt_foreground) Consman::InterruptForeground(vtty, true);
+		if (!has_input) break;
+		Consman::WakeBlockedWaitersDeferred();
+		if (!GetCot()) {
+			// One-shot delivery runs from Devsman and loads the shell in Fileman.
+			if (!Systime::AppendDriverMessage(1, Task_FileSys, _IMM(FilemanMsg::START_SERIAL_COT), reinterpret_cast<stduint>(this))) {
+				// Input remains queued; a later character or boot compensation can retry.
+				return;
+			}
+		}
 		break;
+	}
 	case SerialType::Distributed:
 	case SerialType::Echo:
 	case SerialType::Device:
@@ -177,9 +212,6 @@ namespace {
 	void handle_serial_input(LegacyComPort& port) {
 		const uint8 data = serial_in_byte(port);
 		port.object->Receive(data);
-		if (port.object->GetType() == SerialType::Terminal) {
-			Consman::WakeBlockedWaitersDeferred();
-		}
 	}
 
 	void drain_serial_interrupts(stduint irq) {
@@ -352,22 +384,21 @@ namespace {
 	SerialObject serial_xart1(&XART1, SerialType::Terminal);
 }
 
+SerialObject& SerialSTM32H7UART1() {
+	return serial_xart1;
+}
+
 // Runs from the USART1 vector, which calls the handler installed by XART1.setInterrupt.
 void Handint_XART1() {
+	byte buffer[32];
 	// USART_ISR_RXNE; reading RDR is what clears it, so drain until it is empty
-	bool interrupt_foreground = false;
-	while (XART1[XARTReg::ISR].bitof(5)) {
-		byte data = (byte)((uint16)XART1[XARTReg::RDR] & 0xFF);
+	while (XART1[XARTReg::ISR] & USART_ISR_RXNE) {
+		stduint count = 0;
+		while (count < sizeof(buffer) && (XART1[XARTReg::ISR] & USART_ISR_RXNE))
+			buffer[count++] = (byte)((uint16)XART1[XARTReg::RDR] & 0xFF);
 		if (!serial_xart1.GetVTTY()) continue;// no TTY yet: drop it, but keep RXNE cleared
-		if (data == 0x03) {
-			interrupt_foreground = true;
-			continue;
-		}
-		serial_xart1.Receive(data);
+		serial_xart1.Receive(buffer, count);
 	}
-	if (!serial_xart1.GetVTTY()) return;
-	if (interrupt_foreground) Consman::InterruptForeground(serial_xart1.GetVTTY(), true);
-	Consman::WakeBlockedWaitersDeferred();
 }
 
 void R_XART1_INIT() {
@@ -381,6 +412,16 @@ void R_XART1_INIT() {
 	#if defined(_MCU_STM32H7x)
 	RegisterXarts();
 	#endif
+}
+
+#elif (_MCCA & 0xFF00) == 0x1000
+
+namespace {
+	SerialObject serial_uart0(&UART0, SerialType::Terminal);
+}
+
+SerialObject& SerialRiscvUART0() {
+	return serial_uart0;
 }
 
 #endif

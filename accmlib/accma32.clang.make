@@ -143,6 +143,7 @@ $(cppobjs):
 
 $(dest_obj)/_cx_Cache.o: XFLAGS_STA += -O0
 $(dest_obj)/_cx_Cache.pic.o: XFLAGS_PIC += -O0
+$(dest_obj)/_cx_lib_network.pic.o: XFLAGS_PIC += -fno-threadsafe-statics
 $(dest_obj)/_cx_stream.o: XFLAGS_STA += -O0
 $(dest_obj)/_cx_stream.pic.o: XFLAGS_PIC += -O0
 $(dest_obj)/_cx_mempool.o: XFLAGS_STA += -O0

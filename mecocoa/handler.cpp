@@ -931,20 +931,7 @@ void external_interrupt_handler()
 	if (irq == IRQ_UART0) {
 		int ch;
 		UART0 >> ch;
-		// UART0 << ch;
-		
-		auto p_vtty = vttys[Consman::current_screen_TTY];
-		if (!p_vtty) {
-			plogerro("assert p_vtty");
-		}
-		if (ch == '\r') ch = '\n';
-		else if (ch == 127) {
-			// VTTY_INNQ(p_vtty)->OutChar('\b');
-			// VTTY_INNQ(p_vtty)->OutChar(' ');
-			ch = '\b';
-		}
-		VTTY_INNQ(p_vtty)->Enqueue({(byte)ch, 0});
-		Consman::WakeBlockedWaitersDeferred();
+		SerialRiscvUART0().Receive((byte)ch);
 	}
 	else if (irq) {
 		plogerro("not considered interrupt %d\n", irq);

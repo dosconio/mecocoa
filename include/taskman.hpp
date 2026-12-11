@@ -379,6 +379,16 @@ public: // UIConsole
 public: // Signals
 	MutexBlock<ProcSignals> signals;
 
+public: // Binding
+	// Entries are addresses of atomic pointer slots, not owning references.
+	MutexBlock<uni::Vector<uni::Atomic<pureptr_t>*>> bindings;// all these pointers will be set to nullptr when process exit
+	// Caller retains this process; the slot stays alive until unbound or invalidated.
+	bool BindReference(uni::Atomic<pureptr_t>* slot);
+	// Unregister before destroying or rebinding the slot.
+	void UnbindReference(uni::Atomic<pureptr_t>* slot);
+	// Called outside scheduler_lock when exit begins and before final cleanup.
+	void InvalidateBindings();
+	
 public:
 	ProcessBlock() = default;
 	auto Open(rostr pathname, int flags, stduint mode = 0666, int directory_fd = AT_FDCWD) -> stdsint;
@@ -668,6 +678,8 @@ public:
 	static auto
 		ExitCurrent(stduint code) -> bool;// call by syscall but taskman
 public:// taskman
+	// Only for images that have not been added to the process or thread chains.
+	static void DiscardUnstartedProcess(ProcessBlock* process);
 	static void Idle();
 	static bool
 		Exit(ProcessBlock* pb, stdsint exit_code);

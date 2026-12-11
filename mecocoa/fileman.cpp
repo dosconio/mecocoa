@@ -734,9 +734,10 @@ static void _TryStartUserApp() {
 		else plogerro("[Fileman] no runtime root, the user app is not started");
 		return;
 	}
+	auto& serial = SerialSTM32H7UART1();
+	if (auto* input = VTTY_INNQ(serial.GetVTTY()); input && !input->isEmpty()) serial.EnsureCot();
 	Consman_InitializeFreeType();
 	_StartUserApp(runtime_root, "ribbon", false);
-	_StartUserApp(runtime_root, "cot", true);
 }
 #endif
 
@@ -913,11 +914,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			#endif
 
 			#elif (_MCCA & 0xFF00) == 0x1000
-			ProcessBlock* p;
-			p = Taskman::CreateFile(("/md0/lpa.elf"), RING_U, Task_Kernel, nullptr, false);
-			p->OpenStandards(default_vtty);
-			Taskman::Append(p);
-			Taskman::AppendThread(p->main_thread);
+			// The terminal application is started by the first UART0 input.
 
 			#elif defined(_MCU_STM32H7x)
 			// The virtual root is absent on this first bootstrap, the helper re-arms TEST in that case
@@ -1369,6 +1366,15 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			Consman_InitializeFreeType();
 			break;
 		#endif
+		case FilemanMsg::START_SERIAL_COT:
+		{
+			// DriverMessage timers are dispatched by the Devsman service.
+			if (sig_src != Task_Devsman) break;
+			auto* serial = reinterpret_cast<SerialObject*>(to_args[0]);
+			if (!serial || !serial->IsAvailable() || serial->GetType() != SerialType::Terminal || !serial->GetVTTY()) break;
+			serial->EnsureCot();
+			break;
+		}
 		case FilemanMsg::EXTEND:
 		{
 			stdsint status = -ESRCH;
