@@ -2819,6 +2819,17 @@ stdsint Filesys::Ctrl(vfs_file* file, stduint cmd, void* args) {
 	return node ? Devsman::Ctrl(node, cmd, args, file->f_mode) : -1;
 }
 
+DeviceNode* Filesys::GetDeviceTreeNode(vfs_file* file) {
+	if (!file || !file->f_inode) return nullptr;
+	MutexLocal guard(&vfs_lock);
+	auto* inode = file->f_inode.get();
+	if (GetInodeFilesystem(inode) != &global_devtreefs_driver) return nullptr;
+	if ((inode->i_mode & I_TYPE_MASK) != I_DIRECTORY) return nullptr;
+	auto* handle = static_cast<DeviceTreeHandle*>(inode->internal_handler);
+	// A zero marker denotes a node directory; root and property handles use other markers.
+	return handle && handle->marker == 0 ? handle->node : nullptr;
+}
+
 int Filesys::Close(vfs_file* file) {
 	if (!file || !file->f_inode) return -1;
 	if ((file->f_inode->i_mode & I_TYPE_MASK) == I_NAMED_PIPE) {

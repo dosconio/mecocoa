@@ -21,6 +21,9 @@ enum {
 	Task_ConsoleVideo,// [inner of Task_Console] manage mice and GUI
 	Task_FileSys,
 	Task_Devsman,
+	#if CONFIG_ENABLE_DISTRIBUTED
+	Task_Distrib,
+	#endif
 	#if CONFIG_ENABLE_NETWORK
 	Task_Net_Serv,
 	#endif

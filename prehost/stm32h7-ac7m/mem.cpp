@@ -252,14 +252,7 @@ bool Memory::initialize(stduint eax, byte* ebx) {
 	uni_default_allocator = &mempool;
 	uni_hostenv_allocator = &mempool;
 	if (!_mpu_sdram_normal()) return false;
-	L1C.enAbleICacheAll();// I-Cache only: it caches flash fetches, and DMA never touches instruction traffic
 
-	L1C.enAbleDCacheAll();// SDRAM is write-back; the frame buffer stays non-cacheable
-	__DSB();
-	__ISB();
-	XART1.OutFormat("CCR=%08X line=%u ic=%u dc=%u\r\n",
-		(unsigned)SCB->CCR, (unsigned)L1C.getDCacheLineSize(),
-		(unsigned)((SCB->CCR >> 17) & 1), (unsigned)((SCB->CCR >> 16) & 1));
 	return true;
 }
 

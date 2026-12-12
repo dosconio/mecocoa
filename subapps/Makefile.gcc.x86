@@ -53,6 +53,7 @@ all: $(BIN_DIR) \
 	$(BIN_DIR)/viewpic \
 	$(BIN_DIR)/playmzk \
 	$(BIN_DIR)/playmov \
+	$(BIN_DIR)/chserial \
 	$(BIN_DIR)/ribbon \
 	\
 
@@ -133,6 +134,10 @@ $(BIN_DIR)/playmov: subapps/playmov.cpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
 	@echo "MK playmov"
 	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ subapps/playmov.cpp $(MCCA_X86_LDLIBS)
 
+
+$(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.com.hpp include/console.hpp $(wildcard include/autoconf.h) $(MCCA_X86_CRT0) $(MCCA_X86_LIBC) | $(BIN_DIR)
+	@echo "MK chserial"
+	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ $< $(MCCA_X86_LDLIBS)
 
 $(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)
 	@echo "MK ribbon"

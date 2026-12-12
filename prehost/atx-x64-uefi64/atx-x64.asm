@@ -53,7 +53,7 @@ EXTERN _ZN6Memory9clear_bssEv
 EXTERN _preprocess
 EXTERN grub_bootstrap
 
-EXTERN mecocoa
+EXTERN mecocoa0
 EXTERN PG_PUSH, PG_POP
 
 GLOBAL _entry
@@ -91,7 +91,7 @@ _entry:
     CALL _preprocess                    ; Inside: RSP = 16N - 8 (Correct)
     POP  RAX                            ; Remove dummy
     POP  RDI                            ; Restore argument
-    CALL mecocoa                        ; Inside: RSP = 16N - 8 (Correct)
+    CALL mecocoa0                        ; Inside: RSP = 16N - 8 (Correct)
     LUP: HLT
     JMP  LUP
 %else
@@ -99,7 +99,7 @@ _entry:
 	CALL EnableSSE
 	CALL _ZN6Memory9clear_bssEv; Memory::clear_bss
 	CALL _preprocess
-	CALL mecocoa
+	CALL mecocoa0
 	LUP: HLT
 	JMP  LUP
 GLOBAL CallCo16

@@ -37,6 +37,12 @@ LOGO+r 切换分辨率
 
 **网络** (QEMU, flap32)
 
+Default parameter when DHCP is not available:
+
+IP  ： 10.  0.  2.15
+MASK：255.255.255.0
+GATE： 10.  0.  2.1
+
 ```bash
 # [TAP-Net]
 #	-netdev tap,id=e1000net,ifname=tap0,script=no,downscript=no \

@@ -9,6 +9,7 @@ apps += \
 	$(BIN_DIR) \
 	$(BIN_DIR)/init \
 	$(BIN_DIR)/cot \
+	$(BIN_DIR)/chserial \
 	$(BIN_DIR)/ribbon \
 	$(UNIS_UTIL_APPS) \
 
@@ -57,6 +58,10 @@ $(BIN_DIR)/cot: $(wildcard $(uherpath)/COTLAB/src/*.cpp) $(LIBNATIVE) $(MCCA_CRT
 	@echo "MK appshell"
 	$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $(uherpath)/COTLAB/src/*.cpp \
 		$(MCCA_LDLIBS) $(MCCA_LIBM)
+
+$(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.com.hpp include/console.hpp $(wildcard include/autoconf.h) $(MCCA_CRT0) $(MCCA_LIBC) | $(BIN_DIR)
+	@echo "MK chserial"
+	$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
 $(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(MCCA_CRT0) $(MCCA_LIBC)
 	@echo "MK ribbon"

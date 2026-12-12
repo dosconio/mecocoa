@@ -44,7 +44,7 @@ user: accm
 	@$(MAKE) -f configs/$(arch).make build_util build_drvs
 
 check-user:
-	@for file in $(addprefix $(uobjpath)/sapp-$(arch)/,init cot ls ribbon) \
+	@for file in $(addprefix $(uobjpath)/sapp-$(arch)/,init cot chserial ls ribbon) \
 		$(addprefix $(ubinpath)/mecocoa/x86/drvs/,video-bochs.elf e1000.elf lance.elf vmci.elf flopdisk.elf) \
 		accmlib/sysroot/usr/lib/i686-mcca/libc.so $(ubinpath)/mecocoa/x86/lib/ld-mcca.so; do \
 		if [ ! -f "$$file" ]; then \
@@ -57,6 +57,8 @@ build: check-user lib prehost/$(arch)/fatvhd.ignore $(cppobjs)
 	aasm prehost/$(arch)/atx-x86.asm        -felf   -o $(uobjpath)/mcca-$(arch)/mcca-$(arch)-elf16.o  -Iinclude/
 	aasm prehost/$(arch)/atx-ladder.asm     -felf   -o $(uobjpath)/mcca-$(arch)/mcca-$(arch)-ladder.o -Iinclude/ -D_MCCA=0x8632
 	aasm prehost/$(arch)/atx-x86-loader.asm -felf   -o $(uobjpath)/mcca-$(arch)/mcca-$(arch)-elf64.o
+	@echo "CX prehost.cpp"
+	$(CX) -O2 prehost/prehost.cpp -o $(uobjpath)/mcca-$(arch)/prehost.o
 	@echo "CX _auxiliary.cpp"
 	$(CX) -O2 prehost/_auxiliary.cpp -o $(uobjpath)/mcca-$(arch)._auxiliary.o
 	#
@@ -188,6 +190,7 @@ prehost/$(arch)/fatvhd.ignore: $(wildcard $(uobjpath)/sapp-$(arch)/*) $(wildcard
 	@echo $(sudokey) | sudo -S mount -o loop $@ $(mntdir)
 	@echo $(sudokey) | sudo -S cp $(uobjpath)/sapp-$(arch)/init $(mntdir)/init
 	@echo $(sudokey) | sudo -S cp $(uobjpath)/sapp-$(arch)/cot  $(mntdir)/cot
+	@echo $(sudokey) | sudo -S cp $(uobjpath)/sapp-$(arch)/chserial $(mntdir)/chserial
 	@if [ -f depends/cotlabx/init.cot ]; then echo $(sudokey) | sudo -S cp depends/cotlabx/init.cot $(mntdir)/init.cot; fi
 	# from uni-utils:
 	@echo $(sudokey) | sudo -S cp $(uobjpath)/sapp-$(arch)/ls     $(mntdir)/ls

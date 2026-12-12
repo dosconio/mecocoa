@@ -124,6 +124,8 @@ use crate uni;
 
 extern uni::Atomic<stduint> tick;
 
+_ESYM_C void mecocoa(stduint eax = 0, byte *ebx = nullptr);
+
 #include "memoman.hpp"
 #include "syscall.hpp"
 #include "systime.hpp"
@@ -142,7 +144,8 @@ void serv_devs_loop();
 void serv_usb_loop();
 #include "devsman.hpp"
 #include "virtual.hpp"
-
+#include "distrib.hpp"
+void serv_dist_loop();
 
 // ---- handler ----
 extern InterruptControl IC;

@@ -169,9 +169,12 @@ namespace {
 			auto& port = legacy_com_ports[i];
 			if (!port.object->IsAvailable()) continue;
 			ploginfo("[UART] %s detected at %[16H]", port.name, port.base);
-			if (auto* node = Devsman::RegisterPlatformDevice(port.name)) {
+			if (auto* node = Devsman::RegisterPlatformDevice(port.name, "uart-8250", port.object)) {
 				Devsman::AddIoPortResource(node, 0, port.base, 8);
 				Devsman::AddIrqResource(node, port.irq);
+				// Built-in UART nodes outlive their VTTY; publish the reverse link before services start.
+				if (auto* tty = port.object->GetVTTY(); tty && tty->type)
+					reinterpret_cast<vtty_type_t*>(tty->type)->device_node = node;
 			}
 		}
 	}

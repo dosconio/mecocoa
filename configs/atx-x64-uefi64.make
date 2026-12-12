@@ -55,6 +55,7 @@ cppfile=\
 	$(wildcard archits/x86and64/*.cpp) \
 	depends/loaders/from-grub.cpp \
 	depends/loaders/from-uefi.cpp \
+	prehost/prehost.cpp \
 	$(ulibpath)/cpp/color.cpp \
 	$(ulibpath)/cpp/Witch/Form.cpp \
 	$(ulibpath)/cpp/Witch/_TextChrome.cpp \
@@ -99,6 +100,7 @@ cppfile=\
 	depends/desktop.cpp \
 
 cplfile=\
+	$(ulibpath)/c/error.c \
 	$(ulibpath)/c/driver/i8259A.c \
 	$(ulibpath)/c/driver/keyboard.c \
 	$(ulibpath)/c/data/font/font-8x5.c \

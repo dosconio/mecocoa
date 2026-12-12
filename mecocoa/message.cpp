@@ -266,7 +266,10 @@ static const uni::Bitmap user_ipc_services = [] {
 	uni::Bitmap allowed(user_ipc_service_bits, sizeof(user_ipc_service_bits));
 	allowed.setof(Task_ConsoleVideo);
 	allowed.setof(Task_Devsman);
-	#if (_MCCA & 0xFF00) == 0x8600
+	#if CONFIG_ENABLE_DISTRIBUTED
+	allowed.setof(Task_Distrib);
+	#endif
+	#if CONFIG_ENABLE_NETWORK
 	allowed.setof(Task_Net_Serv);
 	#endif
 	#if CONFIG_ENABLE_AUDIOSYS

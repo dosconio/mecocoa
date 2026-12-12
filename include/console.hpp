@@ -31,6 +31,7 @@ enum class SerialType {
 
 // Any Serial may be chosen to output system log.
 
+struct DeviceNode;
 class ProcessBlock;
 class SerialObject {
 	Console_t* console = nullptr;
@@ -71,6 +72,7 @@ struct vtty_type_t {
 	uni::Vector<stduint> proc_group;
 	stduint master_pid = 0;
 	stduint id = 0; // Fixed TTY ID from Bitmap
+	DeviceNode* device_node = nullptr; // Borrowed backing node; detach this link before removing a dynamic device.
 };
 Dnode* VTTY_Append(Console_t* con);
 ProcessBlock* VTTY_EnsureTerminalShell(Dnode* tty_node, uni::Atomic<pureptr_t>* cache_slot);

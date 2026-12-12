@@ -363,6 +363,8 @@ public:
 	static bool GetInfo(vfs_file* file, FilesysFileInfo& info);
 	#endif
 	static stdsint Ctrl(vfs_file* file, stduint cmd, void* args);
+	// Decode an opened /.dev node directory; the borrowed result does not pin a removable device.
+	static DeviceNode* GetDeviceTreeNode(vfs_file* file);
 	static int Close(vfs_file* file);
 	// Listing names requires a directory opened for reading. Path traversal uses search permission instead.
 	static int Enumer(vfs_file* file, void* buf, stduint count, ProcessBlock* pb);

@@ -9,7 +9,6 @@ make -f accmlib/accma32.clang.make all
 make -f subapps/Makefile.clang.a32 all
 */
 
-_ESYM_C void mecocoa();
 void BoardInitialize();
 
 void _idle() {

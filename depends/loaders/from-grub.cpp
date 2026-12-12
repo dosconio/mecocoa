@@ -332,7 +332,7 @@ bool GrubRsdp(const GrubBootInfo& info, pureptr_t& address,
 bool R_COM1_ENTO();
 extern "C" stduint grub_boot_info;
 
-extern "C" void mecocoa(const UefiData& boot_data);
+extern "C" void mecocoa0(const UefiData& boot_data);
 
 extern "C" void grub_bootstrap() {
 	R_COM1_ENTO();
@@ -356,7 +356,7 @@ extern "C" void grub_bootstrap() {
 		grub_parsed_info.efi_image_handle, grub_efi_memory_map, error))
 		GrubStop(error);
 	boot_data.memory_map = grub_efi_memory_map;
-	mecocoa(boot_data);
+	mecocoa0(boot_data);
 	GrubStop("mecocoa returned");
 }
 
