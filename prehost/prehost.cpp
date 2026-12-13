@@ -3,6 +3,7 @@
 // ModuTitle: Mecocoa
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
+#include "../include/sysinfo.hpp"
 #include <cpp/Device/Cache>
 
 void Check(bool(*func)()) {

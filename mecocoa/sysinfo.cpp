@@ -24,10 +24,18 @@ Procontroller_t cpu_type = PCU_Unknown;
 loglevel_t _log_limit = _LOG_INFO;
 
 bool Sysinfo::echo_applife_trace() {
-	if (!con0_out) return true;
+	auto* target = con0_out;
+	if (!target) return true;
+	#if CONFIG_ENABLE_DISTRIBUTED
+	auto* serial = SerialObject::FromOutput(target);
+	#endif
 	for (auto* node = vttys.Root(); node; node = node->next) {
 		auto* console = static_cast<Console_t*>(node->offs);
-		if (static_cast<OstreamTrait*>(console) != con0_out || !node->type) continue;
+		bool matches = static_cast<OstreamTrait*>(console) == target;
+		#if CONFIG_ENABLE_DISTRIBUTED
+		matches = matches || (serial && console == serial);
+		#endif
+		if (!matches || !node->type) continue;
 		auto* tty = reinterpret_cast<vtty_type_t*>(node->type);
 		return tty->master_pid == 0;
 	}
@@ -81,25 +89,33 @@ void mecfetch() {
 	Console.OutFormat("Avail Mem: %s\n\r", dump_availmem().reference());
 }// like neofetch
 
-#if ((_MCCA & 0xFF00) == 0x8600)
-
-char _buf[64];
-String ker_buf(_buf, byteof(_buf));
-extern uint32 _start_eax, _start_ebx;
-
 void ScreenLogPanic();
-
 void kernel_fail(void* _serious, ...) {
 	Letvar(serious, loglevel_t, _IMM(_serious));
 	if (serious == _LOG_FATAL) {
-		#ifndef _UEFI_AUFDBG
+		#if ((_MCCA & 0xFF00) == 0x8600)
+		#if !defined _UEFI_AUFDBG
 		outsfmt("\n\rKernel panic!\n\r");
 		#else
 		ScreenLogPanic();
 		#endif
 		__asm("cli; hlt");
+
+		#else
+		outsfmt("\n\rKernel panic!\n\r");
+		IC.enInterrupt(false);
+		loop{
+			HALT();
+		}
+		#endif
 	}
 }
+
+
+#if ((_MCCA & 0xFF00) == 0x8600)
+
+char _buf[64];
+String ker_buf(_buf, byteof(_buf));
 
 rostr text_cpu_factory() {
 	unsigned a[1], b[1], c[1], d[1];

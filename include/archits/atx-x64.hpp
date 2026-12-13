@@ -14,7 +14,6 @@ _ESYM_C void tryUD();
 
 // ---- sysinfo
 
-void kernel_fail(void* serious, ...);
 rostr text_brand();
 
 // ---- handler

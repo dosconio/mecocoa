@@ -129,6 +129,28 @@ Vector<stduint> blocked_vtty_pid;
 
 Vector<BlockedFormMsg> blocked_form_msgs;
 Mutex console_waiters_mutex;
+#if CONFIG_ENABLE_DISTRIBUTED
+// Console waiters can hold their mutex across hardware I/O; selecting the default must stay independent.
+Mutex default_vtty_mutex;
+#endif
+
+Dnode* DefaultVTTY() {
+	#if CONFIG_ENABLE_DISTRIBUTED
+	MutexLocal guard(&default_vtty_mutex);
+	#endif
+	return default_vtty;
+}
+
+#if CONFIG_ENABLE_DISTRIBUTED
+void outtxt(const char* data, stduint length) {
+	auto* target = con0_out;
+	if (auto* serial = SerialObject::FromOutput(target)) serial->WriteLog(data, length);
+	else if (target) target->out(data, length);
+}
+
+void outerr(const char* data, stduint length) { outtxt(data, length); }
+#endif
+
 static Atomic<byte> console_has_blocked_waiters = 0;
 static Atomic<byte> console_wake_pending = 0;
 static Atomic<stduint> console_interrupt_tty = 0;

@@ -525,6 +525,11 @@
               <FileType>8</FileType>
               <FilePath>..\..\..\..\mecocoa\userman.cpp</FilePath>
             </File>
+            <File>
+              <FileName>distrib.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\..\..\..\mecocoa\distrib.cpp</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

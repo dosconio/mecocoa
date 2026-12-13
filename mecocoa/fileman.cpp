@@ -714,11 +714,12 @@ static bool _StartUserApp(const String& runtime_root, const char* name, bool tty
 		return false;
 	}
 	pb->main_thread->name.reset(StrHeap(name));
-	pb->OpenStandards(default_vtty);
+	auto* terminal = DefaultVTTY();
+	pb->OpenStandards(terminal);
 	Taskman::Append(pb);
 	Taskman::AppendThread(pb->main_thread);
-	if (tty_master && default_vtty && default_vtty->type) {
-		auto tty = (vtty_type_t*)default_vtty->type;
+	if (tty_master && terminal && terminal->type) {
+		auto tty = (vtty_type_t*)terminal->type;
 		tty->master_pid = pb->pid;
 		tty->proc_group.Append(pb->pid);
 	}
@@ -874,8 +875,9 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			if (init_p) {
 				init_p->main_thread->name.reset(StrHeap("init"));
 				{
+					auto* terminal = DefaultVTTY();
 					auto focus_tty = init_p->focus_tty.Lock();
-					*focus_tty = default_vtty;
+					*focus_tty = terminal;
 					if (*focus_tty) {
 						init_p->Open("/dev/tty", O_RDWR); // stdin
 						init_p->Open("/dev/tty", O_RDWR); // stdout
@@ -899,7 +901,7 @@ void serv_file_loop()// for IDE 0:0, 0:1
 			}
 			else {
 				ribbon->main_thread->name.reset(StrHeap("ribbon"));
-				ribbon->OpenStandards(default_vtty);
+				ribbon->OpenStandards(DefaultVTTY());
 			}
 			Taskman::Append(ribbon);
 			Taskman::AppendThread(ribbon->main_thread);

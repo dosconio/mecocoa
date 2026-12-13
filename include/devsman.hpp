@@ -27,6 +27,7 @@ enum class SysinfoDumpDevsType {
 };
 
 struct DeviceNode;
+class SerialObject;
 struct TimeDeviceBinding;
 struct DeviceEvent;
 struct Spinlock;
@@ -559,10 +560,17 @@ enum class DeviceRccState : uint8 {
 	Enabled,
 };
 
+enum class DeviceRuntimeKind : uint8 {
+	None = 0,
+	Serial,
+	I2C,
+};
+
 struct DevExt {
 	uint16 node_type;
 	uint16 flags;
 	DeviceRccState rcc_state = DeviceRccState::NotApplicable;// Driver-maintained RCC snapshot.
+	DeviceRuntimeKind runtime_kind = DeviceRuntimeKind::None;
 
 	uint16 bus_type;
 	uint16 dev_class;
@@ -597,7 +605,11 @@ struct DevExt {
 	DeviceControllerResourceContract* controller_resources;
 	// Bus nodes reference their physical controller without owning it.
 	DeviceNode* controller;
-	DeviceI2cBusRuntime* i2c_runtime;
+	// runtime_kind selects the active member; serial runtimes are borrowed, I2C runtimes are owned.
+	union {
+		SerialObject* serial_port;
+		DeviceI2cBusRuntime* i2c_runtime;
+	} runtime{};
 	DriverBinding binding;
 };
 
@@ -861,6 +873,9 @@ public: // Device tree
 	static DeviceNode* RegisterDevice(DeviceNode* parent, DeviceNodeType node_type,
 		DeviceBusType bus_type, const char* name, const char* driver_name = nullptr,
 		void* driver_data = nullptr, bool* created = nullptr);
+	// The caller serializes registration; the controller and serial runtime remain caller-owned.
+	static DeviceNode* RegisterSerialPort(DeviceNode* controller, const char* name, SerialObject* serial);
+	static SerialObject* GetSerialPort(const DeviceNode* node);
 	static DeviceI2cBusRuntime* GetI2cBusRuntime(const DeviceNode* bus_node);
 	// Stop I/O and release external references before unregistering; the backend remains caller-owned.
 	static bool UnregisterDevice(DeviceNode* node);

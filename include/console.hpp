@@ -4,6 +4,7 @@
 #include "console.com.hpp"
 #include <cpp/ISO_IEC_STD/pair>
 #include <cpp/atomic>
+#include <cpp/lock>
 #include <cpp/Device/_Video.hpp>
 #include <c/driver/mouse.h>
 #include <cpp/Witch/Form.hpp>
@@ -17,6 +18,7 @@ extern FramebufferInfo sys_framebuffer;
 
 extern Dchain ttys, vttys;
 extern Dnode* default_vtty;
+Dnode* DefaultVTTY();
 enum class SerialType {
 	Debug,// any character received will be treated in sysinfo_classic
 	Terminal,// will processed by a vtty-cot
@@ -33,18 +35,48 @@ enum class SerialType {
 
 struct DeviceNode;
 class ProcessBlock;
-class SerialObject {
+struct SerialChannel;
+class SerialObject : public Console_t {
+#if CONFIG_ENABLE_DISTRIBUTED
+	// The high bits select the route; the low bits count borrowers of that route.
+	static constexpr stduint ClosingBit = (~stduint(0) >> 1) + 1;
+	static constexpr stduint DistributedBit = ClosingBit >> 1;
+	static constexpr stduint IOCountMask = DistributedBit - 1;
+	enum class IORoute { Ordinary, Distributed, Closing };
+	uni::Atomic<stduint> io_state{0};
+	SerialChannel* channel = nullptr; // Borrowed from Task_Distrib after a successful claim.
+	IORoute BeginIO();
+	void EndIO() { io_state.fetch_sub(1); }
+public:
+	static SerialObject* FromOutput(OstreamTrait* target);
+	void WriteLog(const char* data, stduint length);
+	stdsint CheckDistributed() const;
+	stdsint ClaimDistributed(SerialChannel& prepared, bool& cleared_default);
+	// A nonnegative result counts buffered bytes that could not be replayed after detaching.
+	stdsint ReleaseDistributed(SerialChannel& expected, bool cleared_default, const uni::Atomic<stduint>& buffered_output);
+	SerialChannel* GetChannel() const { return GetType() == SerialType::Distributed ? channel : nullptr; }
+	stdsint WriteDistributed(const byte* data, stduint length);
+private:
+#endif
 	Console_t* console = nullptr;
 	SerialType type;
 	Dnode* vtty = nullptr;
 	// Non-owning cache; process exit clears it through bindings.
 	uni::Atomic<pureptr_t> cot{nullptr};
 	bool available = false;
+	void ReceiveOrdinary(const byte* data, stduint length);
 public:
 	SerialObject(Console_t* console, SerialType type) : console(console), type(type) {}
+	int out(const char* data, stduint length) override;
+	int inn() override;
 	void SetAvailable(bool value) { available = value; }
 	bool IsAvailable() const { return available; }
-	SerialType GetType() const { return type; }
+	SerialType GetType() const {
+#if CONFIG_ENABLE_DISTRIBUTED
+		if (io_state.load(uni::MemoryOrder_Acquire) & DistributedBit) return SerialType::Distributed;
+#endif
+		return type;
+	}
 	Console_t* GetConsole() const { return console; }
 	Dnode* GetVTTY() const { return vtty; }
 	ProcessBlock* GetCot() const { return static_cast<ProcessBlock*>(cot.load(uni::MemoryOrder_Acquire)); }

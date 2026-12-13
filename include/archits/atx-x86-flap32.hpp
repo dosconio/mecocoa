@@ -10,7 +10,6 @@
 
 // ---- sysinfo
 
-void kernel_fail(void* serious, ...);
 rostr text_brand();
 
 // ---- handler

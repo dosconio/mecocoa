@@ -4,10 +4,16 @@
 #include <c/stdinc.h>
 
 enum class DistribMsg : stduint {
-	Probe,
-	ProbeAck,
-	QuerySerial,
-	QuerySerialAck,
+	Probe, // Check whether Task_Distrib responds.
+	ProbeAck, // Reply to the service probe.
+	QuerySerial, // Query the serial port selected by the current TTY or device path.
+	QuerySerialAck, // Return serial status or a query error.
+	AcquireSerial, // Request exclusive distributed access to a serial port.
+	AcquireSerialAck, // Report acceptance or rejection before the I/O switch.
+	SerialEnded, // Notify the requester that takeover ended, including switch failure.
+	ReleaseSerial, // Release the serial port selected by an explicit device path.
+	ReleaseSerialAck, // Return the result to the thread requesting release.
+	CheckSerialOwners, // Wake the service to check claimants and retry completion messages.
 };
 
 constexpr stduint DistribSerialPathCapacity = 256;
@@ -26,11 +32,21 @@ struct DistribSerialInfo {
 	uint32 has_vtty = 0;
 	uint32 vtty_id = 0;
 	char name[DistribSerialNameCapacity] = {};
+	stduint requester_tid = 0;
+	uint32 received_bytes = 0;
+	uint32 dropped_rx = 0;
+	uint32 dropped_output = 0;
 };
+
+#if CONFIG_ENABLE_DISTRIBUTED
+struct SerialChannel;
+namespace uni { class QueueLimited; }
 
 class Distributed {
 public:
-	
+	static void Receive(SerialChannel& channel, const byte* data, stduint length);
+	static int BufferTerminalOutput(SerialChannel& channel, uni::QueueLimited* queue, const char* data, stduint length);
 };
+#endif
 
 #endif

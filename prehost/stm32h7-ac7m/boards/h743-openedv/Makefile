@@ -82,6 +82,7 @@ CPP_SOURCES := \
 	mecocoa/sysinfo-dev.cpp \
 	mecocoa/systime.cpp \
 	mecocoa/userman.cpp \
+	mecocoa/distrib.cpp \
 	mecocoa/devsman.cpp \
 	mecocoa/devsman-au.cpp \
 	mecocoa/devsman-net.cpp \

@@ -25,36 +25,172 @@ Send 0x3FA (FCR) 0xC7（Enable and Clear FIFO）,  Read 0x3FA MS2B (IIR)。
 #endif
 #endif
 
+#if CONFIG_ENABLE_DISTRIBUTED && (_MCCA & 0xFF00) != 0x8600
+SerialObject* SerialObject::FromOutput(OstreamTrait* target) {
+	#if defined(_MCU_STM32H7x)
+	auto& port = SerialSTM32H7UART1();
+	#elif (_MCCA & 0xFF00) == 0x1000
+	auto& port = SerialRiscvUART0();
+	#endif
+	#if defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	if (target && (target == &port || target == port.GetConsole())) return &port;
+	#endif
+	return nullptr;
+}
+
+stdsint SerialObject::WriteDistributed(const byte* data, stduint length) {
+	if (Taskman::CurrentTID() != Task_Distrib) return -EPERM;
+	if (GetType() != SerialType::Distributed) return -ENODEV;
+	if (!data && length) return -EINVAL;
+	return console->out(reinterpret_cast<const char*>(data), length);
+}
+#endif
+
 // Any Serial may be chosen to output system log.
 
 void sysinfo_classic(OstreamTrait& com1, byte func);
 
+#if CONFIG_ENABLE_DISTRIBUTED
+extern Mutex default_vtty_mutex;
+static Mutex serial_control_mutex;
+
+SerialObject::IORoute SerialObject::BeginIO() {
+	auto state = io_state.load();
+	while (!(state & ClosingBit)) {
+		if (io_state.compare_exchange(state, state + 1))
+			return (state & DistributedBit) ? IORoute::Distributed : IORoute::Ordinary;
+	}
+	return IORoute::Closing;
+}
+
+void SerialObject::WriteLog(const char* data, stduint length) {
+	// The logger can run in an IRQ or while the scheduler lock is held.
+	const auto route = BeginIO();
+	if (route == IORoute::Closing) return;
+	if (route == IORoute::Ordinary) console->out(data, length);
+	EndIO();
+}
+
+#endif
+
+int SerialObject::out(const char* data, stduint length) {
+#if CONFIG_ENABLE_DISTRIBUTED
+	const auto route = BeginIO();
+	if (route == IORoute::Closing) return 0;
+	const int written = route == IORoute::Ordinary ? console->out(data, length) :
+		Distributed::BufferTerminalOutput(*channel, VTTY_OUTQ(vtty), data, length);
+	EndIO();
+	return written;
+#else
+	return console->out(data, length);
+#endif
+}
+
+int SerialObject::inn() {
+#if CONFIG_ENABLE_DISTRIBUTED
+	const auto route = BeginIO();
+	if (route == IORoute::Closing) return -1;
+	const int value = route == IORoute::Ordinary ? console->inn() : -1;
+	EndIO();
+	return value;
+#else
+	return console->inn();
+#endif
+}
+
+#if CONFIG_ENABLE_DISTRIBUTED
+stdsint SerialObject::CheckDistributed() const {
+	if (!available || !console) return -ENODEV;
+	if (GetType() == SerialType::Distributed) return -EBUSY;
+	if (type != SerialType::Debug && type != SerialType::Terminal) return -ENOTSUP;
+	if (vtty) {
+		auto* output = VTTY_OUTQ(vtty);
+		if (!output || !output->slice.address || !output->slice.length) return -ENOMEM;
+	}
+	return 0;
+}
+
+stdsint SerialObject::ClaimDistributed(SerialChannel& prepared, bool& cleared_default) {
+	MutexLocal control(&serial_control_mutex);
+	if (const auto error = CheckDistributed()) return error;
+	// Only the successful CAS publishes this pointer to I/O callers.
+	channel = &prepared;
+	const auto started = Systime::GetTick();
+	do {
+		if (!io_state.load()) {
+			MutexLocal defaults(&default_vtty_mutex);
+			stduint idle = 0;
+			if (io_state.compare_exchange(idle, DistributedBit)) {
+				cleared_default = vtty && default_vtty == vtty;
+				if (cleared_default) default_vtty = nullptr;
+				return 0;
+			}
+		}
+		Taskman::Schedule(true);
+	} while (Systime::GetTick() - started < Systime::GetTickFrequency());
+	channel = nullptr;
+	return -ETIMEDOUT;
+}
+
+stdsint SerialObject::ReleaseDistributed(SerialChannel& expected, bool cleared_default, const uni::Atomic<stduint>& buffered_output) {
+	MutexLocal control(&serial_control_mutex);
+	if (GetChannel() != &expected) return -ENOTCONN;
+	// Only the control thread sets ClosingBit; all existing borrowers still owe EndIO().
+	io_state.fetch_add(ClosingBit);
+	while (io_state.load(uni::MemoryOrder_Acquire) & IOCountMask) Taskman::Schedule(true);
+
+	const stduint length = buffered_output.load();
+	stduint unsent = length;
+	if (length) {
+		auto* output = VTTY_OUTQ(vtty);
+		const auto written = WriteDistributed(reinterpret_cast<const byte*>(output->slice.address), length);
+		if (written > 0) unsent -= static_cast<stduint>(written);
+	}
+	MutexLocal defaults(&default_vtty_mutex);
+	if (cleared_default && !default_vtty) default_vtty = vtty;
+	channel = nullptr;
+	io_state.store(0, uni::MemoryOrder_Release);
+	return static_cast<stdsint>(unsent);
+}
+
+#endif
+
 bool SerialObject::BindVTTY(Dnode* node) {
-	if (!available || type == SerialType::Distributed || !node) return false;
+	if (!available || GetType() == SerialType::Distributed || !node) return false;
 	vtty = node;
 	return true;
 }
 
 bool SerialObject::AttachVTTY() {
-	if (!available || type == SerialType::Distributed || !console) return false;
+	if (!available || GetType() == SerialType::Distributed || !console) return false;
 	if (vtty) return true;
+	#if CONFIG_ENABLE_DISTRIBUTED
+	vtty = VTTY_Append(this);
+	#else
 	vtty = VTTY_Append(console);
+	#endif
 	return vtty != nullptr;
 }
 
 bool SerialObject::MakeDefaultVTTY() {
-	if (!available || type == SerialType::Distributed || !vtty) return false;
+	#if CONFIG_ENABLE_DISTRIBUTED
+	MutexLocal defaults(&default_vtty_mutex);
+	#endif
+	if (!available || GetType() == SerialType::Distributed || !vtty) return false;
 	default_vtty = vtty;
 	return true;
 }
 
 bool SerialObject::AttachTerminal() {
-	if (type != SerialType::Terminal) return false;
+	if (GetType() != SerialType::Terminal) return false;
 	return AttachVTTY();
 }
 
 void SerialObject::EnsureCot() {
-	if (type != SerialType::Terminal || !vtty) return;
+#if CONFIG_ENABLE_DISTRIBUTED
+	MutexLocal control(&serial_control_mutex);
+#endif
+	if (GetType() != SerialType::Terminal || !vtty) return;
 	// The helper publishes the cache; assigning its return could restore an exited process.
 	VTTY_EnsureTerminalShell(vtty, &cot);
 }
@@ -63,6 +199,18 @@ void SerialObject::Receive(byte data) { Receive(&data, 1); }
 
 void SerialObject::Receive(const byte* data, stduint length) {
 	if (!data || !length) return;
+	#if CONFIG_ENABLE_DISTRIBUTED
+	const auto route = BeginIO();
+	if (route == IORoute::Closing) return;
+	if (route == IORoute::Distributed) Distributed::Receive(*channel, data, length);
+	else ReceiveOrdinary(data, length);
+	EndIO();
+	#else
+	ReceiveOrdinary(data, length);
+	#endif
+}
+
+void SerialObject::ReceiveOrdinary(const byte* data, stduint length) {
 	switch (type) {
 	case SerialType::Debug:
 		if (!console) return;
@@ -169,13 +317,24 @@ namespace {
 			auto& port = legacy_com_ports[i];
 			if (!port.object->IsAvailable()) continue;
 			ploginfo("[UART] %s detected at %[16H]", port.name, port.base);
-			if (auto* node = Devsman::RegisterPlatformDevice(port.name, "uart-8250", port.object)) {
-				Devsman::AddIoPortResource(node, 0, port.base, 8);
-				Devsman::AddIrqResource(node, port.irq);
-				// Built-in UART nodes outlive their VTTY; publish the reverse link before services start.
-				if (auto* tty = port.object->GetVTTY(); tty && tty->type)
-					reinterpret_cast<vtty_type_t*>(tty->type)->device_node = node;
+			auto* controller = Devsman::RegisterPlatformDevice(port.name, "uart-8250", port.object);
+			if (!controller) {
+				plogwarn("[UART] Cannot register controller %s", port.name);
+				continue;
 			}
+			if (!Devsman::AddIoPortResource(controller, 0, port.base, 8) ||
+				!Devsman::AddIrqResource(controller, port.irq)) {
+				plogwarn("[UART] Cannot register resources for %s", port.name);
+				continue;
+			}
+			auto* node = Devsman::RegisterSerialPort(controller, port.name, port.object);
+			if (!node) {
+				plogwarn("[UART] Cannot register serial port %s", port.name);
+				continue;
+			}
+			// Built-in UART nodes outlive their VTTY; publish the reverse link before services start.
+			if (auto* tty = port.object->GetVTTY(); tty && tty->type)
+				reinterpret_cast<vtty_type_t*>(tty->type)->device_node = node;
 		}
 	}
 
@@ -243,6 +402,40 @@ namespace {
 		}
 	}
 }
+
+#if CONFIG_ENABLE_DISTRIBUTED
+SerialObject* SerialObject::FromOutput(OstreamTrait* target) {
+	if (!target) return nullptr;
+	for (const auto& port : legacy_com_ports) {
+		if (target == port.object->GetConsole() || target == port.object) return port.object;
+	}
+	return nullptr;
+}
+
+stdsint SerialObject::WriteDistributed(const byte* data, stduint length) {
+	if (Taskman::CurrentTID() != Task_Distrib) return -EPERM;
+	if (GetType() != SerialType::Distributed) return -ENODEV;
+	if (!data && length) return -EINVAL;
+	for (const auto& port : legacy_com_ports) {
+		if (port.object != this) continue;
+		const bool replay = io_state.load() & ClosingBit;
+		const auto timeout = Systime::GetTickFrequency();
+		auto started = Systime::GetTick();
+		for (stduint i = 0; i < length; ++i) {
+			// Replay shares one deadline so a slow UART cannot hold the terminal indefinitely.
+			if (!replay) started = Systime::GetTick();
+			for (;;) {
+				if (Systime::GetTick() - started >= timeout) return i ? static_cast<stdsint>(i) : -ETIMEDOUT;
+				if (serial_tx_ready(port)) break;
+				Taskman::Schedule(true);
+			}
+			outpb(port.base, data[i]);
+		}
+		return length;
+	}
+	return -ENODEV;
+}
+#endif
 
 void SerialInitializeTerminals() {
 	if (Consman::ento_gui && serial_com1.IsAvailable()) {

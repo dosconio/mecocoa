@@ -524,8 +524,11 @@ namespace Devs {
 	void release_device_node_payload(pureptr_t inp) {
 		if (!inp) return;
 		auto* node = reinterpret_cast<DeviceNode*>(inp);
-		delete node->fields.i2c_runtime;
-		node->fields.i2c_runtime = nullptr;
+		if (node->fields.runtime_kind == DeviceRuntimeKind::I2C) {
+			delete node->fields.runtime.i2c_runtime;
+			node->fields.runtime.i2c_runtime = nullptr;
+		}
+		node->fields.runtime_kind = DeviceRuntimeKind::None;
 		if (node->fields.text_manufacturer) {
 			auto* text = const_cast<char*>(node->fields.text_manufacturer);
 			mfree(text);
@@ -4228,30 +4231,64 @@ DeviceNode* Devsman::RegisterBus(DeviceBusType bus_type, DeviceNodeType node_typ
 		plogwarn("[DEVSMAN] bus controller conflict node=%s", name);
 		return nullptr;
 	}
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	const bool software_i2c = node_type == DeviceNodeType::I2cBus && bus_type == DeviceBusType::I2C &&
+		driver_name && StrCompare(driver_name, "i2c-soft") == 0;
+	if (software_i2c && existing && existing->fields.runtime_kind != DeviceRuntimeKind::None &&
+		existing->fields.runtime_kind != DeviceRuntimeKind::I2C) {
+		plogwarn("[DEVSMAN] I2C runtime conflict node=%s", name);
+		return nullptr;
+	}
+	#endif
 	bool node_created = false;
 	auto* bus = RegisterDevice(root, node_type, bus_type, name, driver_name, driver_data, &node_created);
 	if (bus && controller) bus->fields.controller = controller;
 	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
-	if (bus && node_type == DeviceNodeType::I2cBus && bus_type == DeviceBusType::I2C &&
-		driver_name && StrCompare(driver_name, "i2c-soft") == 0 &&
-		bus->fields.binding.driver_data && !bus->fields.i2c_runtime) {
-		bus->fields.i2c_runtime = new I2cBusRuntimeImpl(
-			static_cast<uni::IIC_t*>(bus->fields.binding.driver_data));
-		if (!bus->fields.i2c_runtime) {
+	if (bus && software_i2c && bus->fields.binding.driver_data &&
+		bus->fields.runtime_kind == DeviceRuntimeKind::None) {
+		auto* runtime = new I2cBusRuntimeImpl(static_cast<uni::IIC_t*>(bus->fields.binding.driver_data));
+		if (!runtime) {
 			if (node_created) UnregisterBus(bus);
 			return nullptr;
 		}
+		bus->fields.runtime.i2c_runtime = runtime;
+		bus->fields.runtime_kind = DeviceRuntimeKind::I2C;
 	}
 	#endif
 	if (created) *created = bus && node_created;
 	return bus;
 }
 
+DeviceNode* Devsman::RegisterSerialPort(DeviceNode* controller, const char* name, SerialObject* serial) {
+	if (!controller || !serial || !DeviceSubtreeContains(device_root, controller)) return nullptr;
+	const auto kind = controller->fields.runtime_kind;
+	if (kind != DeviceRuntimeKind::None &&
+		(kind != DeviceRuntimeKind::Serial || controller->fields.runtime.serial_port != serial)) {
+		plogwarn("[DEVSMAN] serial runtime conflict node=%s", controller->link.addr);
+		return nullptr;
+	}
+	auto* port = RegisterBus(DeviceBusType::UART, DeviceNodeType::UartBus, name, controller);
+	if (!port) return nullptr;
+	controller->fields.runtime.serial_port = serial;
+	controller->fields.runtime_kind = DeviceRuntimeKind::Serial;
+	return port;
+}
+
+SerialObject* Devsman::GetSerialPort(const DeviceNode* node) {
+	if (!node) return nullptr;
+	if (DeviceNodeType(node->fields.node_type) == DeviceNodeType::UartBus &&
+		DeviceBusType(node->fields.bus_type) == DeviceBusType::UART)
+		node = node->fields.controller;
+	if (!node || node->fields.runtime_kind != DeviceRuntimeKind::Serial) return nullptr;
+	return node->fields.runtime.serial_port;
+}
+
 DeviceI2cBusRuntime* Devsman::GetI2cBusRuntime(const DeviceNode* bus_node) {
 	if (!bus_node ||
 		DeviceNodeType(bus_node->fields.node_type) != DeviceNodeType::I2cBus ||
-		DeviceBusType(bus_node->fields.bus_type) != DeviceBusType::I2C) return nullptr;
-	return bus_node->fields.i2c_runtime;
+		DeviceBusType(bus_node->fields.bus_type) != DeviceBusType::I2C ||
+		bus_node->fields.runtime_kind != DeviceRuntimeKind::I2C) return nullptr;
+	return bus_node->fields.runtime.i2c_runtime;
 }
 
 namespace {
@@ -4268,6 +4305,8 @@ namespace {
 bool Devsman::UnregisterDevice(DeviceNode* node) {
 	if (!node || !DeviceSubtreeContains(device_root, node) || node == device_root ||
 		node->link.subf || node->fields.binding.owner_pid || node->fields.time_device || DeviceControllerReferenced(device_root, node)) return false;
+	// Static serial runtimes and their VTTYs retain the controller and port nodes.
+	if (GetSerialPort(node)) return false;
 	// Firmware discovery retains node pointers until its own detach path removes them.
 	if (node->fields.acpi_info) return false;
 	auto* parent = reinterpret_cast<DeviceNode*>(node->link.getParent());
@@ -4751,16 +4790,17 @@ namespace {
 		stdsint stdin_fd = -1;
 		stdsint stdout_fd = -1;
 		stdsint stderr_fd = -1;
+		auto* terminal = DefaultVTTY();
 		{
 			auto focus_tty = task->focus_tty.Lock();
-			*focus_tty = default_vtty;
+			*focus_tty = terminal;
 			if (*focus_tty) {
 				stdin_fd = task->Open("/dev/tty", O_RDWR);
 				stdout_fd = task->Open("/dev/tty", O_RDWR);
 				stderr_fd = task->Open("/dev/tty", O_RDWR);
 			}
 		}
-		if (default_vtty && (stdin_fd != 0 || stdout_fd != 1 || stderr_fd != 2))
+		if (terminal && (stdin_fd != 0 || stdout_fd != 1 || stderr_fd != 2))
 			plogwarn("[Devsman] driver stdio setup failed pid=%u fd=%d/%d/%d",
 				task->pid, (int)stdin_fd, (int)stdout_fd, (int)stderr_fd);
 		Taskman::Append(task);
