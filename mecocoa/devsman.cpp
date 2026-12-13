@@ -4276,6 +4276,9 @@ DeviceNode* Devsman::RegisterSerialPort(DeviceNode* controller, const char* name
 
 SerialObject* Devsman::GetSerialPort(const DeviceNode* node) {
 	if (!node) return nullptr;
+	// Integrated UART nodes publish their serial runtime directly.
+	if (node->fields.runtime_kind == DeviceRuntimeKind::Serial)
+		return node->fields.runtime.serial_port;
 	if (DeviceNodeType(node->fields.node_type) == DeviceNodeType::UartBus &&
 		DeviceBusType(node->fields.bus_type) == DeviceBusType::UART)
 		node = node->fields.controller;

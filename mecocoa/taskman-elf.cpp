@@ -7,6 +7,7 @@
 #include <c/format/ELF.h>
 #include <c/ISO_IEC_STD/errno.h>
 #include "../include/filesys.hpp"
+#include "../accmlib/sysroot/usr/include/accm_nommu.h"
 
 struct ELFInterpreterFileCloser {
 	void operator()(uni::vfs_file* file) const {
@@ -729,6 +730,49 @@ bool _Taskman_Relocate_PIE(BlockTrait*, const ELF_Header_t&,
 
 #if !CONFIG_ENABLE_MMU
 
+static bool ReadNommuHeapNote(BlockTrait* source, const ELF_PHT_t& segment, uint64 file_size, byte* buffer, stduint& heap_reserve, bool& found) {
+	if (segment.p_offset > file_size || segment.p_filesz > file_size - segment.p_offset ||
+		segment.p_filesz > stduint(-1) - segment.p_offset) return false;
+	stduint cursor = segment.p_offset, remaining = segment.p_filesz;
+	const uint64 alignment_mask = ACCM_NOMMU_NOTE_ALIGNMENT - 1;
+	if (cursor & alignment_mask) return false;
+	// ELF gABI, Program Loading: Note Section; ELF32 names and descriptors are padded to four bytes.
+	while (remaining) {
+		Elf32_Nhdr note;
+		if (remaining < sizeof(note) || source->Read(cursor, &note, sizeof(note), buffer) != sizeof(note)) return false;
+		cursor += sizeof(note);
+		remaining -= sizeof(note);
+		const uint64 name_size = (uint64(note.n_namesz) + alignment_mask) & ~alignment_mask;
+		const uint64 descriptor_size = (uint64(note.n_descsz) + alignment_mask) & ~alignment_mask;
+		if (name_size > remaining || descriptor_size > remaining - name_size) return false;
+		if (note.n_namesz == sizeof(ACCM_NOMMU_NOTE_OWNER) && note.n_type == ACCM_NOMMU_HEAP_NOTE_TYPE) {
+			char owner[sizeof(ACCM_NOMMU_NOTE_OWNER)];
+			if (source->Read(cursor, owner, sizeof(owner), buffer) != sizeof(owner)) return false;
+			if (!MemCompare(owner, ACCM_NOMMU_NOTE_OWNER, sizeof(owner))) {
+				uint32 descriptor[ACCM_NOMMU_HEAP_NOTE_WORDS];
+				if (note.n_descsz != sizeof(descriptor)) {
+					plogerro("[ELF] invalid MCCA heap note descriptor size %u", note.n_descsz);
+					return false;
+				}
+				if (found) {
+					plogerro("[ELF] duplicate MCCA heap reservation");
+					return false;
+				}
+				if (source->Read(cursor + stduint(name_size), descriptor, sizeof(descriptor), buffer) != sizeof(descriptor)) return false;
+				if (descriptor[0] != ACCM_NOMMU_HEAP_NOTE_VERSION) {
+					plogerro("[ELF] unsupported MCCA heap note version %u", descriptor[0]);
+					return false;
+				}
+				heap_reserve = descriptor[1];
+				found = true;
+			}
+		}
+		cursor += stduint(name_size + descriptor_size);
+		remaining -= stduint(name_size + descriptor_size);
+	}
+	return true;
+}
+
 // NoMMU: the image is a flat copy, so load_bias is the physical address of vaddr 0 and a relocation is an in-place add
 bool _Taskman_Relocate_PIE_Flat(BlockTrait* source, const ELF_Header_t& header, stduint load_bias, byte* block_buffer) {
 	if (!load_bias) return true;
@@ -1218,12 +1262,19 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	if (header.e_phentsize != sizeof(ELF_PHT_t) || header.e_phoff > file_size ||
 		(header.e_phnum && uint64(header.e_phoff) > uint64(stduint(-1)) - (uint64(header.e_phnum) * sizeof(ELF_PHT_t) - 1)) ||
 		stduint(header.e_phnum) > (file_size - header.e_phoff) / sizeof(ELF_PHT_t)) return nullptr;
+	if (stduint(CONFIG_NommuHeapSize) > (stduint(-1) >> 12)) return nullptr;
+	stduint flat_heap_reserve = stduint(CONFIG_NommuHeapSize) << 12;
+	bool heap_note_found = false;
 	stduint image_span = 0, image_align = 0x1000;
 	for0(i, header.e_phnum) {
 		struct ELF_PHT_t ph;
 		if (source->Read(header.e_phoff + i * header.e_phentsize, &ph, sizeof(ph), (byte*)block_buffer.reflect()) != sizeof(ph)) return nullptr;
 		// NoMMU loads a static PIE into one allocation and cannot install a PT_INTERP interpreter.
 		if (ph.p_type == PT_INTERP) return nullptr;
+		if (ph.p_type == PT_NOTE && !ReadNommuHeapNote(source, ph, file_size, (byte*)block_buffer.reflect(), flat_heap_reserve, heap_note_found)) {
+			plogerro("%s: invalid PT_NOTE heap declaration", __FUNCIDEN__);
+			return nullptr;
+		}
 		if (ph.p_type == PT_LOAD && (ph.p_filesz > ph.p_memsz ||
 			ph.p_offset > file_size || ph.p_filesz > file_size - ph.p_offset ||
 			ph.p_memsz > ~_IMM0 - ph.p_vaddr)) return nullptr;
@@ -1237,14 +1288,22 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	}
 	stduint align_expo = 12;// 4KB meets the usual p_align, mempool alignment is a power-of-two exponent
 	while ((1u << align_expo) < image_align && align_expo < 20) align_expo++;
-	if (image_span > ~_IMM0 - 0xFFF || stduint(CONFIG_NommuHeapSize) > (~_IMM0 >> 12)) return nullptr;
+	if (image_span > ~_IMM0 - 0xFFF) return nullptr;
 	const stduint heap_offset = (image_span + 0xFFF) & ~_IMM(0xFFF);
-	const stduint flat_heap_reserve = ring == RING_U ? stduint(CONFIG_NommuHeapSize) << 12 : 0;
-	if (flat_heap_reserve > ~_IMM0 - heap_offset) return nullptr;
+	if (ring != RING_U) flat_heap_reserve = 0;
+	if (flat_heap_reserve > ~_IMM0 - heap_offset) {
+		plogerro("%s: heap reservation overflows the image (%u bytes)", __FUNCIDEN__, flat_heap_reserve);
+		return nullptr;
+	}
 	const stduint image_required = heap_offset + flat_heap_reserve;
 	while ((1u << align_expo) < image_required && align_expo < 24) align_expo++;// the block is its own MPU region, so it owns a whole power of two
 	const stduint image_block = 1u << align_expo;
-	if (image_required > image_block) return nullptr;
+	if (image_required > image_block) {
+		plogerro("%s: image and heap exceed the MPU allocation limit (%u bytes)", __FUNCIDEN__, image_required);
+		return nullptr;
+	}
+	if (ring == RING_U && Sysinfo::echo_applife_trace())
+		ploginfo("[ELF] heap reserve=%u source=%s block=%u", flat_heap_reserve, heap_note_found ? "note" : "default", image_block);
 	byte* image = (byte*)mempool.allocate(image_block, align_expo);
 	if (!image) {
 		plogerro("%s: no memory for the image (%u bytes)", __FUNCIDEN__, image_block);

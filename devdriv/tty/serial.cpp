@@ -533,31 +533,51 @@ namespace {
 			name.reference(), nullptr, synchronous ? "stm32-usart" : "stm32-uart", &xart, &created);
 		if (!node) return false;
 		node->fields.rcc_state = xart.isAble() ? DeviceRccState::Enabled : DeviceRccState::Disabled;
-		if (!created) return true;
-		bool ready = Devsman::AddMemoryResource(node, 0, xart.getAddress(),
-			uint64(_IMM(XARTReg::PRESC)) + sizeof(uint32)) &&
-			Devsman::AddResource(node, DeviceResource{uint16(DeviceResourceType::IrqLine),
-				DeviceResourceFlag_None, 0, uint64(_IMM(xart.getRequest())), 1, 0});
-		BoardConfig::Xart::Pins pins{};
-		if (ready && BoardConfig::Xart::GetPins(id, pins)) {
-			const auto& tx_port = GPIO[pins.TxPort];
-			const auto& rx_port = GPIO[pins.RxPort];
-			const bool enabled = xart.isAble();
-			const auto tx_af = enabled && tx_port.isAble()
-				? tx_port[pins.TxPin].getAlternate() : DevicePinNoAlternateFunction;
-			const auto rx_af = enabled && rx_port.isAble()
-				? rx_port[pins.RxPin].getAlternate() : DevicePinNoAlternateFunction;
-			ready = Devsman::AddPinResource(node, 0, "TX", pins.TxPort, pins.TxPin, tx_af) &&
-				Devsman::AddPinResource(node, 1, "RX", pins.RxPort, pins.RxPin, rx_af);
+		bool ready = true;
+		if (created) {
+			ready = Devsman::AddMemoryResource(node, 0, xart.getAddress(),
+				uint64(_IMM(XARTReg::PRESC)) + sizeof(uint32)) &&
+				Devsman::AddResource(node, DeviceResource{uint16(DeviceResourceType::IrqLine),
+					DeviceResourceFlag_None, 0, uint64(_IMM(xart.getRequest())), 1, 0});
+			BoardConfig::Xart::Pins pins{};
+			if (ready && BoardConfig::Xart::GetPins(id, pins)) {
+				const auto& tx_port = GPIO[pins.TxPort];
+				const auto& rx_port = GPIO[pins.RxPort];
+				const bool enabled = xart.isAble();
+				const auto tx_af = enabled && tx_port.isAble()
+					? tx_port[pins.TxPin].getAlternate() : DevicePinNoAlternateFunction;
+				const auto rx_af = enabled && rx_port.isAble()
+					? rx_port[pins.RxPin].getAlternate() : DevicePinNoAlternateFunction;
+				ready = Devsman::AddPinResource(node, 0, "TX", pins.TxPort, pins.TxPin, tx_af) &&
+					Devsman::AddPinResource(node, 1, "RX", pins.RxPort, pins.RxPin, rx_af);
+			}
+			if (ready) {
+				uint32 data_bits = xart.getWordLengthBits();
+				const auto parity = xart.getCheck();
+				if (data_bits && parity != UARTCheck::None) --data_bits;
+				ready = Devsman::AddConfigurationResource(node, 0, "baud-rate", xart.getBaudRate()) &&
+					Devsman::AddConfigurationResource(node, 1, "data-bits", data_bits) &&
+					Devsman::AddConfigurationResource(node, 2, "parity", uint64(parity)) &&
+					Devsman::AddConfigurationResource(node, 3, "stop-half-bits", xart.getStopHalfBits());
+			}
 		}
-		if (ready) {
-			uint32 data_bits = xart.getWordLengthBits();
-			const auto parity = xart.getCheck();
-			if (data_bits && parity != UARTCheck::None) --data_bits;
-			ready = Devsman::AddConfigurationResource(node, 0, "baud-rate", xart.getBaudRate()) &&
-				Devsman::AddConfigurationResource(node, 1, "data-bits", data_bits) &&
-				Devsman::AddConfigurationResource(node, 2, "parity", uint64(parity)) &&
-				Devsman::AddConfigurationResource(node, 3, "stop-half-bits", xart.getStopHalfBits());
+		if (ready && &xart == static_cast<UART_t*>(&XART1)) {
+			auto& serial = SerialSTM32H7UART1();
+			auto* tty = serial.GetVTTY();
+			auto* terminal = tty && tty->type ? reinterpret_cast<vtty_type_t*>(tty->type) : nullptr;
+			const auto kind = node->fields.runtime_kind;
+			if (!terminal || (terminal->device_node && terminal->device_node != node) ||
+				(kind != DeviceRuntimeKind::None &&
+					(kind != DeviceRuntimeKind::Serial || node->fields.runtime.serial_port != &serial))) {
+				plogwarn("[UART] XART%u serial association unavailable or conflicting", (unsigned)id);
+				ready = false;
+			}
+			else {
+				// XART1's static UART node and VTTY share one borrowed serial runtime.
+				node->fields.runtime.serial_port = &serial;
+				node->fields.runtime_kind = DeviceRuntimeKind::Serial;
+				terminal->device_node = node;
+			}
 		}
 		if (!ready && created) Devsman::UnregisterBus(node);
 		return ready;

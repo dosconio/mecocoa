@@ -18,6 +18,9 @@
 #include "../include/devsman.com.hpp"
 #include "../include/taskman.com.hpp"
 
+// Reserve space for decoded frames, media indexes, and demuxed audio/video data.
+MCCA_NOMMU_HEAP_RESERVE(7 * 1024 * 1024);
+
 using namespace uni;
 
 // USB-HID keycodes mapping

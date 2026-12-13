@@ -14,6 +14,7 @@ enum class DistribMsg : stduint {
 	ReleaseSerial, // Release the serial port selected by an explicit device path.
 	ReleaseSerialAck, // Return the result to the thread requesting release.
 	CheckSerialOwners, // Wake the service to check claimants and retry completion messages.
+	FlushOutput, // Ask the service to flush pending remote terminal output.
 };
 
 constexpr stduint DistribSerialPathCapacity = 256;
@@ -39,11 +40,16 @@ struct DistribSerialInfo {
 };
 
 #if CONFIG_ENABLE_DISTRIBUTED
+constexpr stduint DistribFrameCapacity = 512;
+constexpr stduint DistribPayloadCapacity = 96;
+
 struct SerialChannel;
 namespace uni { class QueueLimited; }
 
 class Distributed {
 public:
+	static void CaptureSystemOutput(const char* data, stduint length);
+	static void CommitLogOutput();
 	static void Receive(SerialChannel& channel, const byte* data, stduint length);
 	static int BufferTerminalOutput(SerialChannel& channel, uni::QueueLimited* queue, const char* data, stduint length);
 };

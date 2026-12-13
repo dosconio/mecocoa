@@ -26,11 +26,12 @@ static void VTTY_Free(pureptr_t inp) {
 	DevFs::free_tty_id(pblock->id);
 	if (pblock->innput_queue.offss) {
 		delete[] pblock->innput_queue.offss;
+		pblock->innput_queue.offss = nullptr;
 	}
 	if (pblock->output_queue.slice.address) {
-		free((byte*)pblock->output_queue.slice.address);
+		delete[] reinterpret_cast<byte*>(pblock->output_queue.slice.address);
 	}
-	free(pblock);
+	delete pblock;
 }
 void RefreshConsoleBlockedStateUnlocked();
 Dnode* VTTY_Append(Console_t* con) {
@@ -40,17 +41,30 @@ Dnode* VTTY_Append(Console_t* con) {
 		return nullptr;
 	}
 	// VTTY registration is console/TTY bookkeeping and does not need GUI tree ownership.
-	auto p = vttys.Append(con);
-	if (!p) return nullptr;
 	const stduint SIZE_INN_BUF = 4096;
 	const stduint SIZE_INN_CNT = SIZE_INN_BUF / sizeof(uni::Pair<byte, byte>);
 	auto p_innbuf = new uni::Pair<byte, byte>[SIZE_INN_CNT];
 	const stduint SIZE_OUT_BUF = 4096;// ring buffer for async TTY text output
 	auto p_outbuf = new byte[SIZE_OUT_BUF];
 	auto pblock = new vtty_type_t();
+	if (!p_innbuf || !p_outbuf || !pblock) {
+		delete[] p_innbuf;
+		delete[] p_outbuf;
+		delete pblock;
+		return nullptr;
+	}
+	const int id = DevFs::allocate_tty_id();
+	auto p = id >= 0 ? vttys.Append(con) : nullptr;
+	if (!p) {
+		if (id >= 0) DevFs::free_tty_id(id);
+		delete[] p_innbuf;
+		delete[] p_outbuf;
+		delete pblock;
+		return nullptr;
+	}
 	pblock->innput_queue = uni::Queue<uni::Pair<byte, byte>>(p_innbuf, SIZE_INN_CNT);
 	pblock->output_queue = QueueLimited({_IMM(p_outbuf), SIZE_OUT_BUF});
-	pblock->id = DevFs::allocate_tty_id();
+	pblock->id = id;
 	p->type = _IMM(pblock);
 
 	if (Taskman::CurrentTB()) {
@@ -143,6 +157,7 @@ Dnode* DefaultVTTY() {
 
 #if CONFIG_ENABLE_DISTRIBUTED
 void outtxt(const char* data, stduint length) {
+	Distributed::CaptureSystemOutput(data, length);
 	auto* target = con0_out;
 	if (auto* serial = SerialObject::FromOutput(target)) serial->WriteLog(data, length);
 	else if (target) target->out(data, length);

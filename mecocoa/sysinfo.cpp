@@ -451,12 +451,20 @@ void printlog(loglevel_t level, const char* fmt, ...)
 		Letpara(paras, fmt);
 		printlogx(level, fmt, paras);
 		para_endo(paras);
+		#if CONFIG_ENABLE_DISTRIBUTED
+		Distributed::CommitLogOutput();
+		#endif
 		return;
 	}
-	SpinlockLocal lock(&log_lock);
-	Letpara(paras, fmt);
-	printlogx(level, fmt, paras);
-	para_endo(paras);
+	{
+		SpinlockLocal lock(&log_lock);
+		Letpara(paras, fmt);
+		printlogx(level, fmt, paras);
+		para_endo(paras);
+	}
+	#if CONFIG_ENABLE_DISTRIBUTED
+	Distributed::CommitLogOutput();
+	#endif
 }
 
 namespace uni {

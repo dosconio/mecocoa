@@ -16,6 +16,9 @@
 #include <cpp/System/Audiosys/Lyrics.hpp>
 #include "../include/syscall.hpp"
 
+// Reserve space for FLAC buffers, decoded lyrics, and other audio formats.
+MCCA_NOMMU_HEAP_RESERVE(7 * 1024 * 1024);
+
 using namespace uni;
 
 #define outsfmt(...) printf(__VA_ARGS__)

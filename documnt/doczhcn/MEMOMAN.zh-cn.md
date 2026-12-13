@@ -36,7 +36,24 @@
 
 noMMU 当前通过旧式匿名 RW 分配请求为用户堆扩容。文件映射、结构体形式的 MMAP 请求和 `mprotect` 返回失败。失败请求不会推进用户堆顶。
 
+### 用户程序堆预留
+
+ARM NoMMU 用户程序可通过 accm 的 `accm_nommu.h` 声明堆预留字节数；`aaaaa.h` 已包含该头文件。每个可执行程序只在一个源文件的全局作用域声明一次，不能把调用放进公共头文件。
+
+```cpp
+#include "aaaaa.h"
+
+MCCA_NOMMU_HEAP_RESERVE(2 * 1024 * 1024);
+```
+
+参数使用汇编器可计算的非负 32 位整数常量表达式，不接受运行时变量、C++ `constexpr` 标识符或 `sizeof`。声明通过 ELF Note 传递，名称为 `MCCA`、类型为 `1`，描述为两个 `uint32`：版本号 `1` 和预留字节数。重复声明、损坏记录或不支持的版本导致失败；其他架构保持原有堆策略。
+
+未声明的程序使用 `CONFIG_NommuHeapSize`，单位为 4 KiB，默认值 `256` 对应 1 MiB。加载时将对齐后的程序映像与堆预留量相加，再按现有 MPU 规则分配二次幂块；预留量不是独立物理块大小，也不是严格的堆使用上限。
+
+用户堆仍通过旧式匿名 RW 请求在映像块尾部扩展，扩展步长为 256 KiB；实际剩余空间不足一步时，小额分配也可能失败。该机制不增加进程控制块字段，不改变 `malloc/free` 和系统调用接口。
+
 ## 参考
 
 - [POSIX 文件映射规则](https://man7.org/linux/man-pages/man3/mmap.3p.html)
 - [Linux 文件映射与禁止执行挂载规则](https://man7.org/linux/man-pages/man2/mmap.2.html)
+- [ELF gABI：程序头和 Note 格式](https://gabi.xinuos.com/elf/08-pheader.html)

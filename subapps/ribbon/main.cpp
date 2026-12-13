@@ -3,8 +3,12 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <c/format/picture/PNG.h>
 #include <cpp/trait/StorageTrait.hpp>
+
+// The streamed wallpaper still needs a complete screen-sized output buffer.
+MCCA_NOMMU_HEAP_RESERVE(2 * 1024 * 1024);
 
 Lango current_lang = Lango_English;
 static sint32 ribbon_utc_offset_minutes = 0;
@@ -34,19 +38,46 @@ static stduint cached_win_count = 0;
 static Button* taskbar_buttons[kMaxTaskbarWindows] = {};
 static bool taskbar_btn_was_pressed[kMaxTaskbarWindows] = {};
 
-static void ScaleImage(const Color* src, stduint src_w, stduint src_h,
-	Color* dst, stduint dst_w, stduint dst_h)
-{
-	if (!src || !dst || !src_w || !src_h || !dst_w || !dst_h) return;
-	for0(dy, dst_h) {
-		stduint sy = (dy * src_h) / dst_h;
-		if (sy >= src_h) sy = src_h - 1;
-		for0(dx, dst_w) {
-			stduint sx = (dx * src_w) / dst_w;
-			if (sx >= src_w) sx = src_w - 1;
-			dst[dy * dst_w + dx] = src[sy * src_w + sx];
+static ImageResult ReadWallpaperRows(IImageSurface& surface, const ImageInfo& info, Color* pixels, Size2 size, trait::Malloc& allocator) {
+	const stduint row_size = stduint(info.width) * sizeof(Color);
+	Color* source_row = (Color*)malloc(row_size);
+	if (!source_row) return ImageResult::OUT_OF_MEMORY;
+
+	ImageBuffer row;
+	ImageBufferClear(row);
+	row.pixels = source_row;
+	row.size = row_size;
+	stduint last_sy = stduint(-1);
+	ImageResult result = ImageResult::OK;
+	const stduint sx_step = info.width / size.x;
+	const stduint sx_fraction = info.width % size.x;
+	for0(dy, size.y) {
+		const stduint sy = stduint(uint64(dy) * info.height / size.y);
+		// Reuse a decoded row when upscaling; every new request advances the PNG stream.
+		if (sy != last_sy) {
+			result = surface.ReadPixels(Rectangle(Point(0, sy), Size2(info.width, 1)), row, allocator);
+			if (result != ImageResult::OK) break;
+			last_sy = sy;
+		}
+		Color* destination_row = pixels + dy * size.x;
+		stduint sx = 0, sx_remainder = 0;
+		// Preserve nearest-neighbor sampling without a division for each destination pixel.
+		for0(dx, size.x) {
+			destination_row[dx] = source_row[sx];
+			sx += sx_step;
+			sx_remainder += sx_fraction;
+			if (sx_remainder >= size.x) {
+				sx_remainder -= size.x;
+				++sx;
+			}
 		}
 	}
+	// Decode trailing rows too, so a truncated image cannot replace the current wallpaper.
+	if (result == ImageResult::OK && last_sy != info.height - 1) {
+		result = surface.ReadPixels(Rectangle(Point(0, info.height - 1), Size2(info.width, 1)), row, allocator);
+	}
+	free(source_row);
+	return result;
 }
 
 static void TryLoadWallpaper(Size2 target_screen) {
@@ -97,38 +128,56 @@ static void TryLoadWallpaper(Size2 target_screen) {
 		return;
 	}
 	{
-		ImageBuffer imgBuf;
-		ImageBufferClear(imgBuf);
-		StdMalloc myMalloc;
+		StdMalloc allocator;
 		ImageDecodeOptions options;
 		ImageDecodeOptionsInit(options);
-
-		ImageResult res = pngCodec.Decode(storage, imgBuf, myMalloc, options);
-		if (res != ImageResult::OK || !imgBuf.pixels || !imgBuf.width || !imgBuf.height) {
-			plogwarn("ribbon: PNG decode res=%d %ux%u pix=%d", (int)res, (unsigned)imgBuf.width, (unsigned)imgBuf.height, imgBuf.pixels ? 1 : 0);
-			if (imgBuf.pixels) ImageBufferFree(imgBuf);
+		options.preferredFormat = PixelFormat::ARGB8888;
+		IImageSurface* surface = nullptr;
+		ImageResult result = pngCodec.OpenSurface(storage, surface, allocator, options, ImageAccessMode::READ_ONLY);
+		if (result != ImageResult::OK || !surface) {
+			plogwarn("ribbon: PNG open res=%d", (int)result);
+			if (surface) surface->Release();
 			fclose(fp);
 			return;
 		}
-		stdsint set_ret = -1;
-		if (target_screen.x > 0 && target_screen.y > 0 &&
-			(imgBuf.width != target_screen.x || imgBuf.height != target_screen.y)) {
-			Color* scaled = (Color*)malloc(target_screen.x * target_screen.y * sizeof(Color));
-			if (!scaled) {
-				plogwarn("ribbon: scale buffer failed for %ux%u", (unsigned)target_screen.x, (unsigned)target_screen.y);
-				ImageBufferFree(imgBuf);
-				fclose(fp);
-				return;
-			}
-			ScaleImage((Color*)imgBuf.pixels, imgBuf.width, imgBuf.height, scaled, target_screen.x, target_screen.y);
-			set_ret = sys_set_wallpaper(scaled, target_screen.x, target_screen.y);
-			free(scaled);
+
+		ImageInfo info = {};
+		result = surface->GetInfo(info);
+		if (result != ImageResult::OK || !info.width || !info.height ||
+			info.width > uint32(INT_MAX) || info.height > uint32(INT_MAX) ||
+			info.width > uint32(-1) / sizeof(Color)) {
+			plogwarn("ribbon: invalid PNG info res=%d %ux%u", (int)result, (unsigned)info.width, (unsigned)info.height);
+			surface->Release();
+			fclose(fp);
+			return;
+		}
+		const Size2 output_size = target_screen.x && target_screen.y ? target_screen : Size2(info.width, info.height);
+		if (output_size.x > stduint(INT_MAX) || output_size.y > stduint(INT_MAX) ||
+			output_size.x > stduint(-1) / sizeof(Color) / output_size.y) {
+			plogwarn("ribbon: invalid wallpaper size %ux%u", (unsigned)output_size.x, (unsigned)output_size.y);
+			surface->Release();
+			fclose(fp);
+			return;
+		}
+
+		// Keep only the final screen-sized image and one source scanline in the application.
+		Color* wallpaper = (Color*)malloc(output_size.x * output_size.y * sizeof(Color));
+		if (!wallpaper) {
+			plogwarn("ribbon: wallpaper buffer failed for %ux%u", (unsigned)output_size.x, (unsigned)output_size.y);
+			surface->Release();
+			fclose(fp);
+			return;
+		}
+		result = ReadWallpaperRows(*surface, info, wallpaper, output_size, allocator);
+		surface->Release();
+		if (result == ImageResult::OK) {
+			const stdsint set_ret = sys_set_wallpaper(wallpaper, output_size.x, output_size.y);
+			if (set_ret < 0) plogwarn("ribbon: set wallpaper failed ret=%d", (int)set_ret);
 		}
 		else {
-			set_ret = sys_set_wallpaper(imgBuf.pixels, imgBuf.width, imgBuf.height);
+			plogwarn("ribbon: PNG row decode res=%d", (int)result);
 		}
-		if (set_ret < 0) plogwarn("ribbon: set wallpaper failed ret=%d", (int)set_ret);
-		ImageBufferFree(imgBuf);
+		free(wallpaper);
 	}
 	fclose(fp);
 }

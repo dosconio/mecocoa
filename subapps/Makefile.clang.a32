@@ -20,6 +20,8 @@ MCCA_CC ?= clang --target=armv7em-none-eabihf
 MCCA_CXX ?= clang++ --target=armv7em-none-eabihf
 MCCA_CRT0 = $(MCCA_SYSROOT)/usr/lib/$(MCCA_TRIPLE)/crt0.o
 MCCA_LIBC_PIC = $(MCCA_SYSROOT)/usr/lib/$(MCCA_TRIPLE)/libc-pic.a
+MCCA_HEAP_HEADER = $(MCCA_SYSROOT)/usr/include/accm_nommu.h
+MCCA_HEAP_APPS = $(BIN_DIR)/ribbon $(BIN_DIR)/playmzk $(BIN_DIR)/playmov
 # the POSIX API layer names id_t/pid_t/uid_t as macros, so the C library must not typedef them
 MCCA_COMFLAGS = -D_ACCM=0x2032 -D_OPT_ARM32 -D_DEBUG -D_ID_T_DECLARED -D_PID_T_DECLARED -D_UID_T_DECLARED -I$(uincpath) -I$(uincpath)/c/ISO_IEC_STD -I$(uincpath)/c/API-POSIX -Iaccmlib/sysroot/usr/include
 MCCA_CFLAGS_PIE = $(MCCA_COMFLAGS) -O2 -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 \
@@ -53,6 +55,7 @@ apps=\
 	$(BIN_DIR)/whoami \
 	$(BIN_DIR)/id \
 	$(BIN_DIR)/netinfo \
+	$(BIN_DIR)/chserial \
 	$(BIN_DIR)/testudp \
 	$(BIN_DIR)/testtcp \
 	$(BIN_DIR)/sysc \
@@ -62,6 +65,9 @@ apps=\
 
 .PHONY: all clean
 all: $(apps)
+
+# An undefined root retains the executable note through --gc-sections and -s.
+$(MCCA_HEAP_APPS): MCCA_LDLIBS_PIE += -Wl,-u,__mcca_heap_note
 
 $(BIN_DIR)/testpie: subapps/testpie.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK testpie (NoMMU PIE)"
@@ -155,6 +161,11 @@ $(BIN_DIR)/netinfo: subapps/netinfo.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@mkdir -p $(BIN_DIR)
 	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
 
+$(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.com.hpp include/console.hpp $(wildcard include/autoconf.h) $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK chserial (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
 $(BIN_DIR)/testudp: subapps/testudp.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK testudp (NoMMU PIE)"
 	@mkdir -p $(BIN_DIR)
@@ -187,3 +198,6 @@ $(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(
 
 clean:
 	@rm -rf $(BIN_DIR)
+
+# Keep source prerequisites first because the single-source recipes use $<.
+$(apps): $(MCCA_SYSROOT)/usr/include/aaaaa.h $(MCCA_HEAP_HEADER) subapps/Makefile.clang.a32

@@ -10,6 +10,29 @@ extern Mutex console_waiters_mutex;
 namespace {
 	constexpr stduint SerialRxCapacity = 1024;
 	constexpr stduint SerialRxBatchSize = 64;
+	constexpr stduint HandshakeTimeoutSeconds = 60;
+	constexpr char HandshakeToken[] = "PHINA.NET";
+	constexpr stduint MaxRemoteCots = 4;
+	constexpr stduint LogChunkCount = 8;
+	constexpr stduint OutputFlushDelayTicks = 1;
+
+	enum class ProtocolState { WaitingHello, WaitingReady, Ready, Closing };
+
+	struct RemoteTerminal : Console_t {
+		stduint tid = 0;
+		Dnode* tty = nullptr;
+		uni::Atomic<pureptr_t> cot{nullptr};
+		bool log = false, closing = false;
+		uni::UniquePtr<RemoteTerminal> next;
+		int out(const char* data, stduint length) override;
+		int inn() override { return -1; }
+	};
+
+	struct LogChunk {
+		uni::Atomic<stduint> sequence{0};
+		stduint length = 0;
+		char data[DistribPayloadCapacity];
+	};
 }
 
 // Reserve a completion before changing a route so an IPC retry can outlive the RX buffer.
@@ -25,10 +48,19 @@ struct SerialChannel {
 	SerialObject& serial;
 	uni::UniquePtr<SerialReply> completion;
 	bool cleared_default = false;
+	ProtocolState protocol_state = ProtocolState::WaitingHello;
+	stduint handshake_started = 0;
+	char frame[DistribFrameCapacity], transmit[DistribFrameCapacity];
+	stduint frame_used = 0;
+	const char* discard_reason = nullptr;
+	bool bye_ack = false;
+	int32 end_status = 0;
+	uni::UniquePtr<RemoteTerminal> terminals;
+	uni::UniquePtr<SerialReply> release_reply;
 	char storage[SerialRxCapacity];
 	QueueLimited input;
 	Spinlock input_lock;
-	bool rx_notified = false;
+	bool rx_notified = false, input_desynced = false, reset_parser = false;
 	uint32 received_bytes = 0, dropped_rx = 0;
 	uni::Atomic<stduint> output_used{0};
 	uni::Atomic<uint32> dropped_output{0};
@@ -42,6 +74,94 @@ namespace {
 	uni::UniquePtr<SerialReply> pending_replies;
 	stduint check_generation = 0, check_started = 0;
 	bool check_armed = false;
+	uni::Atomic<byte> output_wake_pending{0};
+	uni::Atomic<bool> log_enabled{false}, log_committed{false};
+	uni::Atomic<stduint> log_users{0}, log_write{0};
+	uni::Atomic<uint32> log_dropped{0};
+	LogChunk log_chunks[LogChunkCount];
+	stduint log_read = 0;
+	uni::Atomic<byte> log_staging_busy{0};
+	char log_staging[DistribPayloadCapacity];
+	stduint log_staging_used = 0;
+
+	void ServiceChannels(bool check_exits, bool flush_output = false);
+	void ConsumeProtocolBytes(SerialChannel& channel, const byte* data, stduint length);
+	bool SendProtocolFrame(SerialChannel& channel, const char* opcode, stduint target, const char* data = nullptr, stduint length = 0);
+
+	void WakeOutput() {
+		if (output_wake_pending.exchange(1)) return;
+		// One tick merges adjacent formatter writes while still flushing prompts without a newline.
+		if (!Systime::AppendDriverMessage(OutputFlushDelayTicks, Task_Distrib, _IMM(DistribMsg::FlushOutput)))
+			output_wake_pending.store(0);
+	}
+
+	int RemoteTerminal::out(const char* data, stduint length) {
+		// Task_Console holds console_waiters_mutex across this call and terminal validation.
+		if (closing) return static_cast<int>(length);
+		auto* queue = VTTY_OUTQ(tty);
+		const int written = queue ? queue->out(data, length) : 0;
+		if (written) WakeOutput();
+		return written;
+	}
+
+	bool PublishLogStaging() {
+		if (!log_staging_used) return true;
+		const auto position = log_write.load();
+		auto& chunk = log_chunks[position % LogChunkCount];
+		const bool available = chunk.sequence.load(uni::MemoryOrder_Acquire) == position;
+		if (available) {
+			chunk.length = log_staging_used;
+			MemCopyN(chunk.data, log_staging, log_staging_used);
+			log_write.store(position + 1);
+			chunk.sequence.store(position + 1, uni::MemoryOrder_Release);
+		}
+		else log_dropped.fetch_add(uint32(log_staging_used));
+		log_staging_used = 0;
+		return available;
+	}
+
+	void CommitCapturedLog() {
+		log_users.fetch_add(1);
+		byte idle = 0;
+		if (log_enabled.load() && log_staging_busy.compare_exchange(idle, 1)) {
+			PublishLogStaging();
+			log_staging_busy.store(0);
+		}
+		log_users.fetch_sub(1);
+	}
+
+	void UpdateLogCapture() {
+		bool subscribed = false;
+		for (auto* channel = channels.get(); channel; channel = channel->next.get()) {
+			for (auto* terminal = channel->terminals.get(); terminal; terminal = terminal->next.get())
+				subscribed = subscribed || (terminal->log && !terminal->closing);
+		}
+		if (subscribed && !log_enabled.load()) {
+			while (log_users.load()) Taskman::Schedule(true);
+			log_read = 0;
+			log_staging_used = 0;
+			log_write.store(0);
+			log_dropped.store(0);
+			log_committed.store(false);
+			for (stduint index = 0; index < LogChunkCount; ++index) log_chunks[index].sequence.store(index);
+		}
+		log_enabled.store(subscribed);
+	}
+
+	void BeginRemoteCleanup(SerialChannel& channel, int32 status, bool bye = false) {
+		if (channel.protocol_state == ProtocolState::Closing) {
+			if (status) { channel.end_status = status; channel.bye_ack = false; }
+			return;
+		}
+		channel.protocol_state = ProtocolState::Closing;
+		channel.end_status = status;
+		channel.bye_ack = bye;
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			for (auto* terminal = channel.terminals.get(); terminal; terminal = terminal->next.get()) terminal->closing = true;
+		}
+		UpdateLogCapture();
+	}
 
 	bool ArmOwnerCheck() {
 		if (check_armed) return true;
@@ -72,11 +192,13 @@ namespace {
 	}
 
 	int32 FinishSerial(uni::UniquePtr<SerialChannel>& link, bool notify_owner) {
+		if (link->bye_ack) SendProtocolFrame(*link, "BYE_ACK", 0);
 		const auto result = link->serial.ReleaseDistributed(*link, link->cleared_default, link->output_used);
 		if (result < 0) return static_cast<int32>(result);
 		uni::UniquePtr<SerialChannel> finished(link.release());
 		link.reset(finished->next.release());
-		if (notify_owner) Complete(finished->completion, static_cast<int32>(result));
+		if (notify_owner) Complete(finished->completion, finished->end_status ? finished->end_status : static_cast<int32>(result));
+		if (finished->release_reply) Complete(finished->release_reply, static_cast<int32>(result));
 		return static_cast<int32>(result);
 	}
 
@@ -88,10 +210,14 @@ namespace {
 		else if (Systime::GetTick() - check_started < Systime::GetTickFrequency()) return;
 		// Any later IPC or RX wake also catches up if Devsman dropped a timer message.
 		check_armed = false;
-		for (auto* link = &channels; *link;) {
-			if (OwnerActive((*link)->completion->tid) || FinishSerial(*link, false) < 0)
-				link = &(*link)->next;
+		output_wake_pending.store(0);
+		for (auto* channel = channels.get(); channel; channel = channel->next.get()) {
+			if (!OwnerActive(channel->completion->tid)) BeginRemoteCleanup(*channel, 0);
+			if ((channel->protocol_state == ProtocolState::WaitingHello || channel->protocol_state == ProtocolState::WaitingReady) &&
+				Systime::GetTick() - channel->handshake_started >= Systime::GetTickFrequency() * HandshakeTimeoutSeconds)
+				BeginRemoteCleanup(*channel, -ETIMEDOUT);
 		}
+		ServiceChannels(true);
 		for (auto* link = &pending_replies; *link;) {
 			if (DeliverReply(**link)) link->reset((*link)->next.release());
 			else link = &(*link)->next;
@@ -115,15 +241,466 @@ namespace {
 	void DrainInput(SerialChannel& channel) {
 		byte data[SerialRxBatchSize];
 		stduint count = 0;
-		bool more;
+		bool more, reset;
 		{
 			SpinlockLocal guard(&channel.input_lock);
 			while (count < sizeof(data) && !channel.input.is_empty()) data[count++] = byte(channel.input.inn());
 			channel.received_bytes += uint32(count);
+			reset = channel.reset_parser;
+			channel.reset_parser = false;
 			more = !channel.input.is_empty();
 			channel.rx_notified = more;
 		}
-		if (more) NotifyInput(channel);
+		if (reset) { channel.frame_used = 0; channel.discard_reason = nullptr; }
+		if (count) ConsumeProtocolBytes(channel, data, count);
+		if (more && channel.protocol_state != ProtocolState::Closing) NotifyInput(channel);
+	}
+
+	bool SendProtocolFrame(SerialChannel& channel, const char* opcode, stduint target, const char* data, stduint length) {
+		if (length > DistribPayloadCapacity) return false;
+		stduint used = 0;
+		auto append = [&](char value) {
+			if (used >= sizeof(channel.transmit)) return false;
+			channel.transmit[used++] = value;
+			return true;
+		};
+		const char* prefix = "AW1 ";
+		while (*prefix) append(*prefix++);
+		while (*opcode) {
+			if (!append(*opcode++)) return false;
+		}
+		append(' ');
+		char number[3 * sizeof(stduint)];
+		stduint digits = 0;
+		do {
+			number[digits++] = '0' + target % 10;
+			target /= 10;
+		} while (target);
+		while (digits) append(number[--digits]);
+		if (data) {
+			append(' ');
+			append('"');
+			const char* hex = "0123456789ABCDEF";
+			for (stduint index = 0; index < length; ++index) {
+				const byte value = byte(data[index]);
+				switch (value) {
+				case '\n': append('\\'); append('n'); break;
+				case '\r': append('\\'); append('r'); break;
+				case '\t': append('\\'); append('t'); break;
+				case '\\': case '"': append('\\'); append(char(value)); break;
+				default:
+					if (value < ' ' || value == 127) {
+						append('\\'); append('x'); append(hex[value >> 4]); append(hex[value & 15]);
+					}
+					else append(char(value));
+					break;
+				}
+			}
+			append('"');
+		}
+		if (!append('\n')) return false;
+		// A failed partial write ends the link; another frame must never complete its prefix.
+		const auto written = channel.serial.WriteDistributed(reinterpret_cast<const byte*>(channel.transmit), used);
+		if (written != static_cast<stdsint>(used)) {
+			BeginRemoteCleanup(channel, -EIO);
+			return false;
+		}
+		return true;
+	}
+
+	void ProtocolError(SerialChannel& channel, stduint target, const char* reason) {
+		SendProtocolFrame(channel, "ERR", target, reason, StrLength(reason));
+	}
+
+	struct ProtocolFrame {
+		char* opcode = nullptr;
+		stduint target = 0;
+		char* data = nullptr;
+		stduint length = 0;
+	};
+
+	int HexDigit(char value) {
+		if (value >= '0' && value <= '9') return value - '0';
+		if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+		if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+		return -1;
+	}
+
+	bool ParseProtocolFrame(char* text, ProtocolFrame& frame) {
+		if (StrCompareN(text, "AW1 ", 4)) return false;
+		char* cursor = text + 4;
+		frame.opcode = cursor;
+		while (*cursor && *cursor != ' ') ++cursor;
+		if (cursor == frame.opcode || !*cursor) return false;
+		*cursor++ = '\0';
+		if (*cursor < '0' || *cursor > '9') return false;
+		while (*cursor >= '0' && *cursor <= '9') {
+			const stduint digit = *cursor++ - '0';
+			if (frame.target > (~stduint(0) - digit) / 10) return false;
+			frame.target = frame.target * 10 + digit;
+		}
+		if (!*cursor) return true;
+		if (*cursor++ != ' ' || *cursor++ != '"') return false;
+		frame.data = cursor;
+		char* decoded = cursor;
+		while (*cursor && *cursor != '"') {
+			byte value = byte(*cursor++);
+			if (value == '\\') {
+				switch (*cursor++) {
+				case 'n': value = '\n'; break;
+				case 'r': value = '\r'; break;
+				case 't': value = '\t'; break;
+				case '\\': value = '\\'; break;
+				case '"': value = '"'; break;
+				case 'x': {
+					if (!cursor[0] || !cursor[1]) return false;
+					const int high = HexDigit(cursor[0]), low = HexDigit(cursor[1]);
+					if (high < 0 || low < 0) return false;
+					value = byte((high << 4) | low);
+					cursor += 2;
+					break;
+				}
+				default: return false;
+				}
+			}
+			else if (value < ' ' || value == 127) return false;
+			if (frame.length >= DistribPayloadCapacity) return false;
+			*decoded++ = char(value);
+			++frame.length;
+		}
+		if (*cursor != '"' || cursor[1]) return false;
+		return true;
+	}
+
+	RemoteTerminal* FindTerminal(SerialChannel& channel, stduint target, bool log) {
+		for (auto* terminal = channel.terminals.get(); terminal; terminal = terminal->next.get()) {
+			if (terminal->log == log && (log ? reinterpret_cast<vtty_type_t*>(terminal->tty->type)->id : terminal->tid) == target)
+				return terminal;
+		}
+		return nullptr;
+	}
+
+	bool FlushTerminal(SerialChannel& channel, RemoteTerminal& terminal) {
+		byte data[DistribPayloadCapacity];
+		stduint count = 0;
+		bool more;
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			auto* queue = VTTY_OUTQ(terminal.tty);
+			while (count < sizeof(data) && queue && !queue->is_empty()) data[count++] = byte(queue->inn());
+			more = queue && !queue->is_empty();
+		}
+		if (count && !channel.end_status) {
+			const stduint target = terminal.log ? reinterpret_cast<vtty_type_t*>(terminal.tty->type)->id : terminal.tid;
+			SendProtocolFrame(channel, terminal.log ? "LOG_DATA" : "COT_DATA", target, reinterpret_cast<const char*>(data), count);
+		}
+		if (more) WakeOutput();
+		return !more;
+	}
+
+	void OpenRemoteTerminal(SerialChannel& channel, bool log) {
+		stduint cots = 0;
+		for (auto* terminal = channel.terminals.get(); terminal; terminal = terminal->next.get()) {
+			if (terminal->log && log) {
+				ProtocolError(channel, 0, "LOG_ALREADY_OPEN");
+				return;
+			}
+			if (!terminal->log) ++cots;
+		}
+		if (!log && cots >= MaxRemoteCots) {
+			ProtocolError(channel, 0, "COT_LIMIT");
+			return;
+		}
+		auto terminal = uni::make_unique<RemoteTerminal>();
+		if (!terminal) {
+			ProtocolError(channel, 0, "NO_MEMORY");
+			return;
+		}
+		terminal->log = log;
+		bool ready = false;
+		stduint target = 0;
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			terminal->tty = VTTY_Append(terminal.get());
+			if (terminal->tty) {
+				auto* tty = reinterpret_cast<vtty_type_t*>(terminal->tty->type);
+				if (log) {
+					tty->master_pid = 0;
+					target = tty->id;
+					ready = true;
+				}
+				else {
+					// Holding the TTY mutex keeps membership and master_pid stable if cot exits immediately.
+					ready = VTTY_EnsureTerminalShell(terminal->tty, &terminal->cot) != nullptr;
+					terminal->tid = tty->master_pid;
+					target = terminal->tid; // Main-thread TIDs are assigned the process ID by AppendThread.
+				}
+				if (!ready) {
+					vttys.Remove(terminal->tty);
+					terminal->tty = nullptr;
+				}
+			}
+		}
+		if (!ready) {
+			ProtocolError(channel, 0, "CREATE_FAILED");
+			return;
+		}
+		terminal->next.reset(channel.terminals.release());
+		channel.terminals.reset(terminal.release());
+		if (log) UpdateLogCapture();
+		SendProtocolFrame(channel, log ? "LOG_OPENED" : "COT_OPENED", target);
+	}
+
+	void WriteRemoteCot(SerialChannel& channel, const ProtocolFrame& frame) {
+		auto* terminal = FindTerminal(channel, frame.target, false);
+		if (!terminal || terminal->closing || !terminal->cot.load()) {
+			ProtocolError(channel, frame.target, "NO_SUCH_COT");
+			return;
+		}
+		stduint accepted = 0;
+		bool interrupt = false;
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			auto* queue = VTTY_INNQ(terminal->tty);
+			while (accepted < frame.length) {
+				byte value = byte(frame.data[accepted]);
+				if (value == 0x03) interrupt = true;
+				else {
+					if (value == '\r') value = '\n';
+					else if (value == 127) value = '\b';
+					if (!queue || queue->isFull() || !queue->Enqueue({value, 0})) break;
+				}
+				++accepted;
+			}
+		}
+		// Process exit detaches TTY membership under console_waiters_mutex, so interrupt outside that lock.
+		if (interrupt) Consman::InterruptForeground(terminal->tty, false);
+		Consman::WakeBlockedWaiters();
+		char number[3 * sizeof(stduint)];
+		String(number, sizeof(number)).Format("%u", unsigned(accepted));
+		SendProtocolFrame(channel, "COT_WRITTEN", frame.target, number, StrLength(number));
+	}
+
+	void CloseLog(SerialChannel& channel, stduint target) {
+		auto* link = &channel.terminals;
+		while (*link && (!(*link)->log || reinterpret_cast<vtty_type_t*>((*link)->tty->type)->id != target))
+			link = &(*link)->next;
+		if (!*link) {
+			ProtocolError(channel, target, "NO_SUCH_LOG");
+			return;
+		}
+		uni::UniquePtr<RemoteTerminal> terminal(link->release());
+		link->reset(terminal->next.release());
+		UpdateLogCapture();
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			vttys.Remove(terminal->tty);
+			terminal->tty = nullptr;
+		}
+		SendProtocolFrame(channel, "LOG_CLOSED", target);
+	}
+
+	void HandleProtocolFrame(SerialChannel& channel, char* text) {
+		ProtocolFrame frame;
+		if (!ParseProtocolFrame(text, frame)) {
+			ProtocolError(channel, 0, "BAD_FRAME");
+			return;
+		}
+		const bool no_data = !frame.data || !frame.length;
+		if (!StrCompare(frame.opcode, "BYE") && !frame.target && no_data) {
+			BeginRemoteCleanup(channel, 0, true);
+			return;
+		}
+		if (!StrCompare(frame.opcode, "HELLO") && !frame.target &&
+			(channel.protocol_state == ProtocolState::WaitingHello || channel.protocol_state == ProtocolState::WaitingReady)) {
+			if (!frame.data || frame.length != sizeof(HandshakeToken) - 1 ||
+				StrCompareN(frame.data, HandshakeToken, sizeof(HandshakeToken) - 1)) {
+				ProtocolError(channel, 0, "BAD_TOKEN");
+				return;
+			}
+			channel.handshake_started = Systime::GetTick();
+			channel.protocol_state = ProtocolState::WaitingReady;
+			SendProtocolFrame(channel, "WELCOME", 0, frame.data, frame.length);
+			return;
+		}
+		if (!StrCompare(frame.opcode, "READY") && !frame.target && no_data &&
+			(channel.protocol_state == ProtocolState::WaitingReady || channel.protocol_state == ProtocolState::Ready)) {
+			channel.protocol_state = ProtocolState::Ready;
+			SendProtocolFrame(channel, "READY_ACK", 0);
+			return;
+		}
+		if (channel.protocol_state != ProtocolState::Ready) {
+			ProtocolError(channel, frame.target, "NOT_READY");
+			return;
+		}
+		if (!StrCompare(frame.opcode, "PING") && !frame.target && no_data)
+			SendProtocolFrame(channel, "PONG", 0);
+		else if (!StrCompare(frame.opcode, "COT_OPEN") && !frame.target && no_data)
+			OpenRemoteTerminal(channel, false);
+		else if (!StrCompare(frame.opcode, "COT_WRITE") && frame.data)
+			WriteRemoteCot(channel, frame);
+		else if (!StrCompare(frame.opcode, "COT_CLOSE") && no_data) {
+			auto* terminal = FindTerminal(channel, frame.target, false);
+			if (!terminal) ProtocolError(channel, frame.target, "NO_SUCH_COT");
+			else {
+				MutexLocal guard(&console_waiters_mutex);
+				terminal->closing = true;
+			}
+		}
+		else if (!StrCompare(frame.opcode, "LOG_OPEN") && !frame.target && no_data)
+			OpenRemoteTerminal(channel, true);
+		else if (!StrCompare(frame.opcode, "LOG_CLOSE") && no_data)
+			CloseLog(channel, frame.target);
+		else ProtocolError(channel, frame.target, "BAD_OPERATION");
+	}
+
+	void ConsumeProtocolBytes(SerialChannel& channel, const byte* data, stduint length) {
+		for (stduint index = 0; index < length && channel.protocol_state != ProtocolState::Closing; ++index) {
+			const byte value = data[index];
+			if (value == '\n') {
+				if (channel.discard_reason) ProtocolError(channel, 0, channel.discard_reason);
+				else {
+					if (channel.frame_used && channel.frame[channel.frame_used - 1] == '\r') --channel.frame_used;
+					channel.frame[channel.frame_used] = '\0';
+					if (channel.frame_used) HandleProtocolFrame(channel, channel.frame);
+				}
+				channel.frame_used = 0;
+				channel.discard_reason = nullptr;
+			}
+			else if (channel.frame_used >= sizeof(channel.frame) - 1) channel.discard_reason = "FRAME_TOO_LONG";
+			else if (!channel.discard_reason) {
+				// A raw NUL cannot appear in the textual envelope; payload NUL uses \x00.
+				if (!value) channel.discard_reason = "BAD_FRAME";
+				else channel.frame[channel.frame_used++] = char(value);
+			}
+		}
+	}
+
+	void FlushCapturedLog(bool periodic) {
+		if (!log_enabled.load() || (!periodic && !log_committed.exchange(false))) return;
+		CommitCapturedLog();
+		const uint32 dropped = log_dropped.exchange(0);
+		if (dropped) {
+			char number[3 * sizeof(uint32)];
+			String(number, sizeof(number)).Format("%u", unsigned(dropped));
+			for (auto* channel = channels.get(); channel; channel = channel->next.get()) {
+				for (auto* terminal = channel->terminals.get(); terminal; terminal = terminal->next.get()) {
+					if (terminal->log && !terminal->closing)
+						SendProtocolFrame(*channel, "LOG_DROPPED", reinterpret_cast<vtty_type_t*>(terminal->tty->type)->id, number, StrLength(number));
+				}
+			}
+		}
+		for (stduint index = 0; index < LogChunkCount; ++index) {
+			auto& chunk = log_chunks[log_read % LogChunkCount];
+			if (chunk.sequence.load(uni::MemoryOrder_Acquire) != log_read + 1) break;
+			for (auto* channel = channels.get(); channel; channel = channel->next.get()) {
+				for (auto* terminal = channel->terminals.get(); terminal; terminal = terminal->next.get()) {
+					if (terminal->log && !terminal->closing)
+						SendProtocolFrame(*channel, "LOG_DATA", reinterpret_cast<vtty_type_t*>(terminal->tty->type)->id, chunk.data, chunk.length);
+				}
+			}
+			chunk.sequence.store(log_read + LogChunkCount, uni::MemoryOrder_Release);
+			++log_read;
+		}
+	}
+
+	#if defined(_ARCH_ARM_ProfileM) && !CONFIG_ENABLE_MMU
+	void TerminateRemoteProcesses(RemoteTerminal& terminal) {
+		stduint attempts;
+		{
+			MutexLocal guard(&console_waiters_mutex);
+			auto* tty = reinterpret_cast<vtty_type_t*>(terminal.tty->type);
+			attempts = tty->proc_group.Count() + 1;
+		}
+		// Bound each cleanup pass even if another group member creates children during teardown.
+		while (attempts--) {
+			stduint pid = 0;
+			{
+				MutexLocal guard(&console_waiters_mutex);
+				auto* tty = reinterpret_cast<vtty_type_t*>(terminal.tty->type);
+				if (terminal.cot.load() && terminal.tid >= TaskCount) pid = terminal.tid;
+				else for (stduint index = tty->proc_group.Count(); index > 0; --index) {
+					const auto candidate_pid = tty->proc_group[index - 1];
+					if (candidate_pid < TaskCount) continue;
+					auto* process = Taskman::Locate(candidate_pid);
+					if (process && process->state == ProcessBlock::State::Active) {
+						pid = candidate_pid;
+						break;
+					}
+				}
+			}
+			if (pid < TaskCount) break;
+			// H7 has no signal delivery yet; Exit needs the TTY mutex free and no caller-owned process reference.
+			if (!Taskman::Exit(Taskman::Locate(pid), 128 + SIGKILL)) break;
+		}
+	}
+	#endif
+
+	void CheckRemoteCots(SerialChannel& channel, bool check_exits, bool flush_output) {
+		for (auto* link = &channel.terminals; *link;) {
+			auto* terminal = link->get();
+			if (!terminal->log) {
+				if (check_exits && !terminal->cot.load()) {
+					MutexLocal guard(&console_waiters_mutex);
+					terminal->closing = true;
+				}
+				if (terminal->closing) {
+					#if defined(_ARCH_ARM_ProfileM) && !CONFIG_ENABLE_MMU
+					TerminateRemoteProcesses(*terminal);
+					#endif
+					bool detached;
+					{
+						MutexLocal guard(&console_waiters_mutex);
+						auto* tty = reinterpret_cast<vtty_type_t*>(terminal->tty->type);
+						#if !defined(_ARCH_ARM_ProfileM) || CONFIG_ENABLE_MMU
+						// Kill the existing TTY group before releasing storage still reachable by its members.
+						if (terminal->cot.load() && terminal->tid >= TaskCount) sys_kill(terminal->tid, SIGKILL, 0);
+						for (stduint index = 0; index < tty->proc_group.Count(); ++index) {
+							const auto pid = tty->proc_group[index];
+							if (pid >= TaskCount) sys_kill(pid, SIGKILL, 0);
+						}
+						#endif
+						detached = !terminal->cot.load() && !tty->proc_group.Count();
+					}
+					if (!detached) {
+						link = &terminal->next;
+						continue;
+					}
+				}
+			}
+			const bool drained = (!flush_output && !terminal->closing) || FlushTerminal(channel, *terminal);
+			if (terminal->closing && !drained) {
+				link = &terminal->next;
+				continue;
+			}
+			if (terminal->closing) {
+				if (!terminal->log && channel.protocol_state != ProtocolState::Closing)
+					SendProtocolFrame(channel, "COT_EXIT", terminal->tid);
+				uni::UniquePtr<RemoteTerminal> finished(link->release());
+				link->reset(finished->next.release());
+				MutexLocal guard(&console_waiters_mutex);
+				vttys.Remove(finished->tty);
+				finished->tty = nullptr;
+			}
+			else link = &terminal->next;
+		}
+	}
+
+	void ServiceChannels(bool check_exits, bool flush_output) {
+		if (check_exits) {
+			// Periodic catch-up also drains bytes whose IRQ wake could not be queued.
+			for (auto* channel = channels.get(); channel; channel = channel->next.get())
+				if (channel->protocol_state != ProtocolState::Closing) DrainInput(*channel);
+		}
+		FlushCapturedLog(check_exits);
+		for (auto* link = &channels; *link;) {
+			auto& channel = **link;
+			CheckRemoteCots(channel, check_exits, flush_output || check_exits);
+			if (channel.protocol_state == ProtocolState::Closing && !channel.terminals) {
+				if (FinishSerial(*link, true) < 0) link = &channel.next;
+			}
+			else link = &channel.next;
+		}
 	}
 
 	void ReadChannelStatus(SerialChannel* channel, DistribSerialInfo& info) {
@@ -136,12 +713,54 @@ namespace {
 	}
 }
 
+void Distributed::CaptureSystemOutput(const char* data, stduint length) {
+	if (!log_enabled.load(uni::MemoryOrder_Acquire) || !length) return;
+	log_users.fetch_add(1);
+	if (log_enabled.load(uni::MemoryOrder_Acquire)) {
+		byte idle = 0;
+		if (log_staging_busy.compare_exchange(idle, 1)) {
+			stduint copied = 0;
+			while (copied < length) {
+				const auto count = minof(length - copied, DistribPayloadCapacity - log_staging_used);
+				MemCopyN(log_staging + log_staging_used, data + copied, count);
+				log_staging_used += count;
+				copied += count;
+				if (log_staging_used == DistribPayloadCapacity && !PublishLogStaging()) {
+					log_dropped.fetch_add(uint32(length - copied));
+					break;
+				}
+			}
+			log_staging_busy.store(0);
+		}
+		else log_dropped.fetch_add(uint32(length));
+	}
+	log_users.fetch_sub(1);
+}
+
+void Distributed::CommitLogOutput() {
+	// Publishing is nonblocking; a timer retries if another output writer owns the staging area.
+	if (!log_enabled.load()) return;
+	CommitCapturedLog();
+	log_committed.store(true);
+}
+
 void Distributed::Receive(SerialChannel& channel, const byte* data, stduint length) {
 	bool notify;
 	{
 		SpinlockLocal guard(&channel.input_lock);
-		const auto written = channel.input.out(reinterpret_cast<const char*>(data), length);
-		channel.dropped_rx += uint32(length - written);
+		stduint skipped = 0;
+		if (channel.input_desynced) {
+			while (skipped < length && data[skipped++] != '\n') {}
+			if (skipped && data[skipped - 1] == '\n') channel.input_desynced = false;
+			channel.dropped_rx += uint32(skipped);
+		}
+		const auto written = channel.input.out(reinterpret_cast<const char*>(data + skipped), length - skipped);
+		if (static_cast<stduint>(written) < length - skipped) {
+			channel.dropped_rx += uint32(length - skipped - written + channel.input.get_number_innable());
+			channel.input.clear();
+			channel.input_desynced = true;
+			channel.reset_parser = true;
+		}
 		notify = !channel.rx_notified;
 		channel.rx_notified = true;
 	}
@@ -244,7 +863,14 @@ namespace {
 		if (!result) {
 			auto* link = &channels;
 			while (*link && &(*link)->serial != serial) link = &(*link)->next;
-			result = *link ? FinishSerial(*link, true) : -ENOTCONN;
+			if (!*link) result = -ENOTCONN;
+			else if ((*link)->release_reply) result = -EBUSY;
+			else {
+				(*link)->release_reply.reset(reply.release());
+				BeginRemoteCleanup(**link, 0);
+				ServiceChannels(true);
+				return;
+			}
 		}
 		Complete(reply, result);
 		if (pending_replies) ArmOwnerCheck();
@@ -284,8 +910,10 @@ namespace {
 		if (!OwnerActive(source)) return;
 		const int32 status = serial->ClaimDistributed(*prepared, prepared->cleared_default);
 		if (!status) {
+			prepared->handshake_started = Systime::GetTick();
 			prepared->next.reset(channels.release());
 			channels.reset(prepared.release());
+			SendProtocolFrame(*channels, "WAIT", 0);
 		}
 		else Complete(prepared->completion, status);
 		#endif
@@ -314,15 +942,23 @@ void serv_dist_loop() {
 			continue;
 		}
 		CheckOwners(false, 0);
+		if (type == _IMM(DistribMsg::FlushOutput)) {
+			if (source == Task_Devsman) {
+				output_wake_pending.store(0);
+				ServiceChannels(false, true);
+			}
+			continue;
+		}
 		if (type == _IMM(KernelMsg::DeviceEvent) && source == Task_Kernel) {
 			DeviceEvent event{};
 			MemCopyN(&event, message, sizeof(event));
 			if (event.version == DeviceEventProtocolVersion && event.kind == _IMM(DeviceEventKind::Interrupt)) {
 				// Messages are wake hints; several ports can belong to the same requester.
 				for (auto* channel = channels.get(); channel; channel = channel->next.get()) {
-					if (uint32(channel->completion->tid) == event.source) DrainInput(*channel);
+					if (uint32(channel->completion->tid) == event.source && channel->protocol_state != ProtocolState::Closing) DrainInput(*channel);
 				}
 			}
+			ServiceChannels(false);
 			continue;
 		}
 		#endif

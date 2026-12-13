@@ -31,8 +31,12 @@ menu "Parameter"
 		default 32
 
 	config NommuHeapSize
-		int "Nommu Heap Size (unit: 4KB)"
-		default 512
+		int "Default NoMMU heap reservation (unit: 4KB)"
+		default 256
+		help
+			Fallback heap reservation for user executables without an MCCA heap note.
+			An executable may declare its own reservation in bytes through accm_nommu.h.
+			The image and heap share an MPU-aligned allocation on ARM NoMMU.
 
 	config LOG_LEVEL
 		int "(TODO) Kernel Log Level (0-4)"

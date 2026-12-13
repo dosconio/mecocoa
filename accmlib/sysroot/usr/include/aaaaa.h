@@ -4,6 +4,8 @@
 #ifndef _INC_AAAAA
 #define _INC_AAAAA
 
+#include "accm_nommu.h"
+
 #ifdef _INC_CPP
 using namespace uni;
 #endif
