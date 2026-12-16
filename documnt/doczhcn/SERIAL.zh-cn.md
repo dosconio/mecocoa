@@ -146,6 +146,15 @@ Mecocoa -> AW1 PONG 0
 
 HELLO 内容为固定握手标识 PHINA.NET，按长度及大小写精确校验，WELCOME 原样回送。等待 READY 时允许重发 HELLO，就绪后允许重发 READY 并再次确认。握手期间可以发送 BYE，其他业务命令返回 NOT_READY。就绪后重新握手需先结束并重新接管通道。
 
+### 系统资源状态
+
+~~~text
+AW1 SYS_GET 0
+AW1 SYS_STATUS 0 "1 <total> <used> <free> <cpu_permille> <temp_mC>"
+~~~
+
+
+
 ### 远程 cot
 
 COT_OPEN 为本连接创建专用 VTTY 和 cot，COT_OPENED 返回主线程 TID。MaxRemoteCots 当前限制每条连接最多四个 cot。创建沿用现有 cot 加载、标准描述符和 bindings 机制。每个 VTTY 沿用现有的 4096 字节输入及 4096 字节输出分配。
@@ -213,6 +222,9 @@ ERR 格式为 AW1 ERR <目标> "<原因>"。当前原因包括 BAD_FRAME、FRAME
 | 指定 UART 的属性文件或其他设备 | 返回 -ENOTTY |
 | 使用空路径、超长路径或 /.dev/ 外的路径 | 命令拒绝，服务端也独立校验 |
 | 从另一终端以 --device 查询被接管的串口 | 显示 Distributed、原 VTTY ID、owner tid、接收字节数和丢弃计数 |
+| 握手后发送 AW1 SYS_GET 0 加 LF | 返回 SYS_STATUS，版本为 1，内存字段与 free 命令使用相同口径，CPU 和温度为 `-` |
+| SYS_GET 使用非零目标或携带内容 | 返回 BAD_OPERATION，原联结继续工作 |
+| 在 WPF 系统消息页点击“刷新状态”，然后断开并重新联结 | 更新快照和接收时间；旧快照不带入新会话 |
 | 握手后发送 AW1 PING 0 加 LF | 收到 AW1 PONG 0，rx bytes 按实际接收字节数增长 |
 | 从另一终端再次接管同一节点 | 显示端口已被占用和原申请者 TID |
 | 从图形终端显式接管兼任日志或默认终端的 COM1，然后触发普通日志 | COM1 停止输出普通日志，从图形终端仍可查询其状态 |

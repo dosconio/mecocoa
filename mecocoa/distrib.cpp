@@ -3,8 +3,10 @@
 // ModuTitle: [Service] Distributed System Module
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
+#include "../include/sysinfo.hpp"
 
 extern Mutex console_waiters_mutex;
+extern Spinlock mempool_lock;
 
 #if CONFIG_ENABLE_DISTRIBUTED
 namespace {
@@ -500,6 +502,23 @@ namespace {
 		SendProtocolFrame(channel, "LOG_CLOSED", target);
 	}
 
+	void SendSystemStatus(SerialChannel& channel) {
+		syscall_stat_memory_t stat{};
+		bool memory_available;
+		{
+			// Allocation and release mutate the slice lists traversed by this snapshot.
+			SpinlockLocal guard(&mempool_lock);
+			memory_available = Sysinfo::GetMemoryUsage(stat);
+		}
+		char storage[DistribPayloadCapacity + 1] = {};
+		String payload(storage, sizeof(storage));
+		// AW1 status v1 uses decimal bytes; a dash means an unavailable metric.
+		if (memory_available && stat.total && stat.used <= stat.total && stat.free == stat.total - stat.used)
+			payload.Format("1 %[u] %[u] %[u] - -", stat.total, stat.used, stat.free);
+		else payload.Format("1 - - - - -");
+		SendProtocolFrame(channel, "SYS_STATUS", 0, payload.reference(), payload.getByteCount());
+	}
+
 	void HandleProtocolFrame(SerialChannel& channel, char* text) {
 		ProtocolFrame frame;
 		if (!ParseProtocolFrame(text, frame)) {
@@ -551,6 +570,8 @@ namespace {
 			OpenRemoteTerminal(channel, true);
 		else if (!StrCompare(frame.opcode, "LOG_CLOSE") && no_data)
 			CloseLog(channel, frame.target);
+		else if (!StrCompare(frame.opcode, "SYS_GET") && !frame.target && !frame.data)
+			SendSystemStatus(channel);
 		else ProtocolError(channel, frame.target, "BAD_OPERATION");
 	}
 

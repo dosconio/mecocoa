@@ -246,6 +246,7 @@ bool Memory::initialize(stduint eax, byte* ebx) {
 	mempool0.expand_only_from_self = true;
 	mempool0.Append(Slice{ memreg[0].base, memreg[0].size });
 	mempool0.Append(Slice{ memreg[1].base, memreg[1].size });
+	Memory::total_memsize = memreg[0].size + memreg[1].size;
 	mempool_bdma.enable_auto_expand = false;
 	mempool_bdma.Append(Slice{ memreg[2].base, memreg[2].size });
 	map_ready = true;

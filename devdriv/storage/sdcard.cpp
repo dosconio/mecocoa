@@ -199,7 +199,7 @@ static bool SdCardScanLayout() {
 		auto& slice = table.parts[part - 1];
 		if (!slice.address || slice.address >= table.whole_disk.length ||
 			slice.length > table.whole_disk.length - slice.address ||
-			slice.sys_id == ClassicFilesysType::EXT || slice.sys_id == ClassicFilesysType::GPT_PROTECTIVE) slice = {};
+			slice.sys_id == ClassicFilesysType::GPT_PROTECTIVE) slice = {};
 	}
 	return true;
 }
@@ -249,6 +249,16 @@ static int SdCardInit() {
 }
 
 static bool SdCardMountVolume(uni::StorageTrait& volume, DeviceNode* source, stduint part) {
+	auto* type = Filesys::Mount(*sd_storage, part, "/mnt/sd0.0", source);
+	if (type) {
+		sd_mounted = true;
+		return true;
+	}
+	// Keep the existing bare FAT fallback after all registered backends have been tried.
+	if (part) return false;
+	#if defined(_MCU_STM32H7x)
+	if (!volume.Read(0, sd_sec_buf) || !SdCardHasFatBootSector(sd_sec_buf, volume.getUnits())) return false;
+	#endif
 	auto* fs = new uni::FilesysFAT(0, volume, sd_sec_buf, sd_fat_buf);
 	if (!fs) return false;
 	if (!fs->loadfs()) {
@@ -273,19 +283,23 @@ static bool SdCardMountVolume(uni::StorageTrait& volume, DeviceNode* source, std
 static bool SdCardMountLayout() {
 	auto& storage = *sd_storage;
 	SdCardRegisterNode();
-	if (!storage.layout_ready) storage.layout_ready = SdCardScanLayout();
-	if (!storage.layout_ready) return false;
 	auto& table = storage.partitions;
-	if (!table.part_count) {
-		if (!storage.Read(0, sd_sec_buf) || !SdCardHasFatBootSector(sd_sec_buf, table.whole_disk.length))
-			return false;
-		return SdCardMountVolume(storage, sd_card_node, 0);
+	if (!storage.layout_ready) {
+		table.ResetUnifiedParts();
+		table.whole_disk = {};
+		table.whole_disk.length = storage.getUnits();
+		table.scheme_kind = PartitionSchemeKind::Unknown;
+		// Probe a whole-card filesystem before interpreting its boot sector as a partition table.
+		if (SdCardMountVolume(storage, sd_card_node, 0)) return true;
+		if (!sd_online) return false;
+		storage.layout_ready = SdCardScanLayout();
 	}
+	if (!storage.layout_ready || !table.part_count) return false;
 	if (!sd_card_node) return false;
 	bool mounted = false;
 	for (stduint part = 1; part <= table.part_count; ++part) {
 		const auto slice = storage.getSlice(part);
-		if (!slice.length || slice.sys_id == ClassicFilesysType::None) continue;
+		if (!slice.length) continue;
 		const auto name = String::newFormat("partition@%u", part);
 		const bool interrupts_enabled = IC.TryMaskInterrupt();
 		auto* node = Devsman::RegisterStoragePartition(sd_card_node, name.reference(), storage, part);
@@ -296,8 +310,7 @@ static bool SdCardMountLayout() {
 		if (interrupts_enabled) IC.enInterrupt(true);
 		if (!node || mounted || !sd_online) continue;
 		auto& volume = *static_cast<uni::StorageTrait*>(node->fields.binding.driver_data);
-		if (volume.Read(0, sd_sec_buf) && SdCardHasFatBootSector(sd_sec_buf, slice.length))
-			mounted = SdCardMountVolume(volume, node, part);
+		mounted = SdCardMountVolume(volume, node, part);
 	}
 	return mounted;
 }

@@ -41,6 +41,7 @@ MCCA_LDLIBS_PIE = -Wl,-pie $(MCCA_CRT0) $(MCCA_LIBC_PIC) $(MCCA_BUILTINS) -fuse-
 
 apps=\
 	$(BIN_DIR)/cot \
+	$(BIN_DIR)/free \
 	$(BIN_DIR)/ls \
 	$(BIN_DIR)/echo \
 	$(BIN_DIR)/cat \
@@ -90,6 +91,11 @@ $(BIN_DIR)/cot: $(COTLAB_SOURCES) $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@test -n "$(strip $(COTLAB_SOURCES))" || { echo "COTLAB sources not found under $(COTLAB_DIR)/src" >&2; exit 1; }
 	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -D_NOMMU -o $@ \
 		$(COTLAB_SOURCES) $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/free: subapps/free.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK free (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
 
 $(BIN_DIR)/ls: $(UNISYM_UTILITIES_DIR)/ls.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK ls (NoMMU PIE)"
