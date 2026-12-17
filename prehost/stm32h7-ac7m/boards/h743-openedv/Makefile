@@ -97,6 +97,7 @@ CPP_SOURCES := \
 	devdriv/net/net-eth.cpp \
 	devdriv/net/phy-yt8512.cpp \
 	devdriv/dma/dma-mcu.cpp \
+	devdriv/gpu/gpu-dma2d.cpp \
 	devdriv/audio/au-sai.cpp \
 	devdriv/audio/aucoder-es8388.cpp \
 	devdriv/audio/aucoder-wm8978.cpp \

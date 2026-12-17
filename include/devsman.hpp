@@ -10,6 +10,7 @@
 #endif
 #include "devsman.inn.hpp"
 #include "devsman.gpio.hpp"
+#include "devsman-gpu.hpp"
 
 extern uni::AudioManager audio_manager;
 
@@ -564,6 +565,7 @@ enum class DeviceRuntimeKind : uint8 {
 	None = 0,
 	Serial,
 	I2C,
+	GraphicProcessor,
 };
 
 struct DevExt {
@@ -605,10 +607,11 @@ struct DevExt {
 	DeviceControllerResourceContract* controller_resources;
 	// Bus nodes reference their physical controller without owning it.
 	DeviceNode* controller;
-	// runtime_kind selects the active member; serial runtimes are borrowed, I2C runtimes are owned.
+	// runtime_kind selects the active member; serial runtimes are borrowed, I2C and GraphicProcessor runtimes are owned.
 	union {
 		SerialObject* serial_port;
 		DeviceI2cBusRuntime* i2c_runtime;
+		DeviceGraphicProcessRuntime* graphic_process;
 	} runtime{};
 	DriverBinding binding;
 };
@@ -884,9 +887,26 @@ public: // Device tree
 		const char* driver_name = nullptr, void* driver_data = nullptr);
 	static DeviceNode* RegisterPlatformDevice(DeviceNode* parent, const char* name,
 		const char* driver_name = nullptr, void* driver_data = nullptr);
+	
 	static DeviceNode* RegisterSerioController(const char* name);
 	static DeviceNode* RegisterSerioController(DeviceNode* parent, const char* name);
 	static DeviceNode* RegisterSerioDevice(DeviceNode* parent, const char* name);
+
+	// The caller serializes registration and keeps the backend alive through node removal.
+	static bool
+		RegisterGraphicProcess(DeviceNode* node, uni::GraphicProcessInterface& process);
+	// The returned record is borrowed; callers must prevent concurrent node removal.
+	static auto
+		GetGraphicProcessRuntime(const DeviceNode* node) -> DeviceGraphicProcessRuntime*;
+	// Callers serialize topology changes and unbind a screen before destroying it.
+	static bool
+		BindScreenGraphicProcess(uni::VideoDevice& screen, DeviceNode& processor);
+	// The list and its nodes are borrowed; prevent concurrent binding changes and device removal while using them.
+	static auto
+		GetScreenGraphicProcesses(const uni::VideoDevice& screen) -> const uni::Vector<DeviceNode*>*;
+	static void
+		UnbindScreenGraphicProcesses(const uni::VideoDevice& screen);
+		//
 	static DeviceNode* FindNamedNode(DeviceNodeType node_type, const char* name);
 	static DeviceNode* FindBoundNode(const char* driver_name);
 	static DeviceNode* FindOwnedNode(stduint pid);

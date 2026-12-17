@@ -88,6 +88,7 @@ CPP_SOURCES := \
 	devdriv/net/net-eth.cpp \
 	devdriv/net/net-w5500.cpp \
 	devdriv/dma/dma-mcu.cpp \
+	devdriv/gpu/gpu-dma2d.cpp \
 	devdriv/audio/au-sai.cpp \
 	devdriv/timer/timer-rtc.cpp \
 	devdriv/tty/serial.cpp \

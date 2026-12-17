@@ -41,6 +41,24 @@ bool Sysinfo::echo_applife_trace() {
 	}
 	return true;
 }
+
+extern char _IDN_BOARD[16];
+String Sysinfo::GetHostName() {
+	//{} TODO: if user set hostname, return it.
+	//
+	#if defined _MCU_STM32
+	return String(_IDN_BOARD, sizeof(_IDN_BOARD));
+	#elif (_MCCA & 0xFF00) == 0x8600
+	return "x86_platform";
+	#elif (_MCCA & 0xFF00) == 0x1000
+	return "rv_platform";
+	#elif (_MCCA & 0xFF00) == 0x2000
+	return "arm_platform";
+	#else
+	return "localhost";
+	#endif
+}
+
 bool Sysinfo::GetMemoryUsage(syscall_stat_memory_t& stat) {
 	stat.total = Memory::total_memsize;
 	mempool0.dump_available(stat.used);
@@ -576,6 +594,7 @@ namespace {
 		ScreenDumpForm* first = nullptr;
 		ScreenDumpForm* last = nullptr;
 		Vector<stduint> pids;
+		Vector<String> graphic_drivers;
 		const char* driver = "(unregistered)";
 		stduint layers = 0, count = 0;
 		bool active = false, has_cursor = false, incomplete = false;
@@ -656,6 +675,20 @@ void dump_screens_and_forms(OstreamTrait& com1) {
 			const char* driver_name = find_video_driver_name_recursive(Devsman::Root(), device);
 			if (!driver_name) driver_name = Consman::GetPublishedVideoDriverName(device);
 			if (driver_name) snapshot->driver = driver_name;
+			// Copy only this screen's bound processing driver names into the diagnostic snapshot.
+			const auto* processors = Devsman::GetScreenGraphicProcesses(*device);
+			for (stduint i = 0; processors && i < processors->Count(); ++i) {
+				auto* node = *static_cast<DeviceNode* const*>(processors->Locate(i));
+				if (!Devsman::GetGraphicProcessRuntime(node)) continue;
+				const char* name = node->fields.binding.driver_name;
+				if (!name || !name[0] || !StrCompare(name, snapshot->driver)) continue;
+				bool duplicate = false;
+				for0(j, snapshot->graphic_drivers.Count()) {
+					const char* previous = snapshot->graphic_drivers[j].reference();
+					if (previous && !StrCompare(previous, name)) { duplicate = true; break; }
+				}
+				if (!duplicate && !snapshot->graphic_drivers.Append(String(name))) snapshot->incomplete = true;
+			}
 			if (auto* cursor = Cursor::global_cursor) {
 				auto* overlay = cursor->GetDisplayLayer();
 				if (overlay && overlay->screen != device) overlay = nullptr;
@@ -673,8 +706,13 @@ void dump_screens_and_forms(OstreamTrait& com1) {
 		else if (fb.format == PixelFormat::RGB565) format = "RGB565";
 		else if (fb.format == PixelFormat::RGB888) format = "RGB888";
 		else if (fb.format == PixelFormat::RGBA8888) format = "RGBA8888";
-		com1.OutFormat("Screen 0: [Active] %[u]x%[u] (%[u] bpp, %s) | Driver: %s\n\r",
+		com1.OutFormat("Screen 0: [Active] %[u]x%[u] (%[u] bpp, %s) | Driver: %s",
 			fb.screen_size.x, fb.screen_size.y, stduint(fb.bpp), format, snapshot->driver);
+		for0(i, snapshot->graphic_drivers.Count()) {
+			const char* name = snapshot->graphic_drivers[i].reference();
+			if (name && name[0]) com1.OutFormat(", %s", name);
+		}
+		com1.OutFormat("\n\r");
 		com1.OutFormat("          FB Physical Address: %p, Pitch: %[u] bytes, Size: %[u] bytes\n\r",
 			(void*)fb.physical_range.address, stduint(fb.pitch), fb.physical_range.length);
 		com1.OutFormat("          Layers: %[u]\n\r", snapshot->layers);

@@ -51,6 +51,7 @@ public:
 	static void CaptureSystemOutput(const char* data, stduint length);
 	static void CommitLogOutput();
 	static void Receive(SerialChannel& channel, const byte* data, stduint length);
+	static void ReportReceiveLoss(SerialChannel& channel);
 	static int BufferTerminalOutput(SerialChannel& channel, uni::QueueLimited* queue, const char* data, stduint length);
 };
 #endif

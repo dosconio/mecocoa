@@ -48,10 +48,14 @@ extern "C" char* RMOD_BoundLimit();
 
 #define mfence() _ASM volatile ("mfence":::"memory")
 
+DeviceGraphicProcessRuntime::DeviceGraphicProcessRuntime(uni::GraphicProcessInterface& backend)
+	: process(backend) {}
+
 namespace Devs {
 
 	DeviceTree device_tree;
 	DeviceNode* device_root = nullptr;
+	DeviceScreenGraphicBinding* screen_graphic_bindings = nullptr;
 	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
 	DeviceNode* bus_roots[static_cast<stduint>(DeviceBusType::Count)]{};
 	#endif
@@ -524,9 +528,26 @@ namespace Devs {
 	void release_device_node_payload(pureptr_t inp) {
 		if (!inp) return;
 		auto* node = reinterpret_cast<DeviceNode*>(inp);
+		// Remove borrowed references before either a processing runtime or a display node is released.
+		for (auto** link = &screen_graphic_bindings; *link;) {
+			auto* binding = *link;
+			const bool screen_removed = node->fields.binding.driver_data == static_cast<const void*>(binding->screen);
+			if (!screen_removed) {
+				for (stduint i = binding->processors.Count(); i; --i)
+					if (binding->processors[i - 1] == node) binding->processors.Remove(i - 1);
+			}
+			if (screen_removed || !binding->processors.Count()) {
+				*link = binding->next;
+				delete binding;
+			} else link = &binding->next;
+		}
 		if (node->fields.runtime_kind == DeviceRuntimeKind::I2C) {
 			delete node->fields.runtime.i2c_runtime;
 			node->fields.runtime.i2c_runtime = nullptr;
+		}
+		if (node->fields.runtime_kind == DeviceRuntimeKind::GraphicProcessor) {
+			delete node->fields.runtime.graphic_process;
+			node->fields.runtime.graphic_process = nullptr;
 		}
 		node->fields.runtime_kind = DeviceRuntimeKind::None;
 		if (node->fields.text_manufacturer) {
@@ -4292,6 +4313,64 @@ DeviceI2cBusRuntime* Devsman::GetI2cBusRuntime(const DeviceNode* bus_node) {
 		DeviceBusType(bus_node->fields.bus_type) != DeviceBusType::I2C ||
 		bus_node->fields.runtime_kind != DeviceRuntimeKind::I2C) return nullptr;
 	return bus_node->fields.runtime.i2c_runtime;
+}
+
+bool Devsman::RegisterGraphicProcess(DeviceNode* node,
+	uni::GraphicProcessInterface& process) {
+	if (!node || !DeviceSubtreeContains(device_root, node)) return false;
+	if (node->fields.runtime_kind == DeviceRuntimeKind::GraphicProcessor) {
+		auto* runtime = node->fields.runtime.graphic_process;
+		return runtime && &runtime->process == &process;
+	}
+	if (node->fields.runtime_kind != DeviceRuntimeKind::None) return false;
+
+	auto* runtime = new DeviceGraphicProcessRuntime(process);
+	if (!runtime) return false;
+
+	// Publish the record only after construction has completed.
+	node->fields.runtime.graphic_process = runtime;
+	node->fields.runtime_kind = DeviceRuntimeKind::GraphicProcessor;
+	return true;
+}
+
+DeviceGraphicProcessRuntime* Devsman::GetGraphicProcessRuntime(const DeviceNode* node) {
+	if (!node || node->fields.runtime_kind != DeviceRuntimeKind::GraphicProcessor) return nullptr;
+	return node->fields.runtime.graphic_process;
+}
+
+bool Devsman::BindScreenGraphicProcess(uni::VideoDevice& screen, DeviceNode& processor) {
+	if (!DeviceSubtreeContains(device_root, &processor) || !GetGraphicProcessRuntime(&processor)) return false;
+	for (auto* binding = screen_graphic_bindings; binding; binding = binding->next) {
+		if (binding->screen != &screen) continue;
+		for0(i, binding->processors.Count()) if (binding->processors[i] == &processor) return true;
+		return binding->processors.Append(&processor);
+	}
+	auto* binding = new (std::nothrow_t{}) DeviceScreenGraphicBinding;
+	if (!binding) return false;
+	if (!binding->processors.Append(&processor)) {
+		delete binding;
+		return false;
+	}
+	binding->screen = &screen;
+	binding->next = screen_graphic_bindings;
+	screen_graphic_bindings = binding;
+	return true;
+}
+
+const uni::Vector<DeviceNode*>* Devsman::GetScreenGraphicProcesses(const uni::VideoDevice& screen) {
+	for (auto* binding = screen_graphic_bindings; binding; binding = binding->next)
+		if (binding->screen == &screen) return &binding->processors;
+	return nullptr;
+}
+
+void Devsman::UnbindScreenGraphicProcesses(const uni::VideoDevice& screen) {
+	for (auto** link = &screen_graphic_bindings; *link; link = &(*link)->next) {
+		auto* binding = *link;
+		if (binding->screen != &screen) continue;
+		*link = binding->next;
+		delete binding;
+		return;
+	}
 }
 
 namespace {

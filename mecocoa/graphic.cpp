@@ -16,6 +16,10 @@ static void SafeLaymanUpdate(SheetTrait* sheet, const Rectangle& rect) {
 #include "../include/console.hpp"
 #include "../include/filesys.hpp"
 #include "../depends/desktop.hpp"
+#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+#include <cpp/Device/Cache>
+#include <cpp/System/Render.hpp>
+#endif
 
 // #define _TEST_PCSpeaker
 
@@ -1429,6 +1433,194 @@ static stdsint GraphicMsg_FBID(const FMT_ConsoleMsg_FBID* data, ProcessBlock* pb
 	return 0;
 }
 
+#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+static DeviceGraphicProcessRuntime* GraphicGetScreenProcess(SheetTrait* target, uni::GraphicProcessCapability features) {
+	if (!target) return nullptr;
+	uni::VideoDevice* screen = nullptr;
+	{
+		auto layman = global_layman.Lock();
+		for (auto* parent = target->refSheetParent(); parent; parent = parent->refSheetParent()) {
+			if (parent != global_layman.unsafe_ptr()) continue;
+			screen = Consman::current_video_device;
+			break;
+		}
+	}
+	if (!screen) return nullptr;
+	const auto* processors = Devsman::GetScreenGraphicProcesses(*screen);
+	for (stduint i = 0; processors && i < processors->Count(); ++i) {
+		auto* node = *static_cast<DeviceNode* const*>(processors->Locate(i));
+		if (!node || (node->fields.rcc_state != DeviceRccState::Enabled && node->fields.rcc_state != DeviceRccState::NotApplicable)) continue;
+		auto* runtime = Devsman::GetGraphicProcessRuntime(node);
+		if (!runtime) continue;
+		// Capability selection and hardware waits run after the layer-manager spinlock has been released.
+		MutexLocal guard(&runtime->mutex);
+		const auto capabilities = runtime->process.GetCapabilities();
+		if (uni::GraphicProcessHasCapability(capabilities.features, features) &&
+			!uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Async)) return runtime;
+	}
+	return nullptr;
+}
+
+// Keep the borrowed image descriptors off the Graphic thread's stack.
+struct GraphicFupdBlitWork {
+	uni::GraphicImageView source;
+	uni::GraphicImageView destination;
+	uni::GraphicProcessRequest request{uni::GraphicBlitRequest{}};
+};
+
+static uni::GraphicProcessStatus GraphicFupdCopyRow(DeviceGraphicProcessRuntime& runtime, GraphicFupdBlitWork& work, Color* destination, const Color* source, stduint pixels) {
+	if (!pixels || pixels > ~stduint(0) / sizeof(Color)) return uni::GraphicProcessStatus::Unsupported;
+	if (stduint(source) % sizeof(Color) || stduint(destination) % sizeof(Color)) return uni::GraphicProcessStatus::Unsupported;
+	const stduint bytes = pixels * sizeof(Color);
+	// RM0433 bus matrix: the current boards' SDRAM and allocator SRAM1 are DMA2D-accessible; TCM is not.
+	const uni::Slice ranges[] = { { stduint(source), bytes }, { stduint(destination), bytes } };
+	for (const auto& range : ranges) {
+		const bool sdram = range.address >= 0xC0100000u && range.address < 0xC2000000u && range.length <= 0xC2000000u - range.address;
+		const bool sram = range.address >= 0x30000000u && range.address < 0x30010000u && range.length <= 0x30010000u - range.address;
+		if (!sdram && !sram) return uni::GraphicProcessStatus::Unsupported;
+	}
+	const stduint line_bytes = uni::L1C.getDCacheLineSize();
+	if (!line_bytes || (line_bytes & (line_bytes - 1)) || line_bytes % sizeof(Color)) return uni::GraphicProcessStatus::Unsupported;
+	const stduint mask = line_bytes - 1;
+	const stduint head_bytes = minof((line_bytes - (stduint(destination) & mask)) & mask, bytes);
+	const stduint dma_bytes = (bytes - head_bytes) & ~mask;
+	const stduint head_pixels = head_bytes / sizeof(Color);
+	const stduint dma_pixels = dma_bytes / sizeof(Color);
+	if (dma_pixels < 16) return uni::GraphicProcessStatus::Unsupported;
+
+	MutexLocal guard(&runtime.mutex);
+	auto& process = runtime.process;
+	const auto capabilities = process.GetCapabilities();
+	if (!uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Blit) ||
+		uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Async)) return uni::GraphicProcessStatus::Unsupported;
+
+	// AN4839: give the driver only full destination cache lines, excluding CPU-written row edges and neighboring objects.
+	auto& input = work.source;
+	input.buffer.address = source + head_pixels;
+	input.buffer.size = dma_bytes;
+	input.size = Size2(dma_pixels, 1);
+	input.format = uni::PixelFormat::ARGB8888;
+	input.alpha_mode = uni::GraphicAlphaMode::Straight;
+	input.planes[0].pitch = dma_bytes;
+	input.planes[0].length = dma_bytes;
+	auto& output = work.destination;
+	output.buffer.address = destination + head_pixels;
+	output.buffer.size = dma_bytes;
+	output.buffer.access = uni::GraphicBufferAccess::ReadWrite;
+	output.size = input.size;
+	output.format = input.format;
+	output.alpha_mode = input.alpha_mode;
+	output.planes[0].pitch = dma_bytes;
+	output.planes[0].length = dma_bytes;
+	auto& blit = work.request.blit;
+	blit.source = &input;
+	blit.destination = &output;
+	blit.source_rectangle = Rectangle(Point(0, 0), input.size);
+	blit.destination_point = Point(0, 0);
+	uni::GraphicProcessTicket ticket;
+	const auto submitted = process.Submit(work.request, ticket);
+	if (submitted != uni::GraphicProcessStatus::Success) return submitted;
+
+	uni::GraphicProcessCompletion completion;
+	const auto queried = process.Query(ticket, completion);
+	const bool terminal = completion.status == uni::GraphicProcessStatus::Success ||
+		completion.status == uni::GraphicProcessStatus::Failed ||
+		completion.status == uni::GraphicProcessStatus::Timeout ||
+		completion.status == uni::GraphicProcessStatus::Cancelled;
+	// A missing terminal result must not permit CPU fallback or return the borrowed source to the application.
+	if (queried != uni::GraphicProcessStatus::Success || !terminal) {
+		printlog(_LOG_FATAL, "[FUPD] DMA2D completion unconfirmed query=%u job=%u error=%08X",
+			(unsigned)queried, (unsigned)completion.status, (unsigned)completion.device_error);
+		IC.enInterrupt(false);
+		for (;;) HALT();
+	}
+	const auto released = process.Release(ticket);
+	if (completion.status != uni::GraphicProcessStatus::Success || released != uni::GraphicProcessStatus::Success) {
+		plogwarn("[FUPD] DMA2D copy failed job=%u error=%08X release=%u; using CPU",
+			(unsigned)completion.status, (unsigned)completion.device_error, (unsigned)released);
+		return uni::GraphicProcessStatus::Failed;
+	}
+
+	// Submit has finished source Clean and destination cache handoff before the CPU copies either edge.
+	if (head_bytes) MemCopyN(destination, source, head_bytes);
+	const stduint tail_offset = head_pixels + dma_pixels;
+	const stduint tail_bytes = bytes - head_bytes - dma_bytes;
+	if (tail_bytes) MemCopyN(destination + tail_offset, source + tail_offset, tail_bytes);
+	return uni::GraphicProcessStatus::Success;
+}
+
+// Fill descriptors are reused across the rows of one rectangle, without growing the Graphic thread's stack.
+struct GraphicFillWork {
+	uni::GraphicImageView destination;
+	uni::GraphicProcessRequest request{uni::GraphicFillRequest{}};
+};
+
+static uni::GraphicProcessStatus GraphicFillRow(DeviceGraphicProcessRuntime& runtime, GraphicFillWork& work, Color* destination, stduint pixels, Color color) {
+	if (!pixels || pixels > ~stduint(0) / sizeof(Color) || stduint(destination) % sizeof(Color)) return uni::GraphicProcessStatus::Unsupported;
+	const stduint bytes = pixels * sizeof(Color);
+	const stduint address = stduint(destination);
+	// RM0433 bus matrix: restrict transfers to the current boards' allocator SDRAM and SRAM1 ranges.
+	const bool sdram = address >= 0xC0100000u && address < 0xC2000000u && bytes <= 0xC2000000u - address;
+	const bool sram = address >= 0x30000000u && address < 0x30010000u && bytes <= 0x30010000u - address;
+	if (!sdram && !sram) return uni::GraphicProcessStatus::Unsupported;
+	const stduint line_bytes = uni::L1C.getDCacheLineSize();
+	if (!line_bytes || (line_bytes & (line_bytes - 1)) || line_bytes % sizeof(Color)) return uni::GraphicProcessStatus::Unsupported;
+	const stduint mask = line_bytes - 1;
+	const stduint head_bytes = minof((line_bytes - (address & mask)) & mask, bytes);
+	const stduint dma_bytes = (bytes - head_bytes) & ~mask;
+	const stduint head_pixels = head_bytes / sizeof(Color);
+	const stduint dma_pixels = dma_bytes / sizeof(Color);
+	if (dma_pixels < 16) return uni::GraphicProcessStatus::Unsupported;
+
+	MutexLocal guard(&runtime.mutex);
+	auto& process = runtime.process;
+	const auto capabilities = process.GetCapabilities();
+	if (!uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Fill) ||
+		uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Async)) return uni::GraphicProcessStatus::Unsupported;
+
+	// AN4839: exclude partial cache lines so invalidation cannot discard adjacent CPU-written pixels or objects.
+	auto& output = work.destination;
+	output.buffer.address = destination + head_pixels;
+	output.buffer.size = dma_bytes;
+	output.buffer.access = uni::GraphicBufferAccess::ReadWrite;
+	output.size = Size2(dma_pixels, 1);
+	output.format = uni::PixelFormat::ARGB8888;
+	output.alpha_mode = uni::GraphicAlphaMode::Straight;
+	output.planes[0].pitch = dma_bytes;
+	output.planes[0].length = dma_bytes;
+	work.request.fill.destination = &output;
+	work.request.fill.rectangle = Rectangle(Point(0, 0), output.size);
+	work.request.fill.color = color;
+	uni::GraphicProcessTicket ticket;
+	const auto submitted = process.Submit(work.request, ticket);
+	if (submitted != uni::GraphicProcessStatus::Success) return submitted;
+
+	uni::GraphicProcessCompletion completion;
+	const auto queried = process.Query(ticket, completion);
+	const bool terminal = completion.status == uni::GraphicProcessStatus::Success ||
+		completion.status == uni::GraphicProcessStatus::Failed ||
+		completion.status == uni::GraphicProcessStatus::Timeout ||
+		completion.status == uni::GraphicProcessStatus::Cancelled;
+	if (queried != uni::GraphicProcessStatus::Success || !terminal) {
+		printlog(_LOG_FATAL, "[GRAPHIC] DMA2D fill completion unconfirmed query=%u job=%u error=%08X",
+			(unsigned)queried, (unsigned)completion.status, (unsigned)completion.device_error);
+		IC.enInterrupt(false);
+		for (;;) HALT();
+	}
+	const auto released = process.Release(ticket);
+	if (completion.status != uni::GraphicProcessStatus::Success || released != uni::GraphicProcessStatus::Success) {
+		plogwarn("[GRAPHIC] DMA2D fill failed job=%u error=%08X release=%u; using CPU",
+			(unsigned)completion.status, (unsigned)completion.device_error, (unsigned)released);
+		return uni::GraphicProcessStatus::Failed;
+	}
+
+	// The synchronous driver's destination cache handoff precedes CPU writes to either edge.
+	for (stduint x = 0; x < head_pixels; ++x) destination[x] = color;
+	for (stduint x = head_pixels + dma_pixels; x < pixels; ++x) destination[x] = color;
+	return uni::GraphicProcessStatus::Success;
+}
+#endif
+
 static stdsint GraphicMsg_FUPD(const FMT_ConsoleMsg_FUPD* data, ProcessBlock* pb) {
 	SheetTrait* pfrm = ProcFormsGet(pb, data->pform_id);
 	if (!pfrm) return -1;
@@ -1474,14 +1666,51 @@ static stdsint GraphicMsg_FUPD(const FMT_ConsoleMsg_FUPD* data, ProcessBlock* pb
 		dirty_rect.height = client_area.height;
 	}
 
+	#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+	DeviceGraphicProcessRuntime* runtime = nullptr;
+	uni::UniquePtr<GraphicFupdBlitWork> work;
+	// Only borrow this caller's flat image/heap; the existing IPC process reference keeps its allocation alive.
+	if (owner == pb && dirty_rect.width >= 16 && dirty_rect.height &&
+		client_area.x <= pfrm->sheet_area.width && client_area.width <= pfrm->sheet_area.width - client_area.x &&
+		client_area.y <= pfrm->sheet_area.height && client_area.height <= pfrm->sheet_area.height - client_area.y &&
+		client_area.width <= ~stduint(0) / sizeof(Color) && pfrm->sheet_area.width <= ~stduint(0) / sizeof(Color)) {
+		const stduint source_pitch = client_area.width * sizeof(Color);
+		const stduint destination_pitch = pfrm->sheet_area.width * sizeof(Color);
+		if (source_pitch && destination_pitch && client_area.height <= ~stduint(0) / source_pitch &&
+			pfrm->sheet_area.height <= ~stduint(0) / destination_pitch) {
+			const stduint source_bytes = source_pitch * client_area.height;
+			const stduint destination_bytes = destination_pitch * pfrm->sheet_area.height;
+			const stduint source_address = stduint(user_buf);
+			const stduint destination_address = stduint(pfrm->sheet_buffer);
+			const auto& image = pb->load_slices[0];
+			if (source_address <= ~stduint(0) - source_bytes && destination_address <= ~stduint(0) - destination_bytes &&
+				source_address >= image.address && source_address - image.address <= image.length &&
+				source_bytes <= image.length - (source_address - image.address) &&
+				(source_address + source_bytes <= destination_address || destination_address + destination_bytes <= source_address)) {
+				runtime = GraphicGetScreenProcess(pfrm, uni::GraphicProcessCapability::Blit);
+				if (runtime) work.reset(new (std::nothrow_t{}) GraphicFupdBlitWork);
+			}
+		}
+	}
+	#endif
 	// Copy user pixels directly into Form's sheet_buffer at client area + dirty rect offset
 	for (stduint i = 0; i < dirty_rect.height; i++) {
 		Color* dst = pfrm->sheet_buffer + (client_area.y + dirty_rect.y + i) * pfrm->sheet_area.width + (client_area.x + dirty_rect.x);
 		Color* src = (Color*)user_buf + (dirty_rect.y + i) * client_area.width + dirty_rect.x;
-		MccaMemCopyP(
-			dst, NULL, true,
-			src, owner, false,
-			dirty_rect.width * sizeof(Color));
+		bool copied = false;
+		#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+		if (runtime && work) {
+			const auto status = GraphicFupdCopyRow(*runtime, *work, dst, src, dirty_rect.width);
+			copied = status == uni::GraphicProcessStatus::Success;
+			if (!copied && status != uni::GraphicProcessStatus::Unsupported) runtime = nullptr;
+		}
+		#endif
+		if (!copied) {
+			MccaMemCopyP(
+				dst, NULL, true,
+				src, owner, false,
+				dirty_rect.width * sizeof(Color));
+		}
 	}
 
 	Rectangle update_rect(
@@ -1591,9 +1820,25 @@ public:
 	virtual void DrawRectangle(const Rectangle& rect) const override {
 		Rectangle clipped = rect;
 		if (!GraphicClipDrawRectangle(clipped, GetSize())) return;
+		#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+		DeviceGraphicProcessRuntime* runtime = nullptr;
+		uni::UniquePtr<GraphicFillWork> work;
+		if (clipped.width >= 16) {
+			runtime = GraphicGetScreenProcess(form, uni::GraphicProcessCapability::Fill);
+			if (runtime) work.reset(new (std::nothrow_t{}) GraphicFillWork);
+		}
+		#endif
 		for (stduint y = 0; y < clipped.height; ++y) {
 			Color* row = GetBuffer() + (clipped.y + y) * GetPitch() + clipped.x;
-			for (stduint x = 0; x < clipped.width; ++x) row[x] = rect.color;
+			bool filled = false;
+			#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+			if (runtime && work) {
+				const auto status = GraphicFillRow(*runtime, *work, row, clipped.width, rect.color);
+				filled = status == uni::GraphicProcessStatus::Success;
+				if (!filled && status != uni::GraphicProcessStatus::Unsupported) runtime = nullptr;
+			}
+			#endif
+			if (!filled) for (stduint x = 0; x < clipped.width; ++x) row[x] = rect.color;
 		}
 		RecordDirty(clipped);
 	}
@@ -2026,6 +2271,9 @@ void serv_graf_loop() {
 				// Asynchronous rendering: Compose and then Flush to screen
 				if (Consman::ento_gui) {
 					uni::Rectangle flush_rect;
+					#if defined(_MCU_STM32H7x)
+					uni::Size2 source_size;
+					#endif
 					Color* buf = nullptr;
 					{
 						auto layman = global_layman.Lock();
@@ -2034,12 +2282,19 @@ void serv_graf_loop() {
 								layman->UpdateForce(nullptr, msg.args.rect.toRectangle());
 								flush_rect = msg.args.rect.toRectangle();
 								buf = layman->sheet_buffer;
+								#if defined(_MCU_STM32H7x)
+								source_size = layman->window.getSize();
+								#endif
 							}
 						}
 					}
 					// Flush to hardware outside the lock to prevent MMIO livelocks
 					if (buf && Consman::real_pvci) {
-						Consman::real_pvci->DrawPoints(flush_rect, buf);
+						bool accelerated = false;
+						#if defined(_MCU_STM32H7x)
+						accelerated = RgbLcd_FlushAccelerated(flush_rect, buf, source_size);
+						#endif
+						if (!accelerated) Consman::real_pvci->DrawPoints(flush_rect, buf);
 						if (Consman::current_video_device) {
 							Consman::current_video_device->Flush(flush_rect);
 						}
@@ -2453,17 +2708,78 @@ void serv_graf_loop() {
 				stduint draw_w = (w < screen_w - offset_x) ? w : (screen_w - offset_x);
 				stduint draw_h = (h < screen_h - offset_y) ? h : (screen_h - offset_y);
 
+				#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+				// Validate all row/address arithmetic before borrowing the caller's image for DMA.
+				if (!screen_w || !screen_h || w > ~stduint(0) / sizeof(Color) || screen_w > ~stduint(0) / sizeof(Color) ||
+					h > ~stduint(0) / (stduint(w) * sizeof(Color)) || screen_h > ~stduint(0) / (screen_w * sizeof(Color)) ||
+					stduint(usr_buf) > ~stduint(0) - stduint(w) * h * sizeof(Color) ||
+					stduint(global_desktop->sheet_buffer) > ~stduint(0) - screen_w * screen_h * sizeof(Color)) {
+					ret = (stduint)-1;
+					syssend_async(sig_src, (void*)&ret, sizeof(ret));
+					break;
+				}
+				auto* runtime = GraphicGetScreenProcess(global_desktop, uni::GraphicProcessCapability::Blit);
+				auto* fill_runtime = GraphicGetScreenProcess(global_desktop, uni::GraphicProcessCapability::Fill);
+				#endif
+
 				// 1. Fill background with classic color
+				#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+				{
+					uni::UniquePtr<GraphicFillWork> work;
+					if (fill_runtime && screen_w >= 16) work.reset(new (std::nothrow_t{}) GraphicFillWork);
+					if (work) {
+						const Color background = global_desktop->GetBackgroundColor();
+						for0(y, screen_h) {
+							Color* row = global_desktop->sheet_buffer + y * screen_w;
+							bool filled = false;
+							if (fill_runtime) {
+								const auto status = GraphicFillRow(*fill_runtime, *work, row, screen_w, background);
+								filled = status == uni::GraphicProcessStatus::Success;
+								if (!filled && status != uni::GraphicProcessStatus::Unsupported) {
+									fill_runtime = nullptr;
+									runtime = nullptr;
+								}
+							}
+							if (!filled) for0(x, screen_w) row[x] = background;
+						}
+					} else global_desktop->doshow(nullptr);
+				}
+				#else
 				global_desktop->doshow(nullptr);
+				#endif
+
+				#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+				uni::UniquePtr<GraphicFupdBlitWork> blit_work;
+				const stduint source_address = stduint(usr_buf);
+				const stduint source_bytes = stduint(w) * h * sizeof(Color);
+				const stduint destination_address = stduint(global_desktop->sheet_buffer);
+				const stduint destination_bytes = screen_w * screen_h * sizeof(Color);
+				const auto& image = safe_pb->load_slices[0];
+				// The IPC process reference holds this flat image/heap until the synchronous copies have finished.
+				if (runtime && draw_w >= 16 && source_address >= image.address && source_address - image.address <= image.length &&
+					source_bytes <= image.length - (source_address - image.address) &&
+					(source_address + source_bytes <= destination_address || destination_address + destination_bytes <= source_address))
+					blit_work.reset(new (std::nothrow_t{}) GraphicFupdBlitWork);
+				#endif
 
 				// 2. Stream copy row by row directly from user-space without dynamic heap allocation
 				for0(y, draw_h) {
 					Color* dst_row = global_desktop->sheet_buffer + (offset_y + y) * screen_w + offset_x;
 					const void* src_row_usr = (const byte*)usr_buf + y * w * sizeof(Color);
-					MccaMemCopyP(
-						dst_row, NULL, true,
-						(void*)src_row_usr, safe_pb, false,
-						draw_w * sizeof(Color));
+					bool copied = false;
+					#if defined(_MCU_STM32H7x) && !CONFIG_ENABLE_MMU
+					if (runtime && blit_work) {
+						const auto status = GraphicFupdCopyRow(*runtime, *blit_work, dst_row, (const Color*)src_row_usr, draw_w);
+						copied = status == uni::GraphicProcessStatus::Success;
+						if (!copied && status != uni::GraphicProcessStatus::Unsupported) runtime = nullptr;
+					}
+					#endif
+					if (!copied) {
+						MccaMemCopyP(
+							dst_row, NULL, true,
+							(void*)src_row_usr, safe_pb, false,
+							draw_w * sizeof(Color));
+					}
 				}
 
 				// 3. Mark dirty and update

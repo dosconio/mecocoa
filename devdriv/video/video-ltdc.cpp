@@ -8,6 +8,7 @@
 #include <cpp/MCU/ST/STM32H7>
 #include <cpp/Device/LTDC>
 #include <cpp/Device/NVIC>
+#include <cpp/System/Render.hpp>
 #include <c/data.h>
 #include "../touch/touch-gtxxx.hpp"
 #include "../../depends/desktop.hpp"
@@ -43,6 +44,15 @@ namespace {
 		"Overlay dimensions exceed the front buffer");
 	static_assert(kOverlayBase + kOverlayBytes * 2 == kOverlayReserveEnd && kOverlayReserveEnd <= kNonCacheEnd,
 		"Keep the second overlay buffer and DMA2D reservation separate");
+
+	// Keep the image descriptors off the Graphic thread's stack and reuse them under the GPU mutex.
+	struct LcdFlushWork {
+		uni::GraphicImageView source;
+		uni::GraphicImageView destination;
+		uni::GraphicProcessRequest request{uni::GraphicBlitRequest{}};
+	};
+	uni::UniquePtr<LcdFlushWork> lcd_flush_work;
+	bool lcd_acceleration_reported = false;
 
 	class LcdLayerSurface : public uni::VideoControlInterface {
 		stduint address_ = 0, bytes_ = 0, pitch_ = 0;
@@ -386,6 +396,97 @@ void RgbLcd_PumpPresentation() {
 	auto layman = global_layman.Lock();
 	rgb_lcd->PumpPresentation();
 }
+bool RgbLcd_FlushAccelerated(const uni::Rectangle& rect, const uni::Color* source, const uni::Size2& source_size) {
+	// Physical framebuffer addresses are CPU-visible only in the current no-MMU H7 configuration.
+	if (CONFIG_ENABLE_MMU || !rgb_lcd || !source || Consman::current_video_device != rgb_lcd ||
+		Consman::real_pvci != static_cast<uni::VideoControlInterface*>(rgb_lcd)) return false;
+	const auto& fb = rgb_lcd->GetFramebuffer();
+	if (fb.format != uni::PixelFormat::RGB565 || !source_size.x || !source_size.y ||
+		source_size.x != fb.screen_size.x || source_size.y != fb.screen_size.y ||
+		!rect.width || !rect.height || rect.x >= source_size.x || rect.y >= source_size.y) return false;
+	if (source_size.x > ~stduint(0) / sizeof(uni::Color)) return false;
+	const stduint source_pitch = source_size.x * sizeof(uni::Color);
+	if (source_size.y > ~stduint(0) / source_pitch) return false;
+	const stduint source_bytes = source_pitch * source_size.y;
+
+	const auto* processors = Devsman::GetScreenGraphicProcesses(*rgb_lcd);
+	DeviceGraphicProcessRuntime* runtime = nullptr;
+	for (stduint i = 0; processors && i < processors->Count(); ++i) {
+		auto* node = *static_cast<DeviceNode* const*>(processors->Locate(i));
+		if (!node || (node->fields.rcc_state != DeviceRccState::Enabled && node->fields.rcc_state != DeviceRccState::NotApplicable)) continue;
+		auto* candidate = Devsman::GetGraphicProcessRuntime(node);
+		if (!candidate) continue;
+		MutexLocal candidate_guard(&candidate->mutex);
+		const auto capabilities = candidate->process.GetCapabilities();
+		if (!uni::GraphicProcessHasCapability(capabilities.features,
+			uni::GraphicProcessCapability::Blit | uni::GraphicProcessCapability::FormatConvert) ||
+			uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Async)) continue;
+		runtime = candidate;
+		break;
+	}
+	if (!runtime) return false;
+	MutexLocal guard(&runtime->mutex);
+	auto& process = runtime->process;
+	const auto capabilities = process.GetCapabilities();
+	if (!uni::GraphicProcessHasCapability(capabilities.features,
+		uni::GraphicProcessCapability::Blit | uni::GraphicProcessCapability::FormatConvert) ||
+		uni::GraphicProcessHasCapability(capabilities.features, uni::GraphicProcessCapability::Async)) return false;
+
+	if (!lcd_flush_work) lcd_flush_work.reset(new (std::nothrow_t{}) LcdFlushWork);
+	if (!lcd_flush_work) return false;
+	auto& input = lcd_flush_work->source;
+	input.buffer.address = source;
+	input.buffer.size = source_bytes;
+	input.size = source_size;
+	input.format = uni::PixelFormat::ARGB8888;
+	input.planes[0].pitch = source_pitch;
+	input.planes[0].length = source_bytes;
+	auto& output = lcd_flush_work->destination;
+	output.buffer.address = reinterpret_cast<const void*>(fb.physical_range.address);
+	output.buffer.size = fb.physical_range.length;
+	output.buffer.access = uni::GraphicBufferAccess::ReadWrite;
+	output.size = fb.screen_size;
+	output.format = fb.format;
+	output.planes[0].pitch = fb.pitch;
+	output.planes[0].length = fb.physical_range.length;
+
+	// Match LcdLayerSurface::DrawPoints: copy from the same coordinates and clip the right/bottom edges.
+	auto& blit = lcd_flush_work->request.blit;
+	blit.source = &input;
+	blit.destination = &output;
+	blit.source_rectangle = uni::Rectangle(rect.getVertex(), uni::Size2(
+		minof(rect.width, source_size.x - rect.x), minof(rect.height, source_size.y - rect.y)));
+	blit.destination_point = rect.getVertex();
+	uni::GraphicProcessTicket ticket;
+	if (process.Submit(lcd_flush_work->request, ticket) != uni::GraphicProcessStatus::Success) return false;
+
+	uni::GraphicProcessCompletion completion;
+	const auto queried = process.Query(ticket, completion);
+	const bool terminal = completion.status == uni::GraphicProcessStatus::Success ||
+		completion.status == uni::GraphicProcessStatus::Failed ||
+		completion.status == uni::GraphicProcessStatus::Timeout ||
+		completion.status == uni::GraphicProcessStatus::Cancelled;
+	// A broken synchronous contract must not authorize CPU writes or reuse of an active source buffer.
+	if (queried != uni::GraphicProcessStatus::Success || !terminal) {
+		printlog(_LOG_FATAL, "[LTDC] DMA2D completion unconfirmed query=%u job=%u error=%08X",
+			(unsigned)queried, (unsigned)completion.status, (unsigned)completion.device_error);
+		IC.enInterrupt(false);
+		for (;;) HALT();
+	}
+	const auto released = process.Release(ticket);
+	if (completion.status != uni::GraphicProcessStatus::Success || released != uni::GraphicProcessStatus::Success) {
+		plogwarn("[LTDC] DMA2D flush failed job=%u error=%08X release=%u; using CPU",
+			(unsigned)completion.status, (unsigned)completion.device_error, (unsigned)released);
+		return false;
+	}
+	if (!lcd_acceleration_reported) {
+		lcd_acceleration_reported = true;
+		ploginfo("[LTDC] DMA2D screen flush enabled");
+	}
+	return true;
+}
+
+
 
 
 namespace {
@@ -448,6 +549,11 @@ namespace {
 
 	void StartLcdDeviceThread(void*, ...) {
 		if (!rgb_lcd_initialized || rgb_lcd_process) return;
+		// All RMOD devices have been registered before deferred callbacks are dispatched.
+		if (auto* processor = Devsman::FindBoundNode("stm32-dma2d")) {
+			if (Devsman::GetGraphicProcessRuntime(processor) && !Devsman::BindScreenGraphicProcess(*rgb_lcd, *processor))
+				plogwarn("[LTDC] cannot bind the graphic processing device; using CPU");
+		}
 		auto process = Taskman::Create((void*)&RgbLcdDeviceLoop, RING_M, false);
 		if (!process) {
 			plogerro("[LTDC] cannot create device thread");

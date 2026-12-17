@@ -228,6 +228,14 @@ namespace {
 			plogwarn("[Distrib] Cannot arm serial owner check");
 	}
 
+	// The caller holds input_lock; the service resets its parser before consuming more bytes.
+	void DiscardSerialInput(SerialChannel& channel) {
+		channel.dropped_rx += uint32(channel.input.get_number_innable());
+		channel.input.clear();
+		channel.input_desynced = true;
+		channel.reset_parser = true;
+	}
+
 	void NotifyInput(SerialChannel& channel) {
 		DeviceEvent event{};
 		event.kind = _IMM(DeviceEventKind::Interrupt);
@@ -777,11 +785,20 @@ void Distributed::Receive(SerialChannel& channel, const byte* data, stduint leng
 		}
 		const auto written = channel.input.out(reinterpret_cast<const char*>(data + skipped), length - skipped);
 		if (static_cast<stduint>(written) < length - skipped) {
-			channel.dropped_rx += uint32(length - skipped - written + channel.input.get_number_innable());
-			channel.input.clear();
-			channel.input_desynced = true;
-			channel.reset_parser = true;
+			channel.dropped_rx += uint32(length - skipped - written);
+			DiscardSerialInput(channel);
 		}
+		notify = !channel.rx_notified;
+		channel.rx_notified = true;
+	}
+	if (notify) NotifyInput(channel);
+}
+
+void Distributed::ReportReceiveLoss(SerialChannel& channel) {
+	bool notify;
+	{
+		SpinlockLocal guard(&channel.input_lock);
+		DiscardSerialInput(channel);
 		notify = !channel.rx_notified;
 		channel.rx_notified = true;
 	}

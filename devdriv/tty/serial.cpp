@@ -210,6 +210,15 @@ void SerialObject::Receive(const byte* data, stduint length) {
 	#endif
 }
 
+void SerialObject::ReportReceiveLoss() {
+	#if CONFIG_ENABLE_DISTRIBUTED
+	const auto route = BeginIO();
+	if (route == IORoute::Closing) return;
+	if (route == IORoute::Distributed) Distributed::ReportReceiveLoss(*channel);
+	EndIO();
+	#endif
+}
+
 void SerialObject::ReceiveOrdinary(const byte* data, stduint length) {
 	switch (type) {
 	case SerialType::Debug:
@@ -606,6 +615,15 @@ SerialObject& SerialSTM32H7UART1() {
 
 // Runs from the USART1 vector, which calls the handler installed by XART1.setInterrupt.
 void Handint_XART1() {
+	// UniSYM calls this handler after abortReceive() disables RXNEIE on overrun.
+	if (!_IMM(USART_CR1_RXNEIE(XART1)) && XART1.error && !StrCompare(XART1.error, "ORE")) {
+		serial_xart1.ReportReceiveLoss();
+		// RM0433 USART_RQR/USART_ICR: discard pending data before rearming continuous RX.
+		XART1[XARTReg::RQR] = USART_RQR_RXFRQ;
+		XART1[XARTReg::ICR] = USART_ICR_ORECF;
+		XART1.error = nullptr;
+		USART_CR1_RXNEIE(XART1) = 1;
+	}
 	byte buffer[32];
 	// USART_ISR_RXNE; reading RDR is what clears it, so drain until it is empty
 	while (XART1[XARTReg::ISR] & USART_ISR_RXNE) {

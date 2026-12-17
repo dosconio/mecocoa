@@ -87,6 +87,7 @@ public:
 	bool AttachTerminal();
 	void Receive(byte data);
 	void Receive(const byte* data, stduint length);
+	void ReportReceiveLoss();
 };
 void SerialInitializeTerminals();
 SerialObject& SerialRiscvUART0();
@@ -341,6 +342,8 @@ void ConsumeMouseForGraphic(MouseGeneralMessage message);
 bool PumpTouchDevices();
 #if defined(_MCU_STM32H7x)
 void RgbLcd_PumpPresentation();
+// Called outside global_layman; false permits the existing CPU copy.
+bool RgbLcd_FlushAccelerated(const uni::Rectangle& rect, const uni::Color* source, const uni::Size2& source_size);
 #endif
 
 void hand_mouse(MouseGeneralMessage mmsg);

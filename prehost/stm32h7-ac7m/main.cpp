@@ -162,6 +162,7 @@ int main()
 {
 	con0_out = &XART1;
 	if (!RCC.setClock(BoardConfig::Clock::PLL1InputSource, &BoardConfig::Clock::SystemConfig)) erro();
+	XART1.setFIFOMode(true);
 	XART1.setMode(115200);
 	SysTick::enClock(CONFIG_SysTickFreq);
 	SCB->FPCCR = SCB->FPCCR & ~(1u << 31);// ASPEN=0; boot FPCA is cleared below to establish the plain 8-word frame used by the asm, handler.cpp and _arm_frame
