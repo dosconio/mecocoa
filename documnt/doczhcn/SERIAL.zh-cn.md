@@ -139,12 +139,14 @@ Mecocoa -> AW1 WAIT 0
 Host    -> AW1 HELLO 0 "PHINA.NET"
 Mecocoa -> AW1 WELCOME 0 "PHINA.NET"
 Host    -> AW1 READY 0
-Mecocoa -> AW1 READY_ACK 0
+Mecocoa -> AW1 READY_ACK 0 "STM32H743IIT6"
 Host    -> AW1 PING 0
 Mecocoa -> AW1 PONG 0
 ~~~
 
 HELLO 内容为固定握手标识 PHINA.NET，按长度及大小写精确校验，WELCOME 原样回送。等待 READY 时允许重发 HELLO，就绪后允许重发 READY 并再次确认。握手期间可以发送 BYE，其他业务命令返回 NOT_READY。就绪后重新握手需先结束并重新接管通道。
+
+READY_ACK 可以携带 UTF-8 主机名。该名称与默认进程环境中的 HOST 使用同一来源，内容仅包含名称本身。名称为空或超出内容上限时，发送不带内容的 READY_ACK。上位机接收无内容或无效名称时仍完成握手，设备名使用连接端点。
 
 ### 系统资源状态
 

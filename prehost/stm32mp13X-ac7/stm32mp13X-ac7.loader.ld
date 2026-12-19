@@ -152,12 +152,13 @@ SECTIONS
 
 /* 1 TTB Level 1 table */
 /* 4 TTB Level 2 tables */
+/*
     ._TTB : ALIGN(16384) {
        TTB = .;
        . = . + TTB_L1_SIZE;
        . = . + TTB_L2_SIZE * 4;
     } > RAM
-
+*/
 
     /* User_heap_stack section, used to check that there is enough RAM left */
     ._user_heap_stack :

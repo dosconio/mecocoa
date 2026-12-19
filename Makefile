@@ -114,6 +114,8 @@ all:
 	#
 	make arch=qemuvirt-r32
 	make arch=qemuvirt-r64
+	#
+	# STM32...
 
 ###
 

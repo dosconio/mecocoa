@@ -8,13 +8,8 @@
 // - LTDC
 // - SDMMC
 // - DDR
-/*
-#Opt Id		Name	Type	IP		Offset		Binary
-P	0x1	fsbl-openbl	Binary	none	0x0			STM32PRGFW_UTIL_MP13xx_CP_Serial_Boot.stm32
-P	0x3	fsbl-extfl	Binary	none	0x0			SD_Ext_Loader.bin
-P	0x4	fsbl-app	Binary	mmc0	0x0000080	LOADER.stm32
-P	0x5	fsbl-app	Binary	mmc0	0x0000500	KERNEL.stm32
- * */
+
+
 
 #define BOARD_DETAIL "5DAE7" // STM32MP135-DAE7
 #ifndef _STYLE_RUST
@@ -23,6 +18,8 @@ P	0x5	fsbl-app	Binary	mmc0	0x0000500	KERNEL.stm32
 #include <cpp/MCU/ST/STM32MP13>
 #include <cpp/string>
 #include <c/driver/RCC/RCC-registers.hpp>
+#include <c/format/filesys/FAT.h>
+#include <cstddef>
 #include "openedv-loader/metutor.h"
 
 using namespace uni;
@@ -35,10 +32,163 @@ extern bool useDDR;
 
 static bool init_ddr();
 static bool init();
+extern VideoConsole VConsole;
 
 void hand() { LED.Toggle(); }
 
-uint32 Buffer0[512/sizeof(uint32)];
+namespace {
+	constexpr stduint kSectorSize = 512;
+	// Match the kernel link region and the configured 256 MiB DDR aperture.
+	constexpr uint32 kDdrLoadBegin = 0xC1000000u;
+	constexpr uint32 kDdrLoadEnd = 0xD0000000u;
+	// Keep temporary FAT allocations above the LTDC framebuffer and below the kernel image.
+	constexpr stduint kLoaderHeapBegin = 0xC0800000u;
+	constexpr stduint kLoaderHeapEnd = 0xC1000000u;
+	constexpr char kKernelPath[] = "/KERNEL.stm32";
+	alignas(32) byte mbr_sector[kSectorSize];
+	alignas(32) byte fat_sector[kSectorSize];
+	alignas(32) byte fat_table_sector[kSectorSize];
+	alignas(32) byte image_header[kSectorSize];
+	stduint loader_heap_cursor = kLoaderHeapBegin;
+
+	stduint ReadLe32(const byte* source) {
+		return stduint(source[0]) | (stduint(source[1]) << 8) |
+			(stduint(source[2]) << 16) | (stduint(source[3]) << 24);
+	}
+
+	uint32 SumBytes(const byte* data, stduint size) {
+		uint32 sum = 0;
+		for (stduint i = 0; i < size; ++i) sum += data[i];
+		return sum;
+	}
+
+	void* LoaderAllocate(size_t size, stduint alignment = alignof(std::max_align_t)) {
+		if (!alignment || (alignment & (alignment - 1))) return nullptr;
+		if (!size) size = 1;
+		const stduint cursor = loader_heap_cursor;
+		const stduint aligned = (cursor + alignment - 1) & ~(alignment - 1);
+		if (aligned < cursor || aligned > kLoaderHeapEnd || size > kLoaderHeapEnd - aligned)
+			return nullptr;
+		loader_heap_cursor = aligned + size;
+		return reinterpret_cast<void*>(aligned);
+	}
+
+	class MbrPartitionView : public StorageTrait {
+		StorageTrait& disk;
+		stduint first_sector;
+		stduint sector_count;
+	public:
+		MbrPartitionView(StorageTrait& source, stduint start, stduint count)
+			: disk(source), first_sector(start), sector_count(count) {
+			Block_Size = source.Block_Size;
+			readable = true;
+			writable = false;
+		}
+		bool Read(stduint block, void* destination, stduint count = 1) override {
+			if (!destination || block > sector_count || count > sector_count - block) return false;
+			return disk.Read(first_sector + block, destination, count);
+		}
+		bool Write(stduint, const void*, stduint = 1) override { return false; }
+		stduint getUnits() override { return sector_count; }
+		int operator[](uint64) override { return -1; }
+	};
+
+	enum class KernelLoadResult : byte {
+		Success,
+		MbrRead,
+		MbrInvalid,
+		NoFatPartition,
+		KernelNotFound,
+		InvalidImage,
+		ImageRead,
+		Checksum,
+	};
+
+	bool IsFatPartition(byte type) {
+		return type == 0x01 || type == 0x04 || type == 0x06 ||
+			type == 0x0B || type == 0x0C || type == 0x0E;
+	}
+
+	KernelLoadResult LoadKernelFromFat(uint32& kernel_entry) {
+		if (SDCard1.Block_Size != kSectorSize || !SDCard1.Read(0, mbr_sector))
+			return KernelLoadResult::MbrRead;
+		if (mbr_sector[510] != 0x55 || mbr_sector[511] != 0xAA) {
+			return KernelLoadResult::MbrInvalid;
+		}
+
+		const stduint disk_sectors = SDCard1.getUnits();
+		bool found_fat = false;
+		for (stduint index = 0; index < 4; ++index) {
+			const byte* entry = mbr_sector + 0x1BE + index * 16;
+			const byte type = entry[4];
+			if (!IsFatPartition(type)) continue;
+			const stduint first = ReadLe32(entry + 8);
+			const stduint sectors = ReadLe32(entry + 12);
+			if (!first || !sectors || first >= disk_sectors || sectors > disk_sectors - first)
+				continue;
+			found_fat = true;
+
+			MbrPartitionView partition(SDCard1, first, sectors);
+			FilesysFAT filesystem(0, partition, fat_sector, fat_table_sector);
+			if (!filesystem.loadfs()) continue;
+			filesystem.allow_allocate = false;
+			FAT_FileHandle file{};
+			FilesysSearchArgs args{};
+			args.handle_buffer = &file;
+			void* handle = filesystem.search(kKernelPath, &args);
+			if (!handle) continue;
+			if (file.is_dir) return KernelLoadResult::InvalidImage;
+			if (filesystem.readfl(handle, Slice64{0, kSectorSize}, image_header) != kSectorSize)
+				return KernelLoadResult::ImageRead;
+			VConsole.OutFormat("Magic: 0x%[32H] (0x324D5453)\r\n", ReadLe32(image_header));
+			VConsole.OutFormat("Binln: 0x%[32H]\r\n", ReadLe32(image_header + 0x4C));
+			VConsole.OutFormat("Entry: 0x%[32H]\r\n", ReadLe32(image_header + 0x50));
+
+			const uint32_t file_size = file.size;
+			if (file_size < kSectorSize || image_header[0] != 'S' ||
+				image_header[1] != 'T' || image_header[2] != 'M' || image_header[3] != 0x32 ||
+				image_header[0x49] != 0 || image_header[0x4A] != 2 ||
+				image_header[0x6C] != 0x10) return KernelLoadResult::InvalidImage;
+
+			const stduint image_size = ReadLe32(image_header + 0x4C);
+			const uint32 entry_address = ReadLe32(image_header + 0x50);
+			const stduint load_address = ReadLe32(image_header + 0x58);
+			if (!image_size || image_size > file_size - kSectorSize ||
+				load_address < kDdrLoadBegin || load_address >= kDdrLoadEnd ||
+				image_size > kDdrLoadEnd - load_address ||
+				(entry_address & ~stduint(1)) < load_address ||
+				(entry_address & ~stduint(1)) - load_address >= image_size)
+				return KernelLoadResult::InvalidImage;
+
+			byte* image = reinterpret_cast<byte*>(load_address);
+			const stduint loaded = filesystem.readfl(handle, Slice64{kSectorSize, image_size}, image);
+			if (loaded != image_size) return KernelLoadResult::ImageRead;
+			if (SumBytes(image, image_size) != ReadLe32(image_header + 0x44))
+				return KernelLoadResult::Checksum;
+			kernel_entry = entry_address;
+			return KernelLoadResult::Success;
+		}
+		return found_fat ? KernelLoadResult::KernelNotFound : KernelLoadResult::NoFatPartition;
+	}
+}
+
+// This one-shot loader uses a monotonic arena and hands the memory map to the kernel.
+void* operator new(size_t size) { return LoaderAllocate(size); }
+void* operator new[](size_t size) { return LoaderAllocate(size); }
+void* operator new(size_t size, std::align_val_t alignment) {
+	return LoaderAllocate(size, stduint(alignment));
+}
+void* operator new[](size_t size, std::align_val_t alignment) {
+	return LoaderAllocate(size, stduint(alignment));
+}
+void operator delete(void*) noexcept {}
+void operator delete[](void*) noexcept {}
+void operator delete(void*, size_t) noexcept {}
+void operator delete[](void*, size_t) noexcept {}
+void operator delete(void*, std::align_val_t) noexcept {}
+void operator delete[](void*, std::align_val_t) noexcept {}
+void operator delete(void*, size_t, std::align_val_t) noexcept {}
+void operator delete[](void*, size_t, std::align_val_t) noexcept {}
 
 fn main() -> int {
 	if (!init()) loop;
@@ -49,28 +199,17 @@ fn main() -> int {
 
 	LTDC[1].DrawRectangle(scrn_rect);
 
-	SDCard1.Read(0x500, Buffer0);
-	VConsole.OutFormat("Magic: 0x%[32H] (0x324D5453)\r\n", Buffer0[0]);
-	VConsole.OutFormat("Binln: 0x%[32H]\r\n", Buffer0[0x48/4] - 512);
-	VConsole.OutFormat("Entry: 0x%[32H]\r\n", Buffer0[0x50/4]);
-	uint32 times = Buffer0[0x48/4] - 512;
-	uint32* p = (uint32*)Buffer0[0x50/4];
-	times = floorAlign(512, times);// floor eat first sector
-	times /= 512;
-	for1(i, times) {
-		// VConsole.OutFormat("load %u -> %[32H]\r\n", 0x500 + i, p);
-		SDCard1.Read(0x500 + i, p);
-		cast<stduint>(p) += 512;
-	}
-	Handler_t kernel = (Handler_t)Buffer0[0x50/4];
+	uint32 kernel_entry = 0;
+	const KernelLoadResult result = LoadKernelFromFat(kernel_entry);
+	if (result != KernelLoadResult::Success) loop;
+	Handler_t kernel = (Handler_t)kernel_entry;
 	kernel();
 	loop {
 		LED.Toggle();
-		SysDelay(250);
+		SysDelay(2000);
 	}
 }
 
-extern VideoConsole VConsole;
 uni::OstreamTrait* con0_out;
 static bool init() {
 	auto spd = GPIOSpeed::Veryhigh;
@@ -78,7 +217,9 @@ static bool init() {
 	// LED
 	LED.setMode(GPIOMode::OUT_PushPull);
 	// DDR
-	if (exist_ddr && !init_ddr()) return false;
+	if (exist_ddr) {
+		if (!init_ddr()) return false;
+	}
 	// LCD
 	LCD_BL.setMode(GPIOMode::OUT_PushPull).setPull(true);
 	LCD_DE.setAF(11);
@@ -230,3 +371,40 @@ void erro(const char*) {
 		SysDelay(2000);
 	}
 }
+
+#if defined(_MPU_STM32MP13)// Thumb
+
+_ESYM_C
+void Default_Handler(void) {
+	erro("");
+}
+
+// Internal References
+_ESYM_C void Vectors(void) __attribute__((naked, section("RESET")));
+_ESYM_C void Reset_Handler(void) __attribute__((naked, target("arm")));
+
+// ExcRupt Handler
+_ESYM_C void Undef_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void SVC_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void PAbt_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void DAbt_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void Rsvd_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void IRQ_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void FIQ_Handler(void) __attribute__((weak, alias("Default_Handler")));
+
+_ESYM_C
+void Vectors(void) {
+	__asm__ volatile(
+		".align 7                                         \n"
+		"LDR    PC, =Reset_Handler                        \n"
+		"LDR    PC, =Undef_Handler                        \n"
+		"LDR    PC, =SVC_Handler                          \n"
+		"LDR    PC, =PAbt_Handler                         \n"
+		"LDR    PC, =DAbt_Handler                         \n"
+		"LDR    PC, =Rsvd_Handler                         \n"
+		"LDR    PC, =IRQ_Handler                          \n"
+		"LDR    PC, =FIQ_Handler                          \n"
+		);
+}
+
+#endif

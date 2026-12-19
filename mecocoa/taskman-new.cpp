@@ -6,6 +6,7 @@
 #include "../include/handler.hpp"
 #include <c/format/ELF.h>
 #include "../include/filesys.hpp"
+#include "../include/sysinfo.hpp"
 #if CONFIG_ENABLE_MMU
 namespace uni {
 	bool RegisterSharedFileAlias(vfs_inode* inode, uint64 file_offset,
@@ -94,7 +95,9 @@ stduint Taskman::SetupStack(ProcessBlock* pb, ProcessBlock* parent, char** usr_a
 	String default_path_env;
 	String default_vrpath_env;
 	String default_volumepath_env;
+	String default_host_env;
 	if (use_default_env) {
+		default_host_env = String::newFormat("HOST=%s", Sysinfo::GetHostName().reference());
 		const auto& runtime_root = Filesys::GetSystemRuntimeRootPath();
 		if (runtime_root.getByteCount()) {
 			default_path_env = String::newFormat("PATH=/md0:%s/apps", runtime_root.reference());
@@ -105,10 +108,11 @@ stduint Taskman::SetupStack(ProcessBlock* pb, ProcessBlock* parent, char** usr_a
 		const auto& volume_root = Filesys::GetSystemVirtualRootPath();
 		if (volume_root.getByteCount())
 			default_volumepath_env = String::newFormat("VOLUMEPATH=%s", volume_root.reference());
-		envc = 3;
+		envc = 4;
 		if (default_vrpath_env.getByteCount()) envc++;
 		if (default_volumepath_env.getByteCount()) envc++;
 		str_len += StrLength("?=0") + 1 + StrLength(default_path_env.reference()) + 1 + StrLength("USER=root") + 1;
+		str_len += default_host_env.getByteCount() + 1;
 		if (default_vrpath_env.getByteCount()) str_len += default_vrpath_env.getByteCount() + 1;
 		if (default_volumepath_env.getByteCount()) str_len += default_volumepath_env.getByteCount() + 1;
 	} else {
@@ -161,8 +165,11 @@ stduint Taskman::SetupStack(ProcessBlock* pb, ProcessBlock* parent, char** usr_a
 		return 0;
 	}
 	if (use_default_env) {
-		const char* defaults[5] = { "?=0", default_path_env.reference(), "USER=root", nullptr, nullptr };
-		stduint default_count = 3;
+		const char* defaults[6] = {
+			"?=0", default_path_env.reference(), "USER=root",
+			default_host_env.reference(), nullptr, nullptr
+		};
+		stduint default_count = 4;
 		if (default_vrpath_env.getByteCount()) defaults[default_count++] = default_vrpath_env.reference();
 		if (default_volumepath_env.getByteCount()) defaults[default_count++] = default_volumepath_env.reference();
 		for (stduint i = 0; i < default_count; i++) {

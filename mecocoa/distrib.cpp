@@ -553,7 +553,11 @@ namespace {
 		if (!StrCompare(frame.opcode, "READY") && !frame.target && no_data &&
 			(channel.protocol_state == ProtocolState::WaitingReady || channel.protocol_state == ProtocolState::Ready)) {
 			channel.protocol_state = ProtocolState::Ready;
-			SendProtocolFrame(channel, "READY_ACK", 0);
+			auto hostname = Sysinfo::GetHostName();
+			const auto length = hostname.getByteCount();
+			if (length && length <= DistribPayloadCapacity)
+				SendProtocolFrame(channel, "READY_ACK", 0, hostname.reference(), length);
+			else SendProtocolFrame(channel, "READY_ACK", 0);
 			return;
 		}
 		if (channel.protocol_state != ProtocolState::Ready) {
