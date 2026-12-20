@@ -49,6 +49,7 @@ PHDRS
 SECTIONS
 {
     . = __MEM_START__;
+    FILE_ENTO = .;
     .RESET . : {
         __TEXT_START__ = .;
         *(.text.Reset_Handler)
@@ -169,6 +170,7 @@ SECTIONS
         . = . + _Min_Stack_Size;
         . = ALIGN(8);
     } >RAM
+    FILE_ENDO = .;
 
 
   /* Remove information from the compiler libraries */

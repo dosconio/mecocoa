@@ -6,6 +6,11 @@
 #include <c/consio.h>
 #include <cpp/Device/ACPI.hpp>
 #include <cpp/Device/Bus/PCI.hpp>
+#if defined(_MPU_STM32MP13) && defined(_ARCH_ARM_ProfileA) && ((_MCCA & 0xFF00) == 0x2000)
+#include <cpp/Device/Cache>
+#include <cpp/Device/MMU>
+_ESYM_C byte __BSS_END__, SYS_STACK;
+#endif
 
 _ESYM_C Handler_t FILE_ENTO, FILE_ENDO;
 
@@ -665,6 +670,62 @@ bool Memory::initialize(stduint eax, byte* ebx) {
 	uni_hostenv_allocator = &mempool;
 
 	return true;
+}
+#elif defined(_MPU_STM32MP13) && defined(_ARCH_ARM_ProfileA) && ((_MCCA & 0xFF00) == 0x2000)
+bool Memory::initialize(stduint eax, byte* ebx) {
+	#if !CONFIG_ENABLE_MMU
+	return false;
+	#else
+	constexpr stduint ddr_begin = 0xC0000000u;
+	constexpr stduint ddr_reserved_end = 0xC1000000u;
+	constexpr stduint ddr_end = 0xE0000000u;
+	constexpr stduint sysram_begin = 0x2FFE0000u;
+	constexpr stduint sram_end = 0x30008000u;
+	constexpr stduint system_stack_reserve = 0x4000u;
+	const stduint pool_begin = vaultAlign(0x1000, _IMM(&__BSS_END__));
+	const stduint stack_top = _IMM(&SYS_STACK);
+	if (stack_top < system_stack_reserve) return false;
+	const stduint pool_end = floorAlign(0x1000, stack_top - system_stack_reserve);
+	if (pool_begin >= pool_end || pool_begin < ddr_reserved_end || pool_end > ddr_end)
+		return false;
+
+	mempool0.expand_only_from_self = true;
+	mempool.Reset(Slice{ pool_begin, pool_end - pool_begin });
+	Memory::total_memsize = pool_end - pool_begin;
+	uni_default_allocator = &mempool;
+	uni_hostenv_allocator = &mempool;
+	map_ready = false;
+
+	if (!uni::MMU.PrepareShortDescriptor()) return false;
+	kernel_paging.Reset();
+	if (!kernel_paging.root_level_page) return false;
+	const stduint device = PGPROP_present | PGPROP_writable |
+		PGPROP_global | PGPROP_nonexecutable | PGTYPE_device;
+	const stduint noncacheable = PGPROP_present | PGPROP_writable |
+		PGPROP_global | PGTYPE_noncacheable;
+	const stduint normal = PGPROP_present | PGPROP_writable |
+		PGPROP_global | PGTYPE_writeback;
+	if (!kernel_paging.Map(0, 0, sysram_begin, PAGESIZE_ANY, device) ||
+		!kernel_paging.Map(sysram_begin, sysram_begin, sram_end - sysram_begin,
+			PAGESIZE_ANY, normal) ||
+		!kernel_paging.Map(sram_end, sram_end, ddr_begin - sram_end,
+			PAGESIZE_ANY, device) ||
+		!kernel_paging.Map(ddr_begin, ddr_begin, ddr_reserved_end - ddr_begin,
+			PAGESIZE_1MB, noncacheable) ||
+		!kernel_paging.Map(ddr_reserved_end, ddr_reserved_end,
+			ddr_end - ddr_reserved_end, PAGESIZE_1MB, normal) ||
+		!kernel_paging.Map(ddr_end, ddr_end, 0x20000000u,
+			PAGESIZE_1MB, device)) return false;
+
+	uni::L1C.CleanDCacheAll();
+	constexpr uint32 ttbr0_walk_attributes = 0;
+	constexpr uint32 domain0_client = 1;
+	if (!uni::MMU.InitializeShortDescriptor(kernel_paging.root_level_page,
+		ttbr0_walk_attributes, domain0_client))
+		return false;
+	map_ready = true;
+	return true;
+	#endif
 }
 #endif
 

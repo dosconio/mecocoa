@@ -61,7 +61,7 @@ cplfile+= \
 	$(wildcard $(ulibpath)/c/nnode/*.c) \
 	$(wildcard $(ulibpath)/c/datime/*.c) \
 	$(ulibpath)/c/ustring/astring/salc.c \
-	$(ulibpath)/c/ustring/astring/StrHeap.c $(ulibpath)/c/ustring/astring/StrHeapN.c \
+	$(ulibpath)/c/ustring/astring/StrHeap.c \
 
 asmobjs=$(addprefix $(dest_obj)/$(asmpref),$(patsubst %asm,%o,$(notdir $(asmfile))))
 gasobjs=$(addprefix $(dest_obj)/$(gaspref),$(patsubst %S,%o,$(notdir $(gasfile))))

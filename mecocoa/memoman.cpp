@@ -1456,12 +1456,15 @@ void ProcessBlock::ReleaseLoadslices() {
 
 // ---------------------------------------------------------
 // LockedAllocator Implementation
-// ---------------------------------------------------------
+// - “Atomic exclusive access to the DDR-resident lock word was rejected by the current access path before the MMU was enabled.”---------------------------------------------------------
 
 
 void* LockedAllocator::allocate(stduint size, stduint alignment, stduint boundary) {
 	#if MEMPOOL_BLOCK_ALIGN > 1
 	if (size & (MEMPOOL_BLOCK_ALIGN - 1)) size = (size + MEMPOOL_BLOCK_ALIGN) & ~(stduint)(MEMPOOL_BLOCK_ALIGN - 1);
+	#endif
+	#if defined(_MPU_STM32MP13) && defined(_ARCH_ARM_ProfileA) && ((_MCCA & 0xFF00) == 0x2000)
+	if (!map_ready) return base_allocator->allocate(size, alignment, boundary);
 	#endif
 	bool old_if = mempool_lock.Acquire();
 	void* ret = base_allocator->allocate(size, alignment, boundary);
@@ -1469,9 +1472,12 @@ void* LockedAllocator::allocate(stduint size, stduint alignment, stduint boundar
 	return ret;
 }
 bool LockedAllocator::deallocate(void* ptr, stduint size) {
-	if (!ptr) return false; 
+	if (!ptr) return false;
 	#if MEMPOOL_BLOCK_ALIGN > 1
 	if (size & (MEMPOOL_BLOCK_ALIGN - 1)) size = (size + MEMPOOL_BLOCK_ALIGN) & ~(stduint)(MEMPOOL_BLOCK_ALIGN - 1);
+	#endif
+	#if defined(_MPU_STM32MP13) && defined(_ARCH_ARM_ProfileA) && ((_MCCA & 0xFF00) == 0x2000)
+	if (!map_ready) return base_allocator->deallocate(ptr, size);
 	#endif
 	bool old_if = mempool_lock.Acquire();
 	bool ret = base_allocator->deallocate(ptr, size);

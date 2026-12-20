@@ -26,18 +26,6 @@ extern GPIN& LED;
 // KEY
 //    : ! The Pin also CONNECT the JTAG TCK. So using this is bad while debugging !
 extern GPIN& KEY;
-// LCD 888
-extern GPIN* LCDR[8];
-extern byte LCDR_AF[8];
-extern GPIN* LCDG[8];
-extern byte LCDG_AF[8];
-extern GPIN* LCDB[8];
-extern byte LCDB_AF[8] ;
-extern GPIN& LCD_BL;
-extern GPIN& LCD_DE;// AF11
-extern GPIN& LCD_CLK;// AF13
-extern GPIN& LCD_HSYNC;// AF13
-extern GPIN& LCD_VSYNC;// AF11
 
 
 
