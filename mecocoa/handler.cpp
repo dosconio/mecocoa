@@ -392,6 +392,19 @@ extern "C" void interrupt_dispatcher(stduint irq_id, NormalTaskContext* cxt) {
 		}
 	}
 }
+#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+
+extern "C" bool interrupt_dispatcher(stduint irq_id) {
+	if (irq_id >= 256) return false;
+	const stduint previous_tick = Systime::GetTick();
+	if (interrupt_vector_handlers[irq_id]) {
+		interrupt_vector_handlers[irq_id](irq_id);
+	}
+	else if (interrupt_handlers[irq_id]) {
+		interrupt_handlers[irq_id]();
+	}
+	return Systime::GetTick() != previous_tick;
+}
 #elif defined(_ARCH_ARM_ProfileM)
 
 // ARM: every IRQ shares one weak vector entry (startup.S), so dispatch by the exception number
@@ -945,6 +958,104 @@ void external_interrupt_handler()
 
 #elif defined(_MPU_STM32MP13)// Thumb
 
+#pragma GCC push_options
+#pragma GCC target("general-regs-only")
+
+namespace {
+	struct ExceptionFrame {
+		uint32 r[13];
+		uint32 exception_lr, saved_cpsr, exception_sp;
+		uint32 source_sp, source_lr, handler_cpsr;
+		uint32 dfsr, ifsr, dfar, ifar;
+		uint32 sctlr, ttbr0, dacr, number, vbar, source_valid, ttbcr;
+	};
+	static_assert(sizeof(ExceptionFrame) == 120);
+	static_assert(__builtin_offsetof(ExceptionFrame, exception_lr) == 52);
+	static_assert(__builtin_offsetof(ExceptionFrame, number) == 104);
+	static_assert(__builtin_offsetof(ExceptionFrame, ttbcr) == 116);
+	bool exception_output_failed = false;
+
+	// RM0475 USART_ISR.TXE_TXFNF: bypass software locks and bound each polling wait.
+	bool ExceptionPut(char value) {
+		if (exception_output_failed) return false;
+		// UART4 hardware is inherited from the loader; the C++ object may not be constructed yet.
+		constexpr stduint uart4_base = APB1_PERIPH_BASE + 0x10000;
+		for (unsigned remaining = 1000000; remaining; --remaining) {
+			if (uni::Reference(uart4_base + _IMM(uni::XARTReg::ISR)).bitof(7)) {
+				uni::Reference(uart4_base + _IMM(uni::XARTReg::TDR)) = uint32(byte(value));
+				return true;
+			}
+		}
+		exception_output_failed = true;
+		return false;
+	}
+
+	void ExceptionText(const char* text) {
+		while (*text) if (!ExceptionPut(*text++)) return;
+	}
+
+	void ExceptionHex(const char* label, uint32 value) {
+		ExceptionText(label);
+		static constexpr char digits[] = "0123456789ABCDEF";
+		for (int shift = 28; shift >= 0; shift -= 4)
+			if (!ExceptionPut(digits[(value >> shift) & 15])) return;
+	}
+}
+
+extern "C" [[noreturn]] __attribute__((no_stack_protector))
+void exception_handler(const ExceptionFrame* frame) {
+	exception_output_failed = false;
+	const char* name = "Reserved";
+	switch (frame->number) {
+	case 1: name = "Undefined"; break;
+	case 2: name = "SVC"; break;
+	case 3: name = "PrefetchAbort"; break;
+	case 4: name = "DataAbort"; break;
+	case 7: name = "FIQ"; break;
+	}
+	ExceptionText("\r\n[EXC] ");
+	ExceptionText(name);
+	ExceptionHex(" vector=", frame->number);
+	ExceptionText("\r\n");
+	ExceptionHex("exception_lr=", frame->exception_lr);
+	ExceptionHex(" SPSR=", frame->saved_cpsr);
+	ExceptionHex(" handler_CPSR=", frame->handler_cpsr);
+	ExceptionText("\r\n");
+	// ARM ARM DDI 0406C: these PC hints apply to precise aborts, not asynchronous faults.
+	if (frame->number == 3 || frame->number == 4) {
+		ExceptionHex("pc_hint=", frame->exception_lr - (frame->number == 4 ? 8u : 4u));
+		ExceptionText(" (precise abort only)\r\n");
+	}
+	for (unsigned i = 0; i < 13; ++i) {
+		ExceptionPut('R');
+		if (i >= 10) ExceptionPut('1');
+		ExceptionPut(char('0' + i % 10));
+		ExceptionHex("=", frame->r[i]);
+		ExceptionText(i % 4 == 3 || i == 12 ? "\r\n" : " ");
+	}
+	ExceptionHex("source_SP=", frame->source_sp);
+	ExceptionHex(" source_LR=", frame->source_lr);
+	ExceptionHex(" source_valid=", frame->source_valid);
+	ExceptionText(" (bit0=SP bit1=LR)\r\n");
+	ExceptionHex("exception_SP=", frame->exception_sp);
+	ExceptionHex(" frame=", uint32(_IMM(frame)));
+	ExceptionText("\r\n");
+	ExceptionHex("DFSR=", frame->dfsr);
+	ExceptionHex(" DFAR=", frame->dfar);
+	ExceptionHex(" IFSR=", frame->ifsr);
+	ExceptionHex(" IFAR=", frame->ifar);
+	ExceptionText("\r\n");
+	ExceptionHex("SCTLR=", frame->sctlr);
+	ExceptionHex(" TTBR0=", frame->ttbr0);
+	ExceptionHex(" TTBCR=", frame->ttbcr);
+	ExceptionHex(" DACR=", frame->dacr);
+	ExceptionHex(" VBAR=", frame->vbar);
+	ExceptionText("\r\n");
+	erro("CPU exception");
+	for (;;) HALT();
+}
+
+#pragma GCC pop_options
 
 _ESYM_C
 void Default_Handler(void) {
@@ -956,13 +1067,13 @@ _ESYM_C void Vectors(void) __attribute__((naked, section("RESET")));
 _ESYM_C void Reset_Handler(void) __attribute__((naked, target("arm")));
 
 // ExcRupt Handler
-_ESYM_C void Undef_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void SVC_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void PAbt_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void DAbt_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void Rsvd_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void IRQ_Handler(void) __attribute__((weak, alias("Default_Handler")));
-_ESYM_C void FIQ_Handler(void) __attribute__((weak, alias("Default_Handler")));
+_ESYM_C void Undef_Handler(void);
+_ESYM_C void SVC_Handler(void);
+_ESYM_C void PAbt_Handler(void);
+_ESYM_C void DAbt_Handler(void);
+_ESYM_C void Rsvd_Handler(void);
+_ESYM_C void IRQ_Entry(void);
+_ESYM_C void FIQ_Handler(void);
 
 _ESYM_C
 void Vectors(void) {
@@ -974,7 +1085,7 @@ void Vectors(void) {
 		"LDR    PC, =PAbt_Handler                         \n"
 		"LDR    PC, =DAbt_Handler                         \n"
 		"LDR    PC, =Rsvd_Handler                         \n"
-		"LDR    PC, =IRQ_Handler                          \n"
+		"LDR    PC, =IRQ_Entry                            \n"
 		"LDR    PC, =FIQ_Handler                          \n"
 		);
 }

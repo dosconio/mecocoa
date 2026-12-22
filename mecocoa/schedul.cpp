@@ -959,7 +959,7 @@ auto Taskman::Schedule(bool omit_slice)->decltype(Schedule())
 	CortexMSwitchBarrier();
 	#endif
 
-	#if _MCCA == 0x8632 || _MCCA == 0x8664 || defined(_ARCH_ARM_ProfileM)
+	#if _MCCA == 0x8632 || _MCCA == 0x8664 || defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	ReleaseSchedulerLockForSwitch();
 	#else
 	scheduler_lock.Release(old_if);
@@ -971,6 +971,9 @@ auto Taskman::Schedule(bool omit_slice)->decltype(Schedule())
 	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))SwitchTaskContext)(
 		&new_tb->context, &old_tb->context, old_if);
 	if (CortexMInThreadMode()) ReapRetiredCortexMThreads();
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))SwitchTaskContext)(
+		&new_tb->context, &old_tb->context, old_if);
 	#elif _MCCA == 0x8664
 	if (_IMM(&new_tb->context) & 0xF) plogerro("Sch1(%p)", &new_tb->context);
 	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))mglb(SwitchTaskContext))(&new_tb->context, &old_tb->context, old_if);
@@ -1038,7 +1041,7 @@ void Taskman::SleepAndRelease(Spinlock* lk) {
 	CortexMSwitchBarrier();
 	#endif
 
-	#if _MCCA == 0x8632 || _MCCA == 0x8664 || defined(_ARCH_ARM_ProfileM)
+	#if _MCCA == 0x8632 || _MCCA == 0x8664 || defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	ReleaseSchedulerLockForSwitch();
 	#else
 	scheduler_lock.Release(old_if);
@@ -1048,6 +1051,9 @@ void Taskman::SleepAndRelease(Spinlock* lk) {
 	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))SwitchTaskContext)(
 		&new_tb->context, &old_tb->context, old_if);
 	if (CortexMInThreadMode()) ReapRetiredCortexMThreads();
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))SwitchTaskContext)(
+		&new_tb->context, &old_tb->context, old_if);
 	#elif _MCCA == 0x8664
 	if (_IMM(&new_tb->context) & 0xF) plogerro("Sch2(%p)", &new_tb->context);
 	((void(*)(NormalTaskContext*, NormalTaskContext*, bool))mglb(SwitchTaskContext))(&new_tb->context, &old_tb->context, old_if);

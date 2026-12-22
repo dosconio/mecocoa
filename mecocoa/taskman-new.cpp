@@ -308,9 +308,9 @@ void Taskman::Initialize(stduint cpuid) {
 	#if (_MCCA & 0xFF00) == 0x8600
 	SetPercoreFore(cpuid);
 	#endif// (_MCCA & 0xFF00) == 0x8600
-	#if defined(_ARCH_ARM_ProfileM)
+	#if defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	PCU_CORES = 1;// single core
-	#endif// defined(_ARCH_ARM_ProfileM)
+	#endif
 
 	// register kernel as pid 0
 	auto kernel_task = AllocateTask();
@@ -470,7 +470,7 @@ ProcessBlock* Taskman::Create(void* entry, byte ring, bool append)
 		_TODO// Paging
 	}
 
-	#elif defined(_ARCH_ARM_ProfileM)
+	#elif defined(_ARCH_ARM_ProfileM) // All 32 bits
 	tb->stack_size = DEFAULT_STACK_SIZE * 2;// the FAT/FileSys chain bottoms out 16KB, see the canary check
 	tb->stack_lineaddr = (byte*)mempool.allocate(tb->stack_size, ring != RING_M ? 15 : 12);// a user stack is its own MPU region, 32KB aligned
 	tb->stack_levladdr = (byte*)mempool.allocate(tb->stack_size, 15);// handler stack, kept off the user stack
@@ -486,6 +486,47 @@ ProcessBlock* Taskman::Create(void* entry, byte ring, bool append)
 	ctx.exc_return = 0xFFFFFFFD;// thread mode using PSP
 	ctx.SP_svc = _IMM(tb->stack_levladdr) + tb->stack_size;// this task's MSP, see stm32h743.S
 	ctx.CONTROL = (ring == RING_U) ? 1 : 0;// nPRIV
+
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	tb->stack_size = DEFAULT_STACK_SIZE;
+	tb->stack_lineaddr = (byte*)mempool.allocate(tb->stack_size, 3);
+	tb->stack_levladdr = (byte*)mempool.allocate(tb->stack_size, 3);
+	if (!tb->stack_lineaddr || tb->stack_lineaddr == (byte*)~_IMM0 ||
+		!tb->stack_levladdr || tb->stack_levladdr == (byte*)~_IMM0) {
+		if (tb->stack_lineaddr && tb->stack_lineaddr != (byte*)~_IMM0)
+			mempool.deallocate(tb->stack_lineaddr, tb->stack_size);
+		if (tb->stack_levladdr && tb->stack_levladdr != (byte*)~_IMM0)
+			mempool.deallocate(tb->stack_levladdr, tb->stack_size);
+		tb->~ThreadBlock();
+		mempool.deallocate(tb, sizeof(ThreadBlock));
+		ppb->main_thread = nullptr;
+		ppb->thread_list_head = nullptr;
+		ProcessBlock::Release(ppb);
+		return nullptr;
+	}
+	*(stduint*)tb->stack_lineaddr = 0xDEADBEEF;
+	*(stduint*)tb->stack_levladdr = 0xDEADBEEF;
+	#if CONFIG_ENABLE_MMU
+	ppb->paging.root_level_page = kernel_paging.root_level_page;
+	#endif
+	auto& ctx = tb->context;
+	ctx = {};
+	const stduint entry_value = _IMM(entry);
+	ctx.pc = entry_value & ~stduint(1);
+	ctx.lr = entry_value;
+	ctx.sp = (_IMM(tb->stack_lineaddr) + tb->stack_size) & ~stduint(7);
+	ctx.SP_svc = (_IMM(tb->stack_levladdr) + tb->stack_size) & ~stduint(7);
+	// Preserve the creator's asynchronous-abort mask instead of unmasking it on first entry.
+	stduint creator_cpsr;
+	_ASM volatile("mrs %0, cpsr" : "=r"(creator_cpsr));
+	ctx.CPSR = (ring & 0x1Fu) | (1u << 6) | (creator_cpsr & (1u << 8)) |
+		((entry_value & 1u) ? (1u << 5) : 0u);
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(ctx.TTBR0));
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 1" : "=r"(ctx.TTBR1));
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 2" : "=r"(ctx.TTBCR));
+	_ASM volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(ctx.DACR));
+	_ASM volatile("mrc p15, 0, %0, c13, c0, 1" : "=r"(ctx.CONTEXTIDR));
+	ctx.FPEXC = 0x40000000u;
 
 	#endif
 

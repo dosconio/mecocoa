@@ -453,7 +453,7 @@ void Systime::CancelThreadTimers(const uni::SharedPtr<ThreadTimerState>& owner) 
 	timer_cleanup_pending.store(true, uni::MemoryOrder_Release);
 }
 
-#if !defined (_MPU_STM32MP13) //{TEMP}
+
 
 namespace {
 	enum class TimerAction : byte {
@@ -844,7 +844,7 @@ namespace Devs {
 }
 #endif
 
-#endif
+
 
 // ---- ---- ---- ---- TICK ---- ---- ---- ---- //
 
@@ -852,9 +852,7 @@ namespace Devs {
 void Systime::OnTick() {
 	tick.fetch_add(1, uni::MemoryOrder_Relaxed);
 	AdvanceSystemTime();
-#if !defined(_MPU_STM32MP13)
 	CollectExpired();
-#endif
 }
 
 stduint Systime::GetTick() {

@@ -219,7 +219,7 @@ _WEAK bool Consman::Initialize() {
 	return true;
 
 	#endif
-	return false;
+	return true;
 }
 
 void Consman_InitializeFreeType() {

@@ -38,14 +38,34 @@
 			<locationURI>PARENT-1-PROJECT_LOC/stm32mp13X-ac7.cpp</locationURI>
 		</link>
 		<link>
+			<name>stm32mp13X-ac7.gcc.S</name>
+			<type>1</type>
+			<locationURI>PARENT-1-PROJECT_LOC/stm32mp13X-ac7.gcc.S</locationURI>
+		</link>
+		<link>
 			<name>stm32mp13X-ac7.loader.asm.S</name>
 			<type>1</type>
 			<locationURI>PARENT-1-PROJECT_LOC/stm32mp13X-ac7.loader.asm.S</locationURI>
 		</link>
 		<link>
+			<name>Source/console-init.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/console-init.cpp</locationURI>
+		</link>
+		<link>
 			<name>Source/fileman-cache.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/fileman-cache.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/filesys-list.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/filesys-list.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/filesys.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/filesys.cpp</locationURI>
 		</link>
 		<link>
 			<name>Source/handler.cpp</name>
@@ -68,9 +88,34 @@
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/memoman.cpp</locationURI>
 		</link>
 		<link>
+			<name>Source/message.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/message.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/schedul.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/schedul.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/systime.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/systime.cpp</locationURI>
+		</link>
+		<link>
 			<name>Source/taskman-lock.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/taskman-lock.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/taskman-new.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/taskman-new.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/taskman.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/taskman.cpp</locationURI>
 		</link>
 	</linkedResources>
 </projectDescription>

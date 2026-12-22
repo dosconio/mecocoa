@@ -220,10 +220,6 @@ _ESYM_C void SysTick_Handler_Mcca(stduint returns_to_thread) {
 }
 
 // Graphic
-bool Consman::Initialize() {
-	new (&message_queue_conv) SpinlockBlock<uni::Queue<SysMessage>>(64);
-	return true;
-}
 
 //
 // stduint Taskman::getID() { return _TEMP 0; } // H743 only
