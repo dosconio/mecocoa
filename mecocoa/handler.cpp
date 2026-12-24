@@ -127,6 +127,8 @@ InterruptControl IC = { _IMM(trap_vector) };
 #elif defined(_ARCH_ARM_ProfileM)
 _ESYM_C Handler_t __Vectors[];
 InterruptControl IC = { _IMM(__Vectors) };
+#elif defined(_ARCH_ARM_ProfileA)
+InterruptControl IC(0);
 #endif
 
 // Unified interrupt handler array

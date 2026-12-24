@@ -74,6 +74,12 @@ SECTIONS
         __RO_START__ = .;
         *(.rodata*)
 
+		/* Retain driver registration records inside the read-only image range. */
+		. = ALIGN(16);
+		__init_rmod_ento = .;
+		KEEP(*(.init.rmod .init.rmod.*))
+		__init_rmod_endo = .;
+
         __RO_END_UNALIGNED__ = .;
         /*
          * Memory page(s) mapped to this section will be marked as
@@ -142,10 +148,12 @@ SECTIONS
      * Its base address must be 16-byte aligned.
      */
     .bss : ALIGN(32) {
+        BSS_ENTO = .;
         ZI_DATA = .;
         *(SORT_BY_ALIGNMENT(.bss*))
         *(COMMON)
         . = ALIGN(32);
+        BSS_ENDO = .;
         __BSS_END__ = .;
     } >RAM
 

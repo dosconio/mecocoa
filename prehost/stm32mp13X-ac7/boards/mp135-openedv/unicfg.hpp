@@ -21,6 +21,8 @@ namespace BoardConfig {
 		constexpr uni::ClockSource ClockSource = uni::ClockSource::HSI;
 	}
 	namespace Xart {
+		inline uni::UART_t& Main = uni::XART4;
+
 		struct Pins {
 			unsigned TxPort, TxPin, RxPort, RxPin;
 			unsigned TxAlternateFunction, RxAlternateFunction;
@@ -112,11 +114,21 @@ namespace BoardConfig {
 		constexpr unsigned PixelClockHz = 33000000;// PLL4.Q
 	}
 	namespace Touch {
+		constexpr bool Enabled = true;
 		enum : unsigned {
 			SclPort = 'H', SclPin = 3,
 			SdaPort = 'D', SdaPin = 7,
 			ResetPort = 'I', ResetPin = 2,
 			InterruptPort = 'I', InterruptPin = 0,
+			Address7 = 0x14,
+			MaxContacts = 5,
+			SwapXY = 0, MirrorX = 0, MirrorY = 0,
+			IicDelayLoops = 500,
+			ReadyRetryTicks = 1,
+			ReadyTimeoutMs = 30,
+			IoRetryLimit = 3,
+			IoRetryDelayMs = 20,
+			MoveLogPeriodMs = 100,
 		};
 	}
 	namespace Ddr {
@@ -244,12 +256,12 @@ inline static bool ConfigDeviceGPIN(uni::QrsDeviceList device) {
 			[BoardConfig::Ltdc::Backlight::Pin];
 		backlight.setMode(uni::GPIOMode::OUT_PushPull, uni::GPIOSpeed::Veryhigh);
 		backlight.setPull(true);
+		backlight = !BoardConfig::Ltdc::Backlight::ActiveHigh;
 		for (const auto& pin : BoardConfig::Ltdc::Pins::All) {
 			const auto& gpio = uni::GPIO[pin.Port][pin.Pin];
 			gpio.setMode(uni::GPIOMode::OUT_AF_PushPull, uni::GPIOSpeed::Veryhigh);
 			if (!gpio._set_alternate((byte)pin.AlternateFunction)) return false;
 		}
-		backlight = BoardConfig::Ltdc::Backlight::ActiveHigh;
 		return true;
 	}
 	default: return false;

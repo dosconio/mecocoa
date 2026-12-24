@@ -735,7 +735,7 @@ static void _TryStartUserApp() {
 		else plogerro("[Fileman] no runtime root, the user app is not started");
 		return;
 	}
-	auto& serial = SerialSTM32H7UART1();
+	auto& serial = SerialMainUART();
 	if (auto* input = VTTY_INNQ(serial.GetVTTY()); input && !input->isEmpty()) serial.EnsureCot();
 	Consman_InitializeFreeType();
 	_StartUserApp(runtime_root, "ribbon", false);

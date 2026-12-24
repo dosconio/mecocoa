@@ -311,6 +311,21 @@ void Taskman::Initialize(stduint cpuid) {
 	#if defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	PCU_CORES = 1;// single core
 	#endif
+	#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	auto percore = (PERCORE*)mempool.allocate(sizeof(PERCORE), 3);
+	if (!percore || percore == (PERCORE*)~_IMM0) {
+		printlog(_LOG_FATAL, "Taskman: cannot allocate Cortex-A per-core state");
+		while (true) HALT();
+	}
+	MemSet(percore, 0, sizeof(PERCORE));
+	PCU_CORES_PERCORE[cpuid] = percore;
+	percore->svc_stack_size = HIGHER_STACK_SIZE;
+	percore->svc_stack = (byte*)mempool.allocate(percore->svc_stack_size, 3);
+	if (!percore->svc_stack || percore->svc_stack == (byte*)~_IMM0) {
+		printlog(_LOG_FATAL, "Taskman: cannot allocate Cortex-A bootstrap SVC stack");
+		while (true) HALT();
+	}
+	#endif
 
 	// register kernel as pid 0
 	auto kernel_task = AllocateTask();

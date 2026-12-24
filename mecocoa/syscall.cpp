@@ -84,6 +84,30 @@ void Syscall::Initialize() {
 	#elif defined(_ARCH_ARM_ProfileM)
 	NVIC.setPriority(IRQ_SVCall, 15);// SVCall stays the lowest: the handler makes itself atomic with PRIMASK, see handler.cpp
 
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	// main() may execute SVC while the bootstrap context is still active.
+	// IRQ_Entry also uses this stack before the scheduler restores a task-owned SP_svc.
+	// SRSDB in IRQ_Entry stores the interrupted return frame on the current SVC stack.
+	// After a task switch, the task's own SP_svc is restored and becomes active.
+	auto* percore = Taskman::PCU_CORES_PERCORE[Taskman::getID()];
+	if (!percore || !percore->svc_stack || !percore->svc_stack_size) {
+		plogerro("[SYSCALL] bootstrap SVC stack is not initialized");
+		return;
+	}
+	stduint mode;
+	_ASM volatile("mrs %0, cpsr" : "=r"(mode));
+	if ((mode & 0x1Fu) != RING_M) {
+		plogerro("[SYSCALL] startup mode is not System mode");
+		return;
+	}
+	// Set the banked SVC stack and return to System mode.
+	_ASM volatile(
+		"cps #0x13\n\t"
+		"mov sp, %0\n\t"
+		"cps #0x1f\n\t"
+		"isb"
+		:: "l"(_IMM(percore->svc_stack + percore->svc_stack_size)) : "memory");
+
 	#endif
 }
 
@@ -91,7 +115,7 @@ void Syscall::Initialize() {
 bool IsPwcall(syscall_t callid);
 stdsint HandlePwcall(syscall_t callid, stduint p1, stduint p2, stduint p3);
 
-#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM)
+#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 
 #if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000
 __attribute__((optimize("O0")))
@@ -124,6 +148,23 @@ stduint syscall(syscall_t callid, stduint para1, stduint para2, stduint para3) {
 	th->context.a2 = para3;
 	syscall_body(&th->context);
 	ret = th->context.a0;
+
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	if (callid == syscall_t::TEST) {
+		ret = sysc_TEST(para1, para2, para3);
+	}
+	else if (callid == syscall_t::DBUG) {
+		ret = sysc_DBUG(para1);
+	}
+	else if (callid == syscall_t::FILE) {
+		ret = sysc_FILE(para1, para2, para3);
+	}
+	else if (_IMM(callid) >= numsof(SYSCALL_TABLE) || !SYSCALL_TABLE[_IMM(callid)]) {
+		return stduint(-ENOSYS);
+	}
+	else {
+		ret = reinterpret_cast<stdsint(*)(stduint, stduint, stduint)>(SYSCALL_TABLE[_IMM(callid)])(para1, para2, para3);
+	}
 
 	#elif defined(_ARCH_ARM_ProfileM)
 	if (callid == syscall_t::TEST) {
@@ -269,7 +310,7 @@ DEFSYSC sysc_TIME(stduint unit) {
 	}
 }
 
-#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM)
+#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 
 DEFSYSC sysc_REST(stduint unit, stduint time) {
 	if (time == 0) {
@@ -1996,7 +2037,9 @@ DEFSYSC sysc_UMAP(stduint addr, stduint len) {
 #endif
 
 
-#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM)
+#endif
+
+#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || defined(_ARCH_ARM_ProfileM) || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 stduint SYSCALL_TABLE[] = {
 	mglb(sysc_OUTC),
 	mglb(sysc_INNC),
@@ -2057,8 +2100,6 @@ stduint SYSCALL_TABLE[] = {
 	mglb(sysc_UMSK),
 	mglb(sysc_STAT),
 };
-#endif
-
 #endif
 
 #if (_MCCA & 0xFF00) == 0x1000

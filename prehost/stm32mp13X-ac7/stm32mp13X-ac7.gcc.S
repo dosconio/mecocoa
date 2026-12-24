@@ -34,6 +34,32 @@
 	.extern IRQ_EndOfInterrupt
 	.extern _ZN7Taskman8ScheduleEb // Taskman::Schedule(bool)
 	.extern exception_handler
+	.extern syscall
+
+// Return the registration bounds collected by the kernel linker script.
+	.section .text.RMOD_BoundBase, "ax", %progbits
+	.balign 4
+	.thumb
+	.global RMOD_BoundBase
+	.type RMOD_BoundBase, %function
+	.thumb_func
+RMOD_BoundBase:
+	ldr	r0, =__init_rmod_ento
+	bx	lr
+	.size RMOD_BoundBase, .-RMOD_BoundBase
+	.ltorg
+
+	.section .text.RMOD_BoundLimit, "ax", %progbits
+	.balign 4
+	.thumb
+	.global RMOD_BoundLimit
+	.type RMOD_BoundLimit, %function
+	.thumb_func
+RMOD_BoundLimit:
+	ldr	r0, =__init_rmod_endo
+	bx	lr
+	.size RMOD_BoundLimit, .-RMOD_BoundLimit
+	.ltorg
 
 // ARM ARM DDI 0406C: preserve the exception LR and SPSR before calling C++.
 // ExceptionFrame in handler.cpp mirrors this 120-byte integer-only snapshot.
@@ -56,7 +82,6 @@
 	.endm
 
 	fatal_exception Undef_Handler, 1
-	fatal_exception SVC_Handler, 2
 	fatal_exception PAbt_Handler, 3
 	fatal_exception DAbt_Handler, 4
 	fatal_exception Rsvd_Handler, 5
@@ -164,6 +189,69 @@
 .Lexception_stack_top:
 .Lexception_active:
 	.space 4
+
+// ARM ARM DDI 0406C: SVC's LR already names the next instruction; do not subtract four.
+// Save the return pair and VFP state on this task's SVC stack before allowing IRQs.
+	.section .text.SVC_Handler, "ax", %progbits
+	.balign 4
+	.thumb
+	.global SVC_Handler
+	.type SVC_Handler, %function
+	.thumb_func
+SVC_Handler:
+	cpsid	if
+	srsdb	sp!, #MODE_SVC
+	stmdb	sp!, {r0-r12, lr}
+	mov	r4, sp
+	mov	r0, sp
+	bic	r0, r0, #7
+	mov	sp, r0
+	sub	sp, sp, #264
+
+	vmrs	r0, fpexc
+	str	r0, [sp, #260]
+	orr	r1, r0, #FPEXC_EN
+	vmsr	fpexc, r1
+	isb
+	vmrs	r0, fpscr
+	str	r0, [sp, #256]
+	mov	r0, sp
+	vstmia	r0!, {d0-d15}
+	vmrs	r1, mvfr0
+	and	r1, r1, #15
+	cmp	r1, #2
+	bne	.Lsvc_fp_saved
+	vstmia	r0, {d16-d31}
+.Lsvc_fp_saved:
+	clrex
+// The saved CPSR follows 56 bytes of registers and the four-byte return PC.
+	ldr	r0, [r4, #60]
+	tst	r0, #CPSR_I
+	bne	.Lsvc_dispatch
+	cpsie	i
+.Lsvc_dispatch:
+	ldmia	r4, {r0-r3}
+	bl	syscall
+	cpsid	if
+	str	r0, [r4]
+
+	mov	r0, sp
+	vldmia	r0!, {d0-d15}
+	vmrs	r1, mvfr0
+	and	r1, r1, #15
+	cmp	r1, #2
+	bne	.Lsvc_fp_restored
+	vldmia	r0, {d16-d31}
+.Lsvc_fp_restored:
+	ldr	r0, [sp, #256]
+	vmsr	fpscr, r0
+	ldr	r0, [sp, #260]
+	vmsr	fpexc, r0
+	mov	sp, r4
+	ldmia	sp!, {r0-r12, lr}
+	clrex
+	rfeia	sp!
+	.size SVC_Handler, .-SVC_Handler
 
 // Complete GIC acknowledgement, dispatch and EOI before invoking the scheduler.
 // Exception-mode stacks other than SVC remain processor-owned, not task-owned.

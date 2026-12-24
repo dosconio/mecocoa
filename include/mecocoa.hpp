@@ -88,7 +88,9 @@ use crate uni;
 #include <c/proctrl/ARM.h>
 #endif
 
-#if !CONFIG_ENABLE_MMU
+#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+#define mglb _IMM
+#elif !CONFIG_ENABLE_MMU
 #define mglb(x) (x)
 #endif
 

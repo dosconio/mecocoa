@@ -3,23 +3,30 @@
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../../include/mecocoa.hpp"
 
-#if defined(_MCU_STM32H7x)
+#if defined(_MPU_STM32MP13) || defined(_MCU_STM32H7x)
+#if defined(_MPU_STM32MP13)
+#include <cpp/MCU/ST/STM32MP13>
+#include <c/proctrl/ARM/cortex_a7.h>
+#else
 #include <c/prochip/CortexM7.h>
 #include <cpp/MCU/ST/STM32H7>
-#include <cpp/Device/LTDC>
 #include <cpp/Device/NVIC>
+#endif
 #include <cpp/System/Render.hpp>
 #include <c/data.h>
 #include "../touch/touch-gtxxx.hpp"
 #include "../../depends/desktop.hpp"
+#include <cpp/Device/LTDC>
+
+#if defined(_MPU_STM32MP13)
+extern "C" void register_interrupt_handler(stduint irq_id, Handler_t handler);
+#endif
 
 #if __has_include("unicfg.hpp")
 #include "unicfg.hpp"
 #else
 #error "BoardConfig is not defined"
 #endif
-
-extern byte _BUF_cursor[byteof(Cursor)];
 
 _ESYM_C void R_LTDC_INIT();
 
@@ -31,19 +38,64 @@ extern const RMOD_LIST RMOD_LIST_LTDC{
 };
 
 namespace {
-	constexpr stduint kOverlayBase = 0xC00BC000;
-	constexpr stduint kOverlayBytes = 2048;
-	constexpr stduint kOverlayReserveEnd = 0xC00BD000;
+	bool InitializeLcdController() {
+		if (!BoardConfig::Ltdc::Panel::Width || !BoardConfig::Ltdc::Panel::Height ||
+			!ConfigDeviceGPIN(uni::QrsDeviceList::LTDC) ||
+			!ConfigDeviceClock(uni::QrsDeviceList::LTDC)) return false;
+		#if defined(_MPU_STM32MP13)
+		uni::LTDC.HSPolarity = BoardConfig::Ltdc::Panel::HSPolarity;
+		uni::LTDC.VSPolarity = BoardConfig::Ltdc::Panel::VSPolarity;
+		uni::LTDC.DEPolarity = BoardConfig::Ltdc::Panel::DEPolarity;
+		uni::LTDC.PCPolarity = BoardConfig::Ltdc::Panel::PCPolarity;
+		#endif
+		auto& horizontal = uni::LTDC.refHorizontal();
+		horizontal.active_len = BoardConfig::Ltdc::Panel::Width;
+		horizontal.back_porch = BoardConfig::Ltdc::Panel::HorizontalBackPorch;
+		horizontal.front_porch = BoardConfig::Ltdc::Panel::HorizontalFrontPorch;
+		horizontal.sync_len = BoardConfig::Ltdc::Panel::HorizontalSyncLength;
+		auto& vertical = uni::LTDC.refVertical();
+		vertical.active_len = BoardConfig::Ltdc::Panel::Height;
+		vertical.back_porch = BoardConfig::Ltdc::Panel::VerticalBackPorch;
+		vertical.front_porch = BoardConfig::Ltdc::Panel::VerticalFrontPorch;
+		vertical.sync_len = BoardConfig::Ltdc::Panel::VerticalSyncLength;
+		#if defined(_MPU_STM32MP13)
+		if (uni::LTDC.getFrequency() != BoardConfig::Ltdc::PixelClockHz) return false;
+		#endif
+		return uni::LTDC.setMode(uni::Color(BoardConfig::Ltdc::Panel::BackgroundArgb));
+	}
+}
+
+#endif
+#if defined(_MPU_STM32MP13) || defined(_MCU_STM32H7x)
+extern byte _BUF_cursor[byteof(Cursor)];
+
+namespace {
+	constexpr stduint PixelBytes(uni::PixelFormat format) {
+		return format == uni::PixelFormat::ARGB8888 ? 4 : format == uni::PixelFormat::RGB565 ? 2 : 0;
+	}
+	constexpr stduint AlignUp(stduint value, stduint alignment) {
+		return (value + alignment - 1) & ~(alignment - 1);
+	}
+	#if defined(_MPU_STM32MP13)
+	constexpr stduint kFramebufferBase = BoardConfig::Ltdc::Layer::FrameBufferBase;
+	constexpr uni::PixelFormat kFramebufferFormat = BoardConfig::Ltdc::Layer::Format;
+	#else
 	constexpr stduint kFramebufferBase = 0xC0000000;
-	constexpr stduint kNonCacheEnd = 0xC0100000;
+	constexpr uni::PixelFormat kFramebufferFormat = uni::PixelFormat::RGB565;
+	#endif
+	constexpr stduint kFramebufferPitch = BoardConfig::Ltdc::Panel::Width * PixelBytes(kFramebufferFormat);
+	constexpr stduint kFramebufferBytes = kFramebufferPitch * BoardConfig::Ltdc::Panel::Height;
+	constexpr stduint kOverlayBase = AlignUp(kFramebufferBase + kFramebufferBytes, 0x1000);
+	constexpr stduint kOverlayBytes = 2048;
+	constexpr stduint kOverlayReserveEnd = kOverlayBase + kOverlayBytes * 2;
 	constexpr stduint kOverlayWidth = 16, kOverlayHeight = 32, kOverlayPitch = 64;
 	constexpr stduint kLcdLineLengthBias = 7;// RM0433 LTDC_LxCFBLR: CFBLL is visible line bytes + 7.
 	static_assert(sizeof(uni::Color) == 4, "ARGB8888 requires four-byte Color pixels");
 	static_assert((kOverlayBase & 31) == 0 && (kOverlayPitch & 31) == 0, "Overlay alignment changed");
 	static_assert(kOverlayPitch == kOverlayWidth * 4 && kOverlayPitch * kOverlayHeight == kOverlayBytes,
 		"Overlay dimensions exceed the front buffer");
-	static_assert(kOverlayBase + kOverlayBytes * 2 == kOverlayReserveEnd && kOverlayReserveEnd <= kNonCacheEnd,
-		"Keep the second overlay buffer and DMA2D reservation separate");
+	static_assert(kOverlayBase >= kFramebufferBase + kFramebufferBytes &&
+		kOverlayBase + kOverlayBytes * 2 == kOverlayReserveEnd, "Overlay overlaps the framebuffer");
 
 	// Keep the image descriptors off the Graphic thread's stack and reuse them under the GPU mutex.
 	struct LcdFlushWork {
@@ -173,6 +225,28 @@ namespace {
 
 	void LcdReloadComplete() { lcd_reload_complete = true; }
 
+	void ReloadLcd(bool vertical) {
+		#if defined(_MCU_STM32H7x)
+		uni::LTDC.Reload(vertical ? uni::LTDCReload::VerticalBlank : uni::LTDCReload::Immediate);
+		#else
+		uni::LTDC[uni::LTDCReg::SRCR] = vertical ? 2u : 1u;
+		#endif
+	}
+
+	#if defined(_MPU_STM32MP13)
+	void LcdInterruptHandler() {
+		const stduint status = uni::LTDC[uni::LTDCReg::ISR];
+		const stduint enabled = uni::LTDC[uni::LTDCReg::IER];
+		if ((status & (1u << 3)) && (enabled & (1u << 3))) {
+			uni::LTDC[uni::LTDCReg::IER].rstof(3);
+			uni::LTDC[uni::LTDCReg::ICR] = 1u << 3;
+			LcdReloadComplete();
+		}
+		const stduint errors = status & enabled & ((1u << 1) | (1u << 2));
+		if (errors) uni::LTDC[uni::LTDCReg::ICR] = errors;
+	}
+	#endif
+
 	void WriteLcdPlacement(LcdLayerSlot& slot, const uni::Rectangle& window) {
 		// RM0433 LTDC: window endpoints include BPCR; CFBP is the allocated row stride.
 		const stduint bpcr = uni::LTDC[uni::LTDCReg::BPCR];
@@ -203,7 +277,7 @@ namespace {
 			slot.reload_pending = true;
 			uni::LTDC[uni::LTDCReg::IER].setof(3);// RRIE is disabled by the shared IRQ handler after completion.
 			__DSB();
-			uni::LTDC.Reload(uni::LTDCReload::VerticalBlank);
+			ReloadLcd(true);
 		}
 		if (restore_interrupts) IC.enInterrupt(true);
 	}
@@ -240,7 +314,7 @@ namespace {
 		else {
 			WriteLcdPlacement(slot, window);
 			__DSB();
-			uni::LTDC.Reload(uni::LTDCReload::Immediate);
+			ReloadLcd(false);
 			slot.submitted_window = slot.scanned_window = window;
 		}
 		return true;
@@ -253,7 +327,7 @@ namespace {
 		uni::LTDC[uni::LTDCReg::IER].rstof(3);
 		if (slot.hw) {
 			(*slot.hw)[uni::LTDCLayerReg::CR].setof(0, false);
-			uni::LTDC[uni::LTDCReg::SRCR] = 1u;// IMR, without copying a pending VBR request.
+			ReloadLcd(false);// IMR, without copying a pending VBR request.
 			__DSB();
 		}
 		uni::LTDC[uni::LTDCReg::ICR] = 1u << 3;
@@ -276,35 +350,32 @@ public:
 	uni::Dchain& GetLayers() { return layers; }
 	bool Initialize(pureptr_t fb_addr) {
 		if (layers.Root()) return fb_info.physical_range.address == _IMM(fb_addr);
-		if (!BoardConfig::Ltdc::Panel::Width || !BoardConfig::Ltdc::Panel::Height || !fb_addr) return false;
-		if (!ConfigDeviceGPIN(uni::QrsDeviceList::LTDC)) return false;
-		if (!ConfigDeviceClock(uni::QrsDeviceList::LTDC)) return false;
+		if (!fb_addr || !InitializeLcdController()) return false;
 		auto& h = uni::LTDC.refHorizontal();
-		h.sync_len = BoardConfig::Ltdc::Panel::HorizontalSyncLength;
-		h.back_porch = BoardConfig::Ltdc::Panel::HorizontalBackPorch;
-		h.active_len = BoardConfig::Ltdc::Panel::Width;
-		h.front_porch = BoardConfig::Ltdc::Panel::HorizontalFrontPorch;
 		auto& v = uni::LTDC.refVertical();
-		v.sync_len = BoardConfig::Ltdc::Panel::VerticalSyncLength;
-		v.back_porch = BoardConfig::Ltdc::Panel::VerticalBackPorch;
-		v.active_len = BoardConfig::Ltdc::Panel::Height;
-		v.front_porch = BoardConfig::Ltdc::Panel::VerticalFrontPorch;
-		if (!uni::LTDC.setMode(uni::Color(BoardConfig::Ltdc::Panel::BackgroundArgb))) return false;
 		uni::LTDC_LAYER_t::LayerPara para{};
 		uni::LTDC_LAYER_t::layer_param_refer(&para);
 		para.roleaddr = fb_addr;
 		para.image_size = uni::Size2(h.active_len, v.active_len);
 		para.window = uni::Rectangle(uni::Point(0, 0), para.image_size);
-		para.pixel_format = uni::PixelFormat::RGB565;
+		para.pixel_format = kFramebufferFormat;
+		#if defined(_MPU_STM32MP13)
+		para.Alpha0 = BoardConfig::Ltdc::Layer::Alpha0;
+		para.factor1_mode = BoardConfig::Ltdc::Layer::Factor1Mode;
+		para.factor2_mode = BoardConfig::Ltdc::Layer::Factor2Mode;
+		#endif
 		if (!uni::LTDC[1].setMode(para)) return false;
+		#if defined(_MCU_STM32H7x)
 		// Override the shared F4/H7 setup with the H7 line-length encoding.
 		uni::LTDC[1][uni::LTDCLayerReg::CFBLR] = ((stduint(h.active_len) * 2) << 16) | (h.active_len * 2 + kLcdLineLengthBias);
-		uni::LTDC.Reload(uni::LTDCReload::Immediate);
-		fb_info.physical_range = uni::Slice{ (stduint)fb_addr, (stduint)h.active_len * v.active_len * 2 };
+		#endif
+		ReloadLcd(false);
+		const stduint pixel_bytes = PixelBytes(kFramebufferFormat);
+		fb_info.physical_range = uni::Slice{ (stduint)fb_addr, (stduint)h.active_len * v.active_len * pixel_bytes };
 		fb_info.screen_size = para.image_size;
-		fb_info.pitch = h.active_len * 2;
-		fb_info.bpp = 16;
-		fb_info.format = uni::PixelFormat::RGB565;
+		fb_info.pitch = h.active_len * pixel_bytes;
+		fb_info.bpp = pixel_bytes * 8;
+		fb_info.format = kFramebufferFormat;
 		if (fb_info.physical_range.address < kFramebufferBase || fb_info.physical_range.address >= kOverlayBase ||
 			fb_info.physical_range.length > kOverlayBase - fb_info.physical_range.address) return false;
 		auto& main = slots[0];
@@ -348,9 +419,20 @@ public:
 		uni::LTDC[uni::LTDCReg::IER].rstof(3);
 		uni::LTDC[uni::LTDCReg::ICR] = 1u << 3;
 		lcd_reload_complete = false;
+		#if defined(_MCU_STM32H7x)
 		uni::LTDC.ReloadEventCallback = LcdReloadComplete;
 		uni::NVIC.setPriority(uni::IRQ_LTDC, 8);
 		uni::NVIC.setAble(uni::IRQ_LTDC, true);
+		#else
+		register_interrupt_handler(IRQ_LTDC, LcdInterruptHandler);
+		register_interrupt_handler(IRQ_LTDC_ER, LcdInterruptHandler);
+		if (IRQ_SetPriority(IRQ_LTDC, 0x80) != 0 ||
+			IRQ_Enable(IRQ_LTDC) != 0 ||
+			IRQ_SetPriority(IRQ_LTDC_ER, 0x80) != 0 ||
+			IRQ_Enable(IRQ_LTDC_ER) != 0) {
+			plogerro("[LTDC] interrupt configuration failed");
+		}
+		#endif
 		lcd_vblank_enabled = true;
 		if (restore_interrupts) IC.enInterrupt(true);
 	}
@@ -397,6 +479,7 @@ void RgbLcd_PumpPresentation() {
 	rgb_lcd->PumpPresentation();
 }
 bool RgbLcd_FlushAccelerated(const uni::Rectangle& rect, const uni::Color* source, const uni::Size2& source_size) {
+#if defined(_MCU_STM32H7x)
 	// Physical framebuffer addresses are CPU-visible only in the current no-MMU H7 configuration.
 	if (CONFIG_ENABLE_MMU || !rgb_lcd || !source || Consman::current_video_device != rgb_lcd ||
 		Consman::real_pvci != static_cast<uni::VideoControlInterface*>(rgb_lcd)) return false;
@@ -484,6 +567,12 @@ bool RgbLcd_FlushAccelerated(const uni::Rectangle& rect, const uni::Color* sourc
 		ploginfo("[LTDC] DMA2D screen flush enabled");
 	}
 	return true;
+#else
+	(void)rect;
+	(void)source;
+	(void)source_size;
+	return false;
+#endif
 }
 
 
@@ -596,6 +685,10 @@ void R_LTDC_INIT() {
 		plogerro("[LTDC] cannot register the display device");
 		return;
 	}
+	#if defined(_MPU_STM32MP13)
+	uni::GPIO[BoardConfig::Ltdc::Backlight::Port][BoardConfig::Ltdc::Backlight::Pin] =
+		BoardConfig::Ltdc::Backlight::ActiveHigh;
+	#endif
 	rgb_lcd->EnableVBlank();
 	rgb_lcd_initialized = true;
 	// Devsman dispatches this callback after the fixed service IDs have been allocated.

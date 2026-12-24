@@ -29,7 +29,7 @@ x86/x64 的硬件控制器由 RegisterPlatformDevice 登记，保存驱动绑定
 
 例如 uart-root/uart@com2 表示 COM2 的串口入口，原 ISA 子树中的 uart@com2 表示其硬件控制器。两种路径解析到同一个 SerialObject，查询、接管和归还共享同一份模式与占用状态。UartBus 节点通过内部指针关联控制器，设备树目录直接提供串口入口。
 
-H7 的 usart1 节点同时描述 UART 硬件和串口入口，binding.driver_data 保存 UART_t 对象，runtime.serial_port 保存 SerialSTM32H7UART1() 返回的 SerialObject。GetSerialPort 优先读取目标节点自身的 Serial 运行关联，再按 UART 入口的 controller 字段查找。XART1 资源登记完成且 VTTY 有效后发布双向关联。重复登记会检查并补齐关联，已有节点运行对象或 VTTY 反向节点发生冲突时拒绝覆盖。
+H7 的 usart1 节点同时描述 UART 硬件和串口入口，binding.driver_data 保存 UART_t 对象，runtime.serial_port 保存 SerialMainUART() 返回的 SerialObject。GetSerialPort 优先读取目标节点自身的 Serial 运行关联，再按 UART 入口的 controller 字段查找。XART1 资源登记完成且 VTTY 有效后发布双向关联。重复登记会检查并补齐关联，已有节点运行对象或 VTTY 反向节点发生冲突时拒绝覆盖。
 
 串口登记在启动阶段完成，先准备控制器资源，再建立入口并发布运行对象。重复登记同一个端口返回已有节点，绑定另一个运行对象或不同控制器时拒绝覆盖。资源和节点准备失败会报告日志，已准备的控制器可以在后续登记时重试。
 

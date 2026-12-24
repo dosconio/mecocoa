@@ -5,6 +5,7 @@
 
 #include "../../../../include/mecocoa.hpp"
 #include <cpp/Device/GPIO>
+#include <cpp/Device/UART>
 #include <cpp/Device/RCC/RCC>
 #include <cpp/Device/SAI>
 #include <cpp/Device/FMC>
@@ -171,6 +172,8 @@ namespace BoardConfig {
 		};
 	}
 	namespace Xart {
+		inline uni::UART_t& Main = uni::XART1;
+
 		struct Pins {
 			unsigned TxPort, TxPin, RxPort, RxPin;
 		};

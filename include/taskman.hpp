@@ -192,6 +192,15 @@ extern uint32 g_lapicid_to_coreid[LAPIC_ID_MAP_SIZE];
 // Published after the core records and both direct maps are complete; zero means BSP-only initialization.
 extern "C" uni::Atomic<uint32> g_core_id_map_count;
 
+#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+struct ThreadBlock;
+struct PERCORE {
+	ThreadBlock* current_thread;
+	ThreadBlock* idle_thread;
+	ThreadBlock* volatile switching_out_thread;
+	byte* svc_stack;
+	stduint svc_stack_size;
+};
 #else
 struct PERCORE;
 struct ThreadBlock;
@@ -566,11 +575,11 @@ class Taskman {
 
 public:
 	static stduint PCU_CORES;
-	#if (_MCCA & 0xFF00) == 0x8600
+	#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	static PERCORE* PCU_CORES_PERCORE[PCU_CORES_MAX];
 	#endif
 	static inline ThreadBlock*& current_thread(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* dummy = nullptr;
 			dummy = nullptr;
@@ -582,7 +591,7 @@ public:
 		#endif
 	}
 	static inline ThreadBlock*& idle_thread(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* dummy = nullptr;
 			dummy = nullptr;
@@ -594,7 +603,7 @@ public:
 		#endif
 	}
 	static inline ThreadBlock* volatile& switching_out_threads(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600
+		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* volatile dummy = nullptr;
 			dummy = nullptr;

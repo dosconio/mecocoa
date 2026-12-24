@@ -91,7 +91,7 @@ public:
 };
 void SerialInitializeTerminals();
 SerialObject& SerialRiscvUART0();
-SerialObject& SerialSTM32H7UART1();
+SerialObject& SerialMainUART();
 
 // tty input element: first is char (0 means none), second is keycode, first bit of char marks release
 enum {

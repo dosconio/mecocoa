@@ -141,10 +141,12 @@ SECTIONS
      * Its base address must be 16-byte aligned.
      */
     .bss : ALIGN(32) {
+        BSS_ENTO = .;
         ZI_DATA = .;
         *(SORT_BY_ALIGNMENT(.bss*))
         *(COMMON)
         . = ALIGN(32);
+        BSS_ENDO = .;
         __BSS_END__ = .;
     } >RAM
 

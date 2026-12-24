@@ -17,7 +17,10 @@ Send 0x3FA (FCR) 0xC7（Enable and Clear FIFO）,  Read 0x3FA MS2B (IIR)。
 #define _MCU_XART_TEMP
 #include "../../include/mecocoa.hpp"
 #include "c/driver/UART.h"
-#if defined(_MCU_STM32H7x)
+#if defined(_MPU_STM32MP13)
+#include <c/driver/interrupt/GIC.h>
+#endif
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 #if __has_include("unicfg.hpp")
 #include "unicfg.hpp"
 #else
@@ -28,7 +31,7 @@ Send 0x3FA (FCR) 0xC7（Enable and Clear FIFO）,  Read 0x3FA MS2B (IIR)。
 #if CONFIG_ENABLE_DISTRIBUTED && (_MCCA & 0xFF00) != 0x8600
 SerialObject* SerialObject::FromOutput(OstreamTrait* target) {
 	#if defined(_MCU_STM32H7x)
-	auto& port = SerialSTM32H7UART1();
+	auto& port = SerialMainUART();
 	#elif (_MCCA & 0xFF00) == 0x1000
 	auto& port = SerialRiscvUART0();
 	#endif
@@ -520,18 +523,21 @@ void Handint_COM2()
 
 #elif (_MCCA & 0xFFFF) == 0x2032
 
-// ARM M-profile console UART: its receive interrupt feeds the virtual TTY that /dev/tty reads from.
+// ARM console UART: its receive interrupt feeds the virtual TTY that /dev/tty reads from.
 
-_ESYM_C void R_XART1_INIT();
+_ESYM_C void R_XART_INIT();
 
 __attribute__((section(".init.rmod")))
-extern const RMOD_LIST RMOD_LIST_XART1{
-	R_XART1_INIT,
-	"XART1",
+extern const RMOD_LIST RMOD_LIST_XART {
+	R_XART_INIT,
+	"XART",
 	{}
 };
 
 namespace {
+	auto& xart_main = BoardConfig::Xart::Main;
+	SerialObject serial_xart(&xart_main, SerialType::Terminal);
+
 	#if defined(_MCU_STM32H7x)
 	bool RegisterXart(UART_t& xart) {
 		const auto id = xart.getID();
@@ -570,8 +576,8 @@ namespace {
 					Devsman::AddConfigurationResource(node, 3, "stop-half-bits", xart.getStopHalfBits());
 			}
 		}
-		if (ready && &xart == static_cast<UART_t*>(&XART1)) {
-			auto& serial = SerialSTM32H7UART1();
+		if (ready && &xart == &xart_main) {
+			auto& serial = SerialMainUART();
 			auto* tty = serial.GetVTTY();
 			auto* terminal = tty && tty->type ? reinterpret_cast<vtty_type_t*>(tty->type) : nullptr;
 			const auto kind = node->fields.runtime_kind;
@@ -582,7 +588,7 @@ namespace {
 				ready = false;
 			}
 			else {
-				// XART1's static UART node and VTTY share one borrowed serial runtime.
+				// The main UART node and VTTY share one borrowed serial runtime.
 				node->fields.runtime.serial_port = &serial;
 				node->fields.runtime_kind = DeviceRuntimeKind::Serial;
 				terminal->device_node = node;
@@ -605,44 +611,49 @@ namespace {
 		}
 	}
 	#endif
-
-	SerialObject serial_xart1(&XART1, SerialType::Terminal);
 }
 
-SerialObject& SerialSTM32H7UART1() {
-	return serial_xart1;
+SerialObject& SerialMainUART() {
+	return serial_xart;
 }
 
-// Runs from the USART1 vector, which calls the handler installed by XART1.setInterrupt.
-void Handint_XART1() {
+// Runs from the UART vector, which calls the handler installed by xart_main.setInterrupt.
+void Handint_XART() {
 	// UniSYM calls this handler after abortReceive() disables RXNEIE on overrun.
-	if (!_IMM(USART_CR1_RXNEIE(XART1)) && XART1.error && !StrCompare(XART1.error, "ORE")) {
-		serial_xart1.ReportReceiveLoss();
+	if (!_IMM(USART_CR1_RXNEIE(xart_main)) && xart_main.error && !StrCompare(xart_main.error, "ORE")) {
+		serial_xart.ReportReceiveLoss();
 		// RM0433 USART_RQR/USART_ICR: discard pending data before rearming continuous RX.
-		XART1[XARTReg::RQR] = USART_RQR_RXFRQ;
-		XART1[XARTReg::ICR] = USART_ICR_ORECF;
-		XART1.error = nullptr;
-		USART_CR1_RXNEIE(XART1) = 1;
+		xart_main[XARTReg::RQR] = USART_RQR_RXFRQ;
+		xart_main[XARTReg::ICR] = USART_ICR_ORECF;
+		xart_main.error = nullptr;
+		USART_CR1_RXNEIE(xart_main) = 1;
 	}
 	byte buffer[32];
 	// USART_ISR_RXNE; reading RDR is what clears it, so drain until it is empty
-	while (XART1[XARTReg::ISR] & USART_ISR_RXNE) {
+	while (xart_main[XARTReg::ISR] & USART_ISR_RXNE) {
 		stduint count = 0;
-		while (count < sizeof(buffer) && (XART1[XARTReg::ISR] & USART_ISR_RXNE))
-			buffer[count++] = (byte)((uint16)XART1[XARTReg::RDR] & 0xFF);
-		if (!serial_xart1.GetVTTY()) continue;// no TTY yet: drop it, but keep RXNE cleared
-		serial_xart1.Receive(buffer, count);
+		while (count < sizeof(buffer) && (xart_main[XARTReg::ISR] & USART_ISR_RXNE))
+			buffer[count++] = (byte)((uint16)xart_main[XARTReg::RDR] & 0xFF);
+		if (!serial_xart.GetVTTY()) continue;// no TTY yet: drop it, but keep RXNE cleared
+		serial_xart.Receive(buffer, count);
 	}
 }
 
-void R_XART1_INIT() {
+void R_XART_INIT() {
 	// Registered here, not lazily: a process takes its console from vttys when loaded.
-	serial_xart1.SetAvailable(true);
-	serial_xart1.AttachTerminal();
-	serial_xart1.MakeDefaultVTTY();
-	XART1.setInterrupt(Handint_XART1);
-	USART_CR1_RXNEIE(XART1) = 1;
-	XART1.enInterrupt(true);
+	serial_xart.SetAvailable(true);
+	serial_xart.AttachTerminal();
+	serial_xart.MakeDefaultVTTY();
+	xart_main.setInterrupt(Handint_XART);
+	#if defined(_MPU_STM32MP13)
+	// Bridge the library UART entry into the kernel dispatcher before enabling RX IRQs.
+	const auto irq = xart_main.getRequest();
+	const auto handler = IRQ_GetHandler(irq);
+	if (!handler) erro();
+	register_interrupt_handler(irq, handler);
+	#endif
+	USART_CR1_RXNEIE(xart_main) = 1;
+	xart_main.enInterrupt(true);
 	#if defined(_MCU_STM32H7x)
 	RegisterXarts();
 	#endif

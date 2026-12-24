@@ -5,9 +5,9 @@
 // stm32mp13X-ac7.loader <=> U-Boot SPL
 // stm32mp13X-ac7        <=> U-Boot Body and Linux kernel
 // [hardwares]
-// - LTDC
-// - SDMMC
-// - DDR
+// - O: XART4
+// - I: SDMMC
+// - O: DDR
 
 
 
@@ -31,15 +31,12 @@ extern bool useDDR;
 
 static bool init_ddr();
 static bool init();
-extern VideoConsole VConsole;
-
-void hand() { LED.Toggle(); }
 
 namespace {
 	constexpr stduint kSectorSize = 512;
 	constexpr uint32 kDdrLoadBegin = BoardConfig::Ddr::Base + 0x01000000u;
 	constexpr uint32 kDdrLoadEnd = BoardConfig::Ddr::Base + BoardConfig::Ddr::Size;
-	// Keep temporary FAT allocations above the LTDC framebuffer and below the kernel image.
+	// Keep temporary FAT allocations above the reserved framebuffer and below the kernel image.
 	constexpr stduint kLoaderHeapBegin = 0xC0800000u;
 	constexpr stduint kLoaderHeapEnd = 0xC1000000u;
 	constexpr char kKernelPath[] = "/KERNEL.stm32";
@@ -138,9 +135,9 @@ namespace {
 			if (file.is_dir) return KernelLoadResult::InvalidImage;
 			if (filesystem.readfl(handle, Slice64{0, kSectorSize}, image_header) != kSectorSize)
 				return KernelLoadResult::ImageRead;
-			VConsole.OutFormat("Magic: 0x%[32H] (0x324D5453)\r\n", ReadLe32(image_header));
-			VConsole.OutFormat("Binln: 0x%[32H]\r\n", ReadLe32(image_header + 0x4C));
-			VConsole.OutFormat("Entry: 0x%[32H]\r\n", ReadLe32(image_header + 0x50));
+			XART4.OutFormat("Magic: 0x%[32H] (0x324D5453)\r\n", ReadLe32(image_header));
+			XART4.OutFormat("Binln: 0x%[32H]\r\n", ReadLe32(image_header + 0x4C));
+			XART4.OutFormat("Entry: 0x%[32H]\r\n", ReadLe32(image_header + 0x50));
 
 			const uint32_t file_size = file.size;
 			if (file_size < kSectorSize || image_header[0] != 'S' ||
@@ -190,13 +187,6 @@ void operator delete[](void*, size_t, std::align_val_t) noexcept {}
 
 fn main() -> int {
 	if (!init()) loop;
-	GPIOA[3].enInterrupt();
-
-	Circle circ(Point(200, 200), 200);
-	Rectangle scrn_rect(Point(0, 0),
-		Size2(BoardConfig::Ltdc::Panel::Width, BoardConfig::Ltdc::Panel::Height), Color::AliceBlue);
-
-	LTDC[BoardConfig::Ltdc::Layer::Index].DrawRectangle(scrn_rect);
 
 	uint32 kernel_entry = 0;
 	const KernelLoadResult result = LoadKernelFromFat(kernel_entry);
@@ -221,53 +211,12 @@ static bool init() {
 		.setCheck(BoardConfig::Xart4::Check)
 		.setStopBit(BoardConfig::Xart4::StopBit);
 	if (!XART4.setMode(BoardConfig::Xart4::BaudRate)) return false;
+	con0_out = &XART4;
 	XART4.OutFormat("STM32MP13 loader\r\n");
 	// DDR
 	if (exist_ddr) {
 		if (!init_ddr()) return false;
 	}
-	// LCD
-	if (!ConfigDeviceGPIN(uni::QrsDeviceList::LTDC)) return false;
-	// default polarity D'DP and LTDC_PCPOLARITY_IPC
-	LTDC.HSPolarity = BoardConfig::Ltdc::Panel::HSPolarity;
-	LTDC.VSPolarity = BoardConfig::Ltdc::Panel::VSPolarity;
-	LTDC.DEPolarity = BoardConfig::Ltdc::Panel::DEPolarity;
-	LTDC.PCPolarity = BoardConfig::Ltdc::Panel::PCPolarity;
-	auto& hpara = LTDC.refHorizontal(); {
-		hpara.active_len = BoardConfig::Ltdc::Panel::Width;
-		hpara.back_porch = BoardConfig::Ltdc::Panel::HorizontalBackPorch;
-		hpara.front_porch = BoardConfig::Ltdc::Panel::HorizontalFrontPorch;
-		hpara.sync_len = BoardConfig::Ltdc::Panel::HorizontalSyncLength;
-	}
-	auto& vpara = LTDC.refVertical(); {
-		vpara.active_len = BoardConfig::Ltdc::Panel::Height;
-		vpara.back_porch = BoardConfig::Ltdc::Panel::VerticalBackPorch;
-		vpara.front_porch = BoardConfig::Ltdc::Panel::VerticalFrontPorch;
-		vpara.sync_len = BoardConfig::Ltdc::Panel::VerticalSyncLength;
-	}
-	if (LTDC.getFrequency() != BoardConfig::Ltdc::PixelClockHz) return false;
-	if (!LTDC.setMode(Color(BoardConfig::Ltdc::Panel::BackgroundArgb))) return false;
-	{
-		LTDC_LAYER_t::LayerPara lpara{};
-		lpara.roleaddr = reinterpret_cast<pureptr_t>(BoardConfig::Ltdc::Layer::FrameBufferBase);
-		lpara.backcolor = Color(BoardConfig::Ltdc::Panel::BackgroundArgb);
-		lpara.window = Rectangle(Point(0, 0),
-			Size2(BoardConfig::Ltdc::Panel::Width, BoardConfig::Ltdc::Panel::Height));
-		lpara.image_size = Size2(BoardConfig::Ltdc::Panel::Width, BoardConfig::Ltdc::Panel::Height);
-		lpara.pixel_format = BoardConfig::Ltdc::Layer::Format;
-		lpara.Alpha0 = BoardConfig::Ltdc::Layer::Alpha0;
-		lpara.factor1_mode = BoardConfig::Ltdc::Layer::Factor1Mode;
-		lpara.factor2_mode = BoardConfig::Ltdc::Layer::Factor2Mode;
-		asrtret(LTDC[BoardConfig::Ltdc::Layer::Index].setMode(lpara));
-	}
-	con0_out = &VConsole;
-
-	// EXTI
-	GPIOA[3].setMode(GPIORupt::Anyedge);// USART2_RX
-	GPIOG[10].setMode(GPIOMode::OUT_PushPull);// FDCAN1_TX
-	GPIOA[3].setInterrupt(hand);
-	GPIO[BoardConfig::Touch::InterruptPort][BoardConfig::Touch::InterruptPin].setMode(GPIOMode::INN);
-	GPIO[BoardConfig::Touch::ResetPort][BoardConfig::Touch::ResetPin].setMode(GPIOMode::OUT) = 1;
 	// SDCard
 	asrtret(SDCard1.setMode());
 
@@ -324,8 +273,6 @@ bool init_clock() {
 	if (!RCC.PLL3.setModePLL34(PLLMode::Fractional, PLL3Source::HSE, if_range3,
 		.m=2, .n=34, .p=2, .q=17, .r=2, .frac=0x1a04)) erro();
 
-	if (!ConfigDeviceClock(uni::QrsDeviceList::LTDC)) erro();
-
 	bool state = true;
 
 	// BUS PART:  Order: MPU ACLK HCLK PCLK4 PCLK5 PCLK1 PCLK2 PCLK3 PCLK6
@@ -366,12 +313,6 @@ bool init_clock() {
 
 _ESYM_C void Error_Handler(void) { erro(); }
 _ESYM_C void assert_failed(void) { erro(); }
-
-// Global Data
-VideoConsole VConsole(&LTDC[BoardConfig::Ltdc::Layer::Index], Rectangle(Point(0, 0),
-	Size2(BoardConfig::Ltdc::Panel::Width, BoardConfig::Ltdc::Panel::Height)));
-
-void LTDC_LAYER_t::DrawFont(const Point& disp, const DisplayFont& font, const String& str) const {}
 
 void erro(const char*) {
 	loop{

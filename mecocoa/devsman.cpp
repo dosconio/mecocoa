@@ -4,6 +4,9 @@
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
 #include "../include/handler.hpp"
+#if defined(_MPU_STM32MP13)
+#include <c/driver/interrupt/GIC.h>
+#endif
 
 #if CONFIG_ACPI_BOOT_TEST
 #define ACPI_DEVMAN_ERROR(...) plogwarn(__VA_ARGS__)
@@ -51,12 +54,18 @@ extern "C" char* RMOD_BoundLimit();
 DeviceGraphicProcessRuntime::DeviceGraphicProcessRuntime(uni::GraphicProcessInterface& backend)
 	: process(backend) {}
 
+#if (_MCCA & 0xFF00) == 0x8600 \
+|| (_MCCA & 0xFF00) == 0x1000 \
+|| defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
+#define _DEVSMAN_FLAG
+#endif
+
 namespace Devs {
 
 	DeviceTree device_tree;
 	DeviceNode* device_root = nullptr;
 	DeviceScreenGraphicBinding* screen_graphic_bindings = nullptr;
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 	DeviceNode* bus_roots[static_cast<stduint>(DeviceBusType::Count)]{};
 	#endif
 	#if (_MCCA & 0xFF00) == 0x8600
@@ -342,7 +351,7 @@ namespace Devs {
 
 
 	#endif
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 
 	uni::StorageTrait* storage_trait_from_node(DeviceNode* node) {
 		if (!node) return nullptr;
@@ -454,7 +463,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	void init_node(DeviceNode* node, DeviceNodeType node_type, DeviceBusType bus_type, const char* name) {
 		MemSet(node, 0, sizeof(DeviceNode));
@@ -501,7 +510,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 
 	bool detach_child(DeviceNode* parent, DeviceNode* child) {
 		if (!parent || !child || !parent->link.subf) return false;
@@ -603,7 +612,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	DeviceNode* create_bus_root(DeviceBusType bus_type, const char* name = nullptr) {
 		const stduint idx = bus_root_index(bus_type);
@@ -638,7 +647,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	DeviceNode* resolve_default_platform_parent(const char* name) {
 		#if (_MCCA & 0xFF00) == 0x8600
@@ -658,7 +667,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 
 	bool append_resource(DeviceNode* node, DeviceResourceType type, uint16 flags, uint32 index, uint64 start, uint64 length, uint64 extra) {
 		if (!node->fields.resources || node->fields.resource_count >= node->fields.resource_capacity) {
@@ -675,8 +684,8 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
-	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	#ifdef _DEVSMAN_FLAG
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13) || ((_MCCA & 0xFF00) == 0x8600))
 	class I2cBusRuntimeImpl final : public DeviceI2cBusRuntime {
 		uni::IIC_t* bus_;
 		Mutex mutex_;
@@ -711,7 +720,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	DeviceNode* find_named_node_in_subtree(DeviceNode* node, DeviceNodeType node_type, const char* name) {
 		for (auto* crt = node; crt; crt = reinterpret_cast<DeviceNode*>(crt->link.next)) {
@@ -730,7 +739,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 
 	bool set_driver_binding(DeviceNode* node, const char* driver_name) {
 		if (!node || !driver_name) return false;
@@ -764,7 +773,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	void set_driver_started(DeviceNode* node, const char* driver_name, void* driver_data = nullptr) {
 		if (!node || !driver_name) return;
@@ -1066,7 +1075,7 @@ namespace Devs {
 	}
 
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+	#ifdef _DEVSMAN_FLAG
 
 	void initialize_device_tree() {
 		if (device_root) return;
@@ -1127,7 +1136,7 @@ namespace Devs {
 
 
 	#endif
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 
 	const DeviceResource* find_resource(const DeviceNode* node, DeviceResourceType type, uint32 index) {
 		if (!node || !node->fields.resources) return nullptr;
@@ -3804,7 +3813,7 @@ const char* Devsman::DriverMatchResultName(DriverMatchResult result) {
 }
 
 bool Devsman::Initialize() {
-	#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+	#ifdef _DEVSMAN_FLAG
 	initialize_device_tree();
 	#if CONFIG_ENABLE_USB && ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x))
 	// Install shared enumeration hooks before any host controller starts probing.
@@ -3843,6 +3852,10 @@ bool Devsman::Initialize() {
 	#if (_MCCA & 0xFF00) == 0x8600
 	// Both x86 targets use the same ACPI controller and CMOS drive discovery.
 	materialize_x86_acpi_floppy_nodes();
+	#endif
+	#if defined(_MPU_STM32MP13)
+	// GIC initialization resets IRQ configuration and must precede all RMOD drivers.
+	if (IRQ_Initialize() != 0) return false;
 	#endif
 	
 	#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFFFF) == 0x2032
@@ -3909,7 +3922,7 @@ bool Devsman::RegisterDriverStarter(const char* driver_name, DriverStartRoutine 
 
 
 
-#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+#ifdef _DEVSMAN_FLAG
 
 DeviceNode* Devsman::RegisterPlatformDevice(const char* name, const char* driver_name, void* driver_data) {
 	initialize_device_tree();
@@ -3967,7 +3980,7 @@ DeviceNode* Devsman::RegisterPlatformDevice(DeviceNode* parent, const char* name
 
 #endif
 
-#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+#ifdef _DEVSMAN_FLAG
 
 DeviceNode* Devsman::RegisterStorageDevice(DeviceNode* parent, const char* name,
 	DeviceBusType bus_type, const char* driver_name, void* driver_data) {
@@ -4026,7 +4039,7 @@ DeviceNode* Devsman::RegisterSerioDevice(DeviceNode* parent, const char* name) {
 
 #endif
 
-#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+#ifdef _DEVSMAN_FLAG
 
 bool Devsman::AddIoPortResource(DeviceNode* node, uint32 index, uint64 base, uint64 length) {
 	if (!node) return false;
@@ -4105,7 +4118,7 @@ bool Devsman::AddDmaRouteResource(DeviceNode* node, uint32 index, uint64 control
 
 #endif
 
-#if (_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000
+#ifdef _DEVSMAN_FLAG
 
 DeviceNode* Devsman::FindNamedNode(DeviceNodeType node_type, const char* name) {
 	if (!device_root || !name) return nullptr;
@@ -4202,7 +4215,7 @@ const char* Devsman::GetResourceName(const DeviceResource& resource) {
 		? reinterpret_cast<const char*>(stduint(resource.extra)) : "";
 }
 
-#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+#ifdef _DEVSMAN_FLAG
 
 
 
@@ -4252,7 +4265,7 @@ DeviceNode* Devsman::RegisterBus(DeviceBusType bus_type, DeviceNodeType node_typ
 		plogwarn("[DEVSMAN] bus controller conflict node=%s", name);
 		return nullptr;
 	}
-	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13) || ((_MCCA & 0xFF00) == 0x8600))
 	const bool software_i2c = node_type == DeviceNodeType::I2cBus && bus_type == DeviceBusType::I2C &&
 		driver_name && StrCompare(driver_name, "i2c-soft") == 0;
 	if (software_i2c && existing && existing->fields.runtime_kind != DeviceRuntimeKind::None &&
@@ -4264,7 +4277,7 @@ DeviceNode* Devsman::RegisterBus(DeviceBusType bus_type, DeviceNodeType node_typ
 	bool node_created = false;
 	auto* bus = RegisterDevice(root, node_type, bus_type, name, driver_name, driver_data, &node_created);
 	if (bus && controller) bus->fields.controller = controller;
-	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || ((_MCCA & 0xFF00) == 0x8600))
+	#if !defined(_ACCM) && (defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13) || ((_MCCA & 0xFF00) == 0x8600))
 	if (bus && software_i2c && bus->fields.binding.driver_data &&
 		bus->fields.runtime_kind == DeviceRuntimeKind::None) {
 		auto* runtime = new I2cBusRuntimeImpl(static_cast<uni::IIC_t*>(bus->fields.binding.driver_data));
@@ -4619,7 +4632,7 @@ stdsint Devsman::Ctrl(DeviceNode* node, stduint cmd, void* args, stduint flags) 
 	return node->fields.ops->ctrl(node, cmd, args, flags);
 }
 
-#if ((_MCCA & 0xFF00) == 0x8600 || defined(_MCU_STM32H7x) || (_MCCA & 0xFF00) == 0x1000)
+#ifdef _DEVSMAN_FLAG
 
 namespace {
 	void RegisterStoragePartitionAlias(DeviceNode* parent, DeviceNode* partition, stduint part_dev) {

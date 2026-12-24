@@ -13,9 +13,10 @@ extern "C" int _in_svc_handler();// defined in the prehost main.cpp: nonzero whi
 #endif
 
 
-#if (_MCCA & 0xFF00) == 0x8600
+#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 PERCORE* Taskman::PCU_CORES_PERCORE[PCU_CORES_MAX] = {};
 
+#if (_MCCA & 0xFF00) == 0x8600
 extern "C" PERCORE* C_PCU_CORES_PERCORE[PCU_CORES_MAX]; // exported for assembly use
 PERCORE* C_PCU_CORES_PERCORE[PCU_CORES_MAX] = {};       // exported for assembly use
 extern "C" uint32 C_SegTSS0;                            // exported for assembly use
@@ -34,6 +35,7 @@ volatile uint32 ap_ring3_iret_guard_hits = 0;
 volatile uint32 ap_ring3_iret_last_lapicid = 0;
 volatile uint32 ap_ring3_iret_last_coreid = 0;
 static bool g_enable_ap_scheduling = true;
+#endif
 #endif
 #else
 ThreadBlock* PCU_CORES_current_thread[PCU_CORES_MAX] = {};

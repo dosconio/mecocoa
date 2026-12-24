@@ -33,6 +33,11 @@
 	</natures>
 	<linkedResources>
 		<link>
+			<name>prehost.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-2-PROJECT_LOC/prehost.cpp</locationURI>
+		</link>
+		<link>
 			<name>stm32mp13X-ac7.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-1-PROJECT_LOC/stm32mp13X-ac7.cpp</locationURI>
@@ -48,14 +53,59 @@
 			<locationURI>PARENT-1-PROJECT_LOC/stm32mp13X-ac7.loader.asm.S</locationURI>
 		</link>
 		<link>
+			<name>Depends/cotlabx.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/depends/cotlabx.cpp</locationURI>
+		</link>
+		<link>
+			<name>Depends/desktop.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/depends/desktop.cpp</locationURI>
+		</link>
+		<link>
+			<name>Drivers/serial.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/devdriv/tty/serial.cpp</locationURI>
+		</link>
+		<link>
+			<name>Drivers/timer-gpt.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/devdriv/timer/timer-gpt.cpp</locationURI>
+		</link>
+		<link>
+			<name>Drivers/touch-gtxxx.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/devdriv/touch/touch-gtxxx.cpp</locationURI>
+		</link>
+		<link>
+			<name>Drivers/video-ltdc.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/devdriv/video/video-ltdc.cpp</locationURI>
+		</link>
+		<link>
 			<name>Source/console-init.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/console-init.cpp</locationURI>
 		</link>
 		<link>
+			<name>Source/console.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/console.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/devsman.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/devsman.cpp</locationURI>
+		</link>
+		<link>
 			<name>Source/fileman-cache.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/fileman-cache.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/fileman.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/fileman.cpp</locationURI>
 		</link>
 		<link>
 			<name>Source/filesys-list.cpp</name>
@@ -66,6 +116,16 @@
 			<name>Source/filesys.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/filesys.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/graphic-touch.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/graphic-touch.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/graphic.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/graphic.cpp</locationURI>
 		</link>
 		<link>
 			<name>Source/handler.cpp</name>
@@ -98,6 +158,21 @@
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/schedul.cpp</locationURI>
 		</link>
 		<link>
+			<name>Source/signals.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/signals.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/syscall.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/syscall.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/sysinfo.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/sysinfo.cpp</locationURI>
+		</link>
+		<link>
 			<name>Source/systime.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/systime.cpp</locationURI>
@@ -116,6 +191,16 @@
 			<name>Source/taskman.cpp</name>
 			<type>1</type>
 			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/taskman.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/threads.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/threads.cpp</locationURI>
+		</link>
+		<link>
+			<name>Source/userman.cpp</name>
+			<type>1</type>
+			<locationURI>PARENT-3-PROJECT_LOC/mecocoa/userman.cpp</locationURI>
 		</link>
 	</linkedResources>
 </projectDescription>

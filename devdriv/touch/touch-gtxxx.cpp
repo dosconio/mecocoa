@@ -3,8 +3,12 @@
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../../include/mecocoa.hpp"
 
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
+#if defined(_MPU_STM32MP13)
+#include <cpp/MCU/ST/STM32MP13>
+#else
 #include <cpp/MCU/ST/STM32H7>
+#endif
 #include <cpp/Device/IIC>
 #include "touch-gtxxx.hpp"
 #if __has_include("unicfg.hpp")
@@ -157,7 +161,10 @@ namespace {
 			return true;
 		}
 
-		void HandleInterrupt() { ++interrupts; pending = true; }
+		void HandleInterrupt() { interrupts = interrupts + 1; pending = true; }
+		#if defined(_MPU_STM32MP13)
+		void ClearInterruptPending() const { uni::EXTI_ClearPending(interrupt); }
+		#endif
 		bool TakePending() {
 			const bool restore_interrupts = IC.TryMaskInterrupt();
 			const bool value = pending;
@@ -249,6 +256,7 @@ namespace {
 
 	constexpr uint16 kTouchFrameSlots = 8;
 	constexpr uint32 kTouchEventHandle = 0x47543158;// private GT1X event source on this device thread
+	void Gt1xxInterrupt();
 
 	struct TouchDiagnostics {
 		stduint receives = 0, retries = 0, stale_retries = 0;
@@ -311,11 +319,37 @@ namespace {
 
 	bool RegisterTouchTopology(TouchRuntime& runtime) {
 		static_assert(BoardConfig::Touch::InterruptPin < 16, "Touch interrupt must be an EXTI GPIO pin");
+		#if defined(_MPU_STM32MP13)
+		const auto interrupt_pin = uni::GPIO[BoardConfig::Touch::InterruptPort][BoardConfig::Touch::InterruptPin].getID();
+		Request_t irq = Request_None;
+		switch (interrupt_pin) {
+		case 0: irq = IRQ_EXTI0; break;
+		case 1: irq = IRQ_EXTI1; break;
+		case 2: irq = IRQ_EXTI2; break;
+		case 3: irq = IRQ_EXTI3; break;
+		case 4: irq = IRQ_EXTI4; break;
+		case 5: irq = IRQ_EXTI5; break;
+		case 6: irq = IRQ_EXTI6; break;
+		case 7: irq = IRQ_EXTI7; break;
+		case 8: irq = IRQ_EXTI8; break;
+		case 9: irq = IRQ_EXTI9; break;
+		case 10: irq = IRQ_EXTI10; break;
+		case 11: irq = IRQ_EXTI11; break;
+		case 12: irq = IRQ_EXTI12; break;
+		case 13: irq = IRQ_EXTI13; break;
+		case 14: irq = IRQ_EXTI14; break;
+		case 15: irq = IRQ_EXTI15; break;
+		default: break;
+		}
+		if (irq == Request_None) return false;
+		uni::GIC.setConfig(irq, 2U);// Edge Trigger
+		#else
 		static const uni::Request_t exti_low[] = {uni::IRQ_EXTI0, uni::IRQ_EXTI1,
 			uni::IRQ_EXTI2, uni::IRQ_EXTI3, uni::IRQ_EXTI4};
 		const auto interrupt_pin = uni::GPIO[BoardConfig::Touch::InterruptPort][BoardConfig::Touch::InterruptPin].getID();
 		const auto irq = interrupt_pin < numsof(exti_low) ? exti_low[interrupt_pin] :
 			interrupt_pin < 10 ? uni::IRQ_EXTI9_5 : uni::IRQ_EXTI15_10;
+		#endif
 		const bool restore_interrupts = IC.TryMaskInterrupt();
 		const auto bus_name = String::newFormat("i2c-soft@P%c%u-P%c%u",
 			(int)BoardConfig::Touch::SclPort, (unsigned)BoardConfig::Touch::SclPin,
@@ -351,6 +385,9 @@ namespace {
 				Devsman::AddResource(runtime.device_node, DeviceResource{uint16(DeviceResourceType::IrqLine),
 					DeviceResourceFlag_None, 0, uint64(_IMM(irq)), 1, 0});
 		}
+		#if defined(_MPU_STM32MP13)
+		if (ready) register_interrupt_handler(_IMM(irq), Gt1xxInterrupt);
+		#endif
 		if (restore_interrupts) IC.enInterrupt(true);
 		return ready;
 	}
@@ -367,7 +404,12 @@ namespace {
 		event.device_handle = kTouchEventHandle;
 		event.source = BoardConfig::Touch::InterruptPin;
 		event.count = 1;
-		if (!device_event_proc(runtime->owner_tid, event)) ++runtime->irq_notify_fail;
+		const bool notified = device_event_proc(runtime->owner_tid, event);
+		if (!notified) ++runtime->irq_notify_fail;
+		#if defined(_MPU_STM32MP13)
+		// The kernel dispatch path bypasses the EXTI wrapper, so acknowledge its pending flags here.
+		runtime->controller.ClearInterruptPending();
+		#endif
 	}
 
 	void TouchRetryWake(pureptr_t, stduint token) {
@@ -381,7 +423,8 @@ namespace {
 			event.device_handle = kTouchEventHandle;
 			event.sequence = token;
 			event.count = 1;
-			if (!device_event_proc(runtime->owner_tid, event)) ++runtime->retry_notify_fail;
+			const bool notified = device_event_proc(runtime->owner_tid, event);
+			if (!notified) ++runtime->retry_notify_fail;
 		}
 		if (restore_interrupts) IC.enInterrupt(true);
 	}
@@ -426,7 +469,8 @@ namespace {
 			DeviceEvent event{};
 			stduint type = 0;
 			// The queue and receive registration cover an interrupt arriving just before we block.
-			if (sysrecv(ANYPROC, &event, sizeof(event), &type)) {
+			const stduint receive_result = sysrecv(ANYPROC, &event, sizeof(event), &type);
+			if (receive_result) {
 				plogerro("[TOUCH B] event receive failed; touch stopped");
 				return false;
 			}
@@ -486,6 +530,9 @@ namespace {
 		else {
 			runtime.io_failures = 0;
 			if (status == TouchReadStatus::NoData) {
+				#if defined(_MPU_STM32MP13)
+				runtime.ready_waiting = false;
+				#else
 				if (!runtime.ready_waiting) { runtime.ready_waiting = true; runtime.ready_since = now; }
 				if (stduint(tick - runtime.ready_since) < TouchTicks(BoardConfig::Touch::ReadyTimeoutMs)) {
 					okay = ArmTouchRetry(runtime, BoardConfig::Touch::ReadyRetryTicks);
@@ -498,6 +545,7 @@ namespace {
 						okay = false;
 					}
 				}
+				#endif
 			}
 			else {
 				runtime.ready_waiting = false;
