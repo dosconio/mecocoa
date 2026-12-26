@@ -55,6 +55,7 @@ all: $(BIN_DIR) \
 	$(BIN_DIR)/playmov \
 	$(BIN_DIR)/chserial \
 	$(BIN_DIR)/free \
+	$(BIN_DIR)/top \
 	$(BIN_DIR)/ribbon \
 	\
 
@@ -142,6 +143,10 @@ $(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.co
 
 $(BIN_DIR)/free: subapps/free.cpp include/syscall.hpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC) | $(BIN_DIR)
 	@echo "MK free"
+	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ $< $(MCCA_X86_LDLIBS)
+
+$(BIN_DIR)/top: subapps/top.cpp include/syscall.hpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC) | $(BIN_DIR)
+	@echo "MK top"
 	$(MCCA_X86_CXX) $(MCCA_X86_CXXFLAGS) -o $@ $< $(MCCA_X86_LDLIBS)
 
 $(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(MCCA_X86_CRT0) $(MCCA_X86_LIBC)

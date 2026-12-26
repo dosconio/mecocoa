@@ -33,6 +33,7 @@ cppfile+=$(wildcard mecocoa/*.cpp) prehost/_auxiliary.cpp $(wildcard devdriv/*.c
 	$(ulibpath)/cpp/interrupt.cpp \
 	$(ulibpath)/cpp/Device/PLIC.cpp \
 	$(ulibpath)/cpp/Device/UART.cpp \
+	$(ulibpath)/cpp/Device/Bus/Serial/UART/UART-setMode.cpp \
 	$(ulibpath)/cpp/Device/Timer.cpp \
 	$(ulibpath)/cpp/Datype/Map/Paging.cpp \
 	$(ulibpath)/cpp/System/Filesys.cpp \

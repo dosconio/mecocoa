@@ -1,4 +1,5 @@
 #include "../../include/mecocoa.hpp"
+#include "../../include/sysinfo.hpp"
 #include <c/prochip/CortexM7.h>
 #include <cpp/MCU/ST/STM32H7>
 #include <cpp/Device/Memprot>
@@ -16,7 +17,9 @@ void _idle() {
 	LEDB.setMode(BoardConfig::Gpio::StatusLed::Mode);
 	while (true) {
 		// LEDB.Toggle();
-		SysDelay_ms(2000, true);
+		const stduint start = Systime::GetTick();
+		do Taskman::Halt();
+		while (Systime::GetTick() - start < 2 * Systime::GetTickFrequency());
 	}
 }
 
@@ -212,6 +215,9 @@ extern const RMOD_LIST RMOD_LIST_SYSTICK{ R_SYSTICK_INIT, "SYSTICK", {} };
 
 _ESYM_C void SysTick_Handler();
 _ESYM_C void SysTick_Handler_Mcca(stduint returns_to_thread) {
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::CpuInterruptGuard cpu_interrupt;
+	#endif
 	SysTick_Handler();
 	if (inited) {
 		Systime::OnTick();

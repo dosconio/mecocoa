@@ -93,6 +93,9 @@ menu "Debugging"
 	config DEBUG_STACKSIZE
 		bool "Trace Stack Size"
 		default y
+	config DEBUG_CPUSUSAGE
+		bool "Trace CPU Usage"
+		default y
 endmenu
 
 menu "Devices"

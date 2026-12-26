@@ -4,6 +4,7 @@
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
 #include "../include/handler.hpp"
+#include "../include/sysinfo.hpp"
 
 #include <c/delay.h>
 #include <cpp/Device/UART>
@@ -336,6 +337,9 @@ extern "C" void interrupt_dispatcher(HardwareInterruptFrame* frame) {
 	#else
 	HardwareInterruptFrame* active_frame = frame;
 	#endif
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::CpuInterruptGuard cpu_interrupt(active_frame->interrupt_id >= 0x20);
+	#endif
 	#if CONFIG_DEBUG_STACKSIZE
 	if ((active_frame->hw_cs & 3) != 0) {
 		if (auto th = Taskman::CurrentTB()) {
@@ -398,6 +402,9 @@ extern "C" void interrupt_dispatcher(stduint irq_id, NormalTaskContext* cxt) {
 
 extern "C" bool interrupt_dispatcher(stduint irq_id) {
 	if (irq_id >= 256) return false;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::CpuInterruptGuard cpu_interrupt;
+	#endif
 	const stduint previous_tick = Systime::GetTick();
 	if (interrupt_vector_handlers[irq_id]) {
 		interrupt_vector_handlers[irq_id](irq_id);
@@ -418,6 +425,9 @@ _ESYM_C stduint _svc_return_to_user(stduint result, stduint psp);
 // The return value is the EXC_RETURN the vector shim must use.
 extern "C" stduint interrupt_dispatcher(stduint lr, stduint ipsr) {
 	const stduint exc_no = ipsr & 0x1FF;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::CpuInterruptGuard cpu_interrupt(exc_no >= 16);
+	#endif
 	if (exc_no == 11) {// SVCall: the caller r0..r3 hold the call id and its arguments
 		stduint primask = 0;
 		_ASM volatile("mrs %0, primask" : "=r"(primask));
@@ -878,6 +888,9 @@ void syscall_body(NormalTaskContext* cxt);
 _ESYM_C
 stduint trap_handler(stduint epc, stduint cause, NormalTaskContext* cxt)
 {
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::CpuInterruptGuard cpu_interrupt((cause & MCAUSE_MASK_INTERRUPT) != 0);
+	#endif
 	stduint return_pc = epc;
 	stduint cause_code = cause & MCAUSE_MASK_ECODE;
 	if (cause & MCAUSE_MASK_INTERRUPT) {

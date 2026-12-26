@@ -86,6 +86,6 @@ void _entry()
 	while (1) {
 		// UART0.OutFormat("Task K: Running...\n");
 		clint.MSIP(getMHARTID(), MSIP_Type::SofRupt);// Bad Method: Taskman::Schedule(true)
-		HALT();
+		Taskman::Halt();
 	}
 }

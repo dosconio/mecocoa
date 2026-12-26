@@ -16,5 +16,5 @@ _sign_entry() {
 
 	// mempool0.dump_available();
 
-	loop HALT();
+	loop Taskman::Halt();
 }

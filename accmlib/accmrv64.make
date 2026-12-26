@@ -7,10 +7,13 @@ asmobjs=$(patsubst %S, %o, $(asmfile))
 
 cplpref=_cc_
 cplfile=$(wildcard $(ulibpath)/c/*.c) $(wildcard accmlib/*.c)
+cplfile += $(ulibpath)/c/ustring/gstring/atoins.c
+cplfile += $(ulibpath)/c/ustring/gstring/_size_decimal_get.c
 cplobjs=$(patsubst %c, %o, $(cplfile))
 
 cpppref=_cx_
 cppfile=$(wildcard $(ulibpath)/cpp/*.cpp) $(wildcard $(ulibpath)/cpp/Datype/*.cpp) $(wildcard accmlib/*.cpp) $(ulibpath)/cpp/lango/lango-cpp.cpp
+cppfile += $(ulibpath)/cpp/Auxiliary/TableToxxxer.cpp
 cppfile += $(ulibpath)/cpp/System/Network/Layer/Application/HTTP.cpp
 cppobjs=$(patsubst %cpp, %o, $(cppfile))
 
@@ -25,7 +28,7 @@ else
 endif
 CFLAGS += -nostdlib -fno-builtin -Wall -Wno-unused-variable -Wno-unused-function -Wno-parentheses
 CFLAGS += -march=rv64g -mabi=lp64
-CFLAGS += -I$(uincpath) -Iaccmlib/sysroot/usr/include -D_ACCM=0x1064 -D_OPT_RISCV64 -D_DEBUG
+CFLAGS += -I$(uincpath) -I$(uincpath)/c/ISO_IEC_STD -I$(uincpath)/c/API-POSIX -Iaccmlib/sysroot/usr/include -D_ACCM=0x1064 -D_OPT_RISCV64 -D_DEBUG
 CFLAGS += -fno-strict-aliasing -fno-exceptions -fno-stack-protector
 CFLAGS += -g
 XFLAGS  = $(CFLAGS) -fno-rtti -fno-use-cxa-atexit

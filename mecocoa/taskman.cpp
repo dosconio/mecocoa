@@ -737,7 +737,7 @@ static void _Exit_Cleanup(stduint pid)
 }
 
 void Taskman::Idle() {
-	loop HALT();
+	loop Taskman::Halt();
 }
 
 static bool DeliverWaitResultAtomically(ProcessBlock* pparent, stduint child_pid,

@@ -1510,6 +1510,16 @@ DEFSYSC sysc_STAT(stduint query, stduint selector, stduint argument) {
 		if (!Sysinfo::GetCoreTemperature(selector, stat.milli_celsius)) return -ENOTSUP;
 		return copy_result(&stat, sizeof(stat));
 	}
+	case syscall_stat_query_t::CPU: {
+		#if CONFIG_DEBUG_CPUSUSAGE
+		if (selector >= Taskman::PCU_CORES || selector >= PCU_CORES_MAX) return -EINVAL;
+		syscall_stat_cpu_t stat{};
+		if (!Sysinfo::GetCpuUsage(selector, stat)) return -ENODEV;
+		return copy_result(&stat, sizeof(stat));
+		#else
+		return -ENOTSUP;
+		#endif
+	}
 	default:
 		return -EINVAL;
 	}

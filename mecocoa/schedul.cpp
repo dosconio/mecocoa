@@ -2,6 +2,7 @@
 // AllAuthor: @ArinaMgk
 // Copyright: Dosconio Mecocoa, BSD 3-Clause License
 #include "../include/mecocoa.hpp"
+#include "../include/sysinfo.hpp"
 #include "../include/devsman-storage.hpp"
 #include <c/format/ELF.h>
 #include <c/driver/keyboard.h>
@@ -13,7 +14,6 @@ extern "C" int _in_svc_handler();// defined in the prehost main.cpp: nonzero whi
 #endif
 
 
-#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 PERCORE* Taskman::PCU_CORES_PERCORE[PCU_CORES_MAX] = {};
 
 #if (_MCCA & 0xFF00) == 0x8600
@@ -37,11 +37,6 @@ volatile uint32 ap_ring3_iret_last_coreid = 0;
 static bool g_enable_ap_scheduling = true;
 #endif
 #endif
-#else
-ThreadBlock* PCU_CORES_current_thread[PCU_CORES_MAX] = {};
-ThreadBlock* PCU_CORES_idle_thread[PCU_CORES_MAX] = {};
-ThreadBlock* volatile PCU_CORES_switching_out_threads[PCU_CORES_MAX] = {};
-#endif
 #ifdef _ARC_x86 // x86:
 #endif
 
@@ -64,6 +59,51 @@ Spinlock scheduler_lock;
 static void ReleaseSchedulerLockForSwitch() {
 	scheduler_lock.cpu_id = -1;
 	scheduler_lock.locked.store(0, uni::MemoryOrder_Release);
+}
+
+void Taskman::Halt() {
+	#if (_MCCA & 0xFF00) == 0x1000
+	// The RISC-V kernel runs in M-mode; getInterrupt() reads the S-mode enable.
+	stduint status;
+	_ASM volatile("csrrc %0, mstatus, %1" : "=r"(status) : "r"(stduint(_MSTATUS_MIE)) : "memory");
+	const bool old_if = (status & _MSTATUS_MIE) != 0;
+	#else
+	const bool old_if = IC.TryMaskInterrupt();
+	#endif
+	if (!old_if) return;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	scheduler_lock.Acquire();
+	Sysinfo::RecordCpuSwitch(getID(), true);
+	scheduler_lock.Release(false);
+	#endif
+
+	#if (_MCCA & 0xFF00) == 0x8600
+	// Intel SDM, STI: the interrupt shadow covers HLT; no lock is held while sleeping.
+	_ASM volatile("sti; hlt; cli" ::: "memory");
+	#elif (_MCCA & 0xFF00) == 0x1000
+	// RISC-V Privileged ISA, WFI: wakeup ignores global MIE for locally enabled interrupts.
+	_ASM volatile("wfi" ::: "memory");
+	_ASM volatile("csrs mstatus, %0" :: "r"(stduint(_MSTATUS_MIE)) : "memory");
+	#elif (_MCCA & 0xFF00) == 0x2000
+	// Arm ARM, WFI: mask IRQ delivery until wakeup so the interrupt cannot be consumed beforehand.
+	_ASM volatile("dsb sy\n\twfi\n\tisb" ::: "memory");
+	IC.enInterrupt(true);
+	#else
+	IC.enInterrupt(true);
+	HALT();
+	#endif
+
+	#if CONFIG_DEBUG_CPUSUSAGE
+	scheduler_lock.Acquire();
+	const stduint cpuid = getID();// The waiting thread may have migrated while handling an interrupt.
+	Sysinfo::RecordCpuSwitch(cpuid, current_thread(cpuid) == idle_thread(cpuid));
+	scheduler_lock.Release(false);
+	#endif
+	#if (_MCCA & 0xFF00) == 0x1000
+	_ASM volatile("csrs mstatus, %0" :: "r"(stduint(_MSTATUS_MIE)) : "memory");
+	#else
+	IC.enInterrupt(true);
+	#endif
 }
 
 #if defined(_ARCH_ARM_ProfileM)
@@ -245,6 +285,9 @@ extern "C" void AP_Main(stduint core_id) {
 		loadTask(percore->tss_selector);
 	}
 	_ASM("LLDT %w0" : : "r"(SegGLDT) : "memory");
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::RecordCpuCoreOnline(core_id, true);
+	#endif
 	percore->state = CoreState::Online;
 	register_interrupt_handler(IRQ_TLB_SHOOTDOWN_IPI, HandleTLBShootdownIPI);
 	register_interrupt_handler(IRQ_RESCHED_IPI, HandleRescheduleIPI);
@@ -254,7 +297,7 @@ extern "C" void AP_Main(stduint core_id) {
 	//
 	ploginfo("[COREMAN] AP core%u online, lapic=%[x], tss=%[x]", core_id, percore->lapic_id, percore->tss_selector);
 	--*cores_count.Lock();
-	loop HALT();
+	loop Taskman::Halt();
 }
 #elif _MCCA == 0x8664
 extern "C" void* higher_stacks[];
@@ -895,7 +938,7 @@ auto Taskman::Schedule(bool omit_slice)->decltype(Schedule())
 				scheduler_lock.Release(old_if);
 				do {
 					IC.enInterrupt();
-					HALT();
+					Taskman::Halt();
 					IC.enInterrupt(false);
 				} while (!(new_tb = PickNext()));
 				old_if = scheduler_lock.Acquire();
@@ -928,7 +971,13 @@ auto Taskman::Schedule(bool omit_slice)->decltype(Schedule())
 
 	new_tb->processor_id = cpuid;
 	#if !defined(_ARCH_ARM_ProfileM)
+	#if CONFIG_DEBUG_CPUSUSAGE
+	const auto cpu_interrupt = Sysinfo::SuspendCpuInterrupts(cpuid);
+	#endif
 	current_thread(cpuid) = new_tb;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::RecordCpuSwitch(cpuid, new_tb == idle_thread(cpuid));
+	#endif
 	#if (_MCCA & 0xFF00) == 0x8600
 	BindCurrentKernelEntryStack(new_tb, cpuid);
 	#endif
@@ -985,6 +1034,9 @@ auto Taskman::Schedule(bool omit_slice)->decltype(Schedule())
 	#else
 	SwitchTaskContext(&new_tb->context, &old_tb->context);
 	#endif
+	#if CONFIG_DEBUG_CPUSUSAGE && !defined(_ARCH_ARM_ProfileM)
+	Sysinfo::ResumeCpuInterrupts(cpu_interrupt);
+	#endif
 }
 #else
 auto Taskman::Schedule(bool omit_slice)->decltype(Schedule()) { }
@@ -1013,7 +1065,7 @@ void Taskman::SleepAndRelease(Spinlock* lk) {
 			scheduler_lock.Release(old_if);
 			do {
 				IC.enInterrupt();
-				HALT();
+				Taskman::Halt();
 				IC.enInterrupt(false);
 			} while (!(new_tb = PickNext()));
 			old_if = scheduler_lock.Acquire();
@@ -1022,7 +1074,13 @@ void Taskman::SleepAndRelease(Spinlock* lk) {
 
 	new_tb->processor_id = cpuid;
 	#if !defined(_ARCH_ARM_ProfileM)
+	#if CONFIG_DEBUG_CPUSUSAGE
+	const auto cpu_interrupt = Sysinfo::SuspendCpuInterrupts(cpuid);
+	#endif
 	current_thread(cpuid) = new_tb;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::RecordCpuSwitch(cpuid, new_tb == idle_thread(cpuid));
+	#endif
 	#if (_MCCA & 0xFF00) == 0x8600
 	BindCurrentKernelEntryStack(new_tb, cpuid);
 	#endif
@@ -1064,5 +1122,8 @@ void Taskman::SleepAndRelease(Spinlock* lk) {
 	((void(*)(NormalTaskContext*, NormalTaskContext*))mglb(SwitchTaskContext))(&new_tb->context, &old_tb->context);
 	#else
 	SwitchTaskContext(&new_tb->context, &old_tb->context);
+	#endif
+	#if CONFIG_DEBUG_CPUSUSAGE && !defined(_ARCH_ARM_ProfileM)
+	Sysinfo::ResumeCpuInterrupts(cpu_interrupt);
 	#endif
 }

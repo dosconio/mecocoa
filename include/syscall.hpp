@@ -191,6 +191,7 @@ enum
 enum class syscall_stat_query_t : stduint {
 	Memory,
 	Temperature,
+	CPU,
 };
 struct syscall_stat_memory_t {
 	stduint total;
@@ -199,6 +200,12 @@ struct syscall_stat_memory_t {
 };
 struct syscall_stat_temperature_t {
 	stdsint milli_celsius;
+};
+struct syscall_stat_cpu_t {
+	// Cumulative scheduling time measured in system ticks.
+	uint64 busy_ticks;
+	uint64 idle_ticks;
+	stduint core_count;
 };
 #endif
 

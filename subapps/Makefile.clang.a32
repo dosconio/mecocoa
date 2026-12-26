@@ -42,6 +42,7 @@ MCCA_LDLIBS_PIE = -Wl,-pie $(MCCA_CRT0) $(MCCA_LIBC_PIC) $(MCCA_BUILTINS) -fuse-
 apps=\
 	$(BIN_DIR)/cot \
 	$(BIN_DIR)/free \
+	$(BIN_DIR)/top \
 	$(BIN_DIR)/ls \
 	$(BIN_DIR)/echo \
 	$(BIN_DIR)/cat \
@@ -94,6 +95,11 @@ $(BIN_DIR)/cot: $(COTLAB_SOURCES) $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 
 $(BIN_DIR)/free: subapps/free.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
 	@echo "MK free (NoMMU PIE)"
+	@mkdir -p $(BIN_DIR)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+
+$(BIN_DIR)/top: subapps/top.cpp include/syscall.hpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
+	@echo "MK top (NoMMU PIE)"
 	@mkdir -p $(BIN_DIR)
 	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
 

@@ -38,10 +38,10 @@ build: clean prehost/$(arch)/fatvhd.ignore $(gasobjs) $(cppobjs) $(cplobjs)
 	@echo
 	@echo Run \"make -f accmlib/accmrv64.make\" to build accm-r64
 
-$(uobjpath)/sapp-$(arch)/loop_echo: subapps/_basic/loop_echo.cpp
+$(uobjpath)/sapp-$(arch)/loop_echo: subapps/_basic/loop_echo.cpp prehost/_auxiliary.cpp
 	$(MKDIR) $(uobjpath)/sapp-$(arch)
 	echo MK $<
-	@${CX} ${XFLAGS} $< -o $(uobjpath)/sapp-$(arch)/loop_echo \
+	@${CX} ${XFLAGS} $< prehost/_auxiliary.cpp -o $(uobjpath)/sapp-$(arch)/loop_echo \
 		-L$(uobjpath)/accm-riscv64 -lriscv64 -T accmlib/accmrv.ld -Iaccmlib/sysroot/usr/include
 $(archdir)/kerdisk.fat: $(uobjpath)/sapp-$(arch)/loop_echo
 	$(MKDIR) $(archdir)

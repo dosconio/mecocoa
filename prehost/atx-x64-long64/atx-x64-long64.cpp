@@ -40,7 +40,7 @@ _ESYM_C void mecocoa() {
 	Consman::real_pvci->DrawPoints(global_layman.unsafe_ptr()->window, global_layman.unsafe_ptr()->sheet_buffer);
 	#endif
 
-	loop HALT();
+	loop Taskman::Halt();
 }
 
 void Handint_XHCI() {}

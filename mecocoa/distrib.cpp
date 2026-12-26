@@ -57,6 +57,16 @@ struct SerialChannel {
 	const char* discard_reason = nullptr;
 	bool bye_ack = false;
 	int32 end_status = 0;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	// Only the service thread advances this bounded, per-connection report.
+	struct CpuReport {
+		stduint request_id = 0;
+		stduint core_count = 0;
+		stduint next_core = 0;
+		stduint reported_count = 0;
+		bool active = false;
+	} cpu_report;
+	#endif
 	uni::UniquePtr<RemoteTerminal> terminals;
 	uni::UniquePtr<SerialReply> release_reply;
 	char storage[SerialRxCapacity];
@@ -156,6 +166,9 @@ namespace {
 			return;
 		}
 		channel.protocol_state = ProtocolState::Closing;
+		#if CONFIG_DEBUG_CPUSUSAGE
+		channel.cpu_report.active = false;
+		#endif
 		channel.end_status = status;
 		channel.bye_ack = bye;
 		{
@@ -527,6 +540,52 @@ namespace {
 		SendProtocolFrame(channel, "SYS_STATUS", 0, payload.reference(), payload.getByteCount());
 	}
 
+	void StartCpuReport(SerialChannel& channel, stduint request_id) {
+		#if CONFIG_DEBUG_CPUSUSAGE
+		auto& report = channel.cpu_report;
+		if (report.active) {
+			ProtocolError(channel, request_id, "BAD_OPERATION");
+			return;
+		}
+		report.request_id = request_id;
+		report.core_count = minof(Taskman::PCU_CORES, stduint(PCU_CORES_MAX));
+		report.next_core = 0;
+		report.reported_count = 0;
+		report.active = true;
+		WakeOutput();
+		#else
+		ProtocolError(channel, request_id, "BAD_OPERATION");
+		#endif
+	}
+
+	#if CONFIG_DEBUG_CPUSUSAGE
+	void PumpCpuReport(SerialChannel& channel) {
+		auto& report = channel.cpu_report;
+		if (!report.active || channel.protocol_state != ProtocolState::Ready) return;
+
+		char storage[DistribPayloadCapacity + 1] = {};
+		String payload(storage, sizeof(storage));
+		// Emit at most one available core per flush so RX and heartbeats can run between batches.
+		while (report.next_core < report.core_count) {
+			const stduint core_id = report.next_core++;
+			syscall_stat_cpu_t stat{};
+			if (!Sysinfo::GetCpuUsage(core_id, stat)) continue;
+
+			// GetCpuUsage releases scheduler_lock before formatting or serial transmission.
+			payload.Format("1 %u %llu %llu", unsigned(core_id),
+				static_cast<unsigned long long>(stat.busy_ticks), static_cast<unsigned long long>(stat.idle_ticks));
+			if (!SendProtocolFrame(channel, "CPU_CORE", report.request_id, payload.reference(), payload.getByteCount())) return;
+			++report.reported_count;
+			WakeOutput();
+			return;
+		}
+
+		payload.Format("1 %u %u", unsigned(report.core_count), unsigned(report.reported_count));
+		report.active = false;
+		SendProtocolFrame(channel, "CPU_END", report.request_id, payload.reference(), payload.getByteCount());
+	}
+	#endif
+
 	void HandleProtocolFrame(SerialChannel& channel, char* text) {
 		ProtocolFrame frame;
 		if (!ParseProtocolFrame(text, frame)) {
@@ -584,6 +643,8 @@ namespace {
 			CloseLog(channel, frame.target);
 		else if (!StrCompare(frame.opcode, "SYS_GET") && !frame.target && !frame.data)
 			SendSystemStatus(channel);
+		else if (!StrCompare(frame.opcode, "CPU_GET") && !frame.data && frame.target == stduint(uint32(frame.target)))
+			StartCpuReport(channel, frame.target);
 		else ProtocolError(channel, frame.target, "BAD_OPERATION");
 	}
 
@@ -729,6 +790,9 @@ namespace {
 		for (auto* link = &channels; *link;) {
 			auto& channel = **link;
 			CheckRemoteCots(channel, check_exits, flush_output || check_exits);
+			#if CONFIG_DEBUG_CPUSUSAGE
+			if (flush_output || check_exits) PumpCpuReport(channel);
+			#endif
 			if (channel.protocol_state == ProtocolState::Closing && !channel.terminals) {
 				if (FinishSerial(*link, true) < 0) link = &channel.next;
 			}

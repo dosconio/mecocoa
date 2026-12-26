@@ -327,6 +327,12 @@ void Taskman::Initialize(stduint cpuid) {
 	}
 	#endif
 
+	#if (_MCCA & 0xFF00) != 0x8600 && !(defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
+	static PERCORE core_records[PCU_CORES_MAX] = {};
+	if (!PCU_CORES) PCU_CORES = 1;
+	for0(cpu_i, PCU_CORES) PCU_CORES_PERCORE[cpu_i] = &core_records[cpu_i];
+	#endif
+
 	// register kernel as pid 0
 	auto kernel_task = AllocateTask();
 	auto kernel_thread = AllocateThread();
@@ -416,6 +422,9 @@ void Taskman::Initialize(stduint cpuid) {
 		PCU_CORES_PERCORE[cpu_i]->idle_thread = idle_task->main_thread;
 		#endif
 	}
+	#if CONFIG_DEBUG_CPUSUSAGE
+	Sysinfo::RecordCpuCoreOnline(cpuid, current_thread(cpuid) == idle_thread(cpuid));
+	#endif
 }
 
 

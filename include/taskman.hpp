@@ -61,6 +61,21 @@ extern SpinlockBlock<uni::Queue<SysMessage>> message_queue_conv;// for serv_graf
 
 static constexpr uint32 CORE_ID_INVALID = 0xFFFFFFFFu;
 static constexpr stduint LAPIC_ID_MAP_SIZE = 256;
+#if CONFIG_DEBUG_CPUSUSAGE
+struct CpuUsageInterruptState {
+	stduint depth;
+	stduint entry_tick;
+	bool idle;
+};
+struct CpuUsageState {
+	uint64 busy_ticks;
+	uint64 idle_ticks;
+	stduint last_tick;
+	bool initialized;
+	bool is_idle;
+	CpuUsageInterruptState interrupt;
+};
+#endif
 #if (_MCCA & 0xFF00) == 0x8600
 extern stduint acpi_madt_addr;
 extern stduint acpi_cpu_count;
@@ -174,6 +189,9 @@ struct PERCORE {
 	stduint tss_selector;
 	stduint user_cr3;
 	#endif
+	#if CONFIG_DEBUG_CPUSUSAGE
+	CpuUsageState cpu_usage;
+	#endif
 };
 static_assert(sizeof(PERCORE) <= 0x1000, "PERCORE must fit in one 4KB page");
 #if _MCCA == 0x8664
@@ -200,13 +218,20 @@ struct PERCORE {
 	ThreadBlock* volatile switching_out_thread;
 	byte* svc_stack;
 	stduint svc_stack_size;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	CpuUsageState cpu_usage;
+	#endif
 };
 #else
-struct PERCORE;
 struct ThreadBlock;
-extern ThreadBlock* PCU_CORES_current_thread[PCU_CORES_MAX];
-extern ThreadBlock* PCU_CORES_idle_thread[PCU_CORES_MAX];
-extern ThreadBlock* volatile PCU_CORES_switching_out_threads[PCU_CORES_MAX];
+struct PERCORE {
+	ThreadBlock* current_thread;
+	ThreadBlock* idle_thread;
+	ThreadBlock* volatile switching_out_thread;
+	#if CONFIG_DEBUG_CPUSUSAGE
+	CpuUsageState cpu_usage;
+	#endif
+};
 #endif
 
 struct AsyncCommMsg {
@@ -575,44 +600,30 @@ class Taskman {
 
 public:
 	static stduint PCU_CORES;
-	#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	static PERCORE* PCU_CORES_PERCORE[PCU_CORES_MAX];
-	#endif
 	static inline ThreadBlock*& current_thread(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* dummy = nullptr;
 			dummy = nullptr;
 			return dummy;
 		}
 		return PCU_CORES_PERCORE[cpuid]->current_thread;
-		#else
-		return PCU_CORES_current_thread[cpuid];
-		#endif
 	}
 	static inline ThreadBlock*& idle_thread(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* dummy = nullptr;
 			dummy = nullptr;
 			return dummy;
 		}
 		return PCU_CORES_PERCORE[cpuid]->idle_thread;
-		#else
-		return PCU_CORES_idle_thread[cpuid];
-		#endif
 	}
 	static inline ThreadBlock* volatile& switching_out_threads(stduint cpuid) {
-		#if (_MCCA & 0xFF00) == 0x8600 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 		if (!PCU_CORES_PERCORE[cpuid]) {
 			static ThreadBlock* volatile dummy = nullptr;
 			dummy = nullptr;
 			return dummy;
 		}
 		return PCU_CORES_PERCORE[cpuid]->switching_out_thread;
-		#else
-		return PCU_CORES_switching_out_threads[cpuid];
-		#endif
 	}
 public:// Gen.2
 	static Dchain chain;// [ArrayT] ordered by pid
@@ -706,6 +717,8 @@ public:// threads
 	static stdsint DetachThread(stduint tid);
 	static stdsint Futex(stduint addr, stduint op, stduint val);
 public:// schedule
+	// Normal thread-mode wait with interrupts enabled; masked callers return immediately.
+	static void Halt();
 	static auto Schedule(bool omit_slice = false) -> void;// Timer using
 	struct ReadyQueue {
 		ThreadBlock* head = nullptr, * tail = nullptr;

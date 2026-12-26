@@ -47,6 +47,6 @@ void mecocoa0(const UefiData& uefi_data_ref)
 	// IC.enInterrupt(true);
 	loop {
 		Taskman::Schedule(true);
-		HALT();
+		Taskman::Halt();
 	}
 }

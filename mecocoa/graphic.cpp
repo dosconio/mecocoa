@@ -2212,7 +2212,7 @@ void serv_graf_loop() {
 		th->Block(ThreadBlock::BlockReason::BR_Waiting);
 	}
 	while (true) {
-		HALT(); // Sleep the CPU core until the next interrupt
+		Taskman::Halt(); // Sleep the CPU core until the next interrupt
 		Taskman::Schedule(true);// yield
 	}
 	#else
@@ -2868,7 +2868,7 @@ void serv_graf_loop() {
 	#else
 	loop {
 		Taskman::Schedule(true);
-		HALT();
+		Taskman::Halt();
 	}
 	#endif
 

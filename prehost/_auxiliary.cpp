@@ -57,6 +57,13 @@ uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t * rem_p) {
 	return quot;
 }
 
+#if defined(_MCCA) && (_MCCA == 0x1032 || _MCCA == 0x1064)
+extern "C"
+uint64_t udivmoddi4(uint64_t num, uint64_t den, uint64_t* rem_p) {
+	return __udivmoddi4(num, den, rem_p);
+}
+#endif
+
 // Return quotient (n / d). If d == 0, returns UINT64_MAX (caller should avoid div by 0).
 extern "C"
 uint64_t __udivdi3(uint64_t n, uint64_t d) {

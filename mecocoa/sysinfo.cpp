@@ -69,6 +69,119 @@ bool Sysinfo::GetCoreTemperature(stduint core_id, stdsint& milli_celsius) {
 	return false; // TODO
 }
 
+#if CONFIG_DEBUG_CPUSUSAGE
+extern Spinlock scheduler_lock;
+
+static void SettleCpuUsage(CpuUsageState& state, stduint now) {
+	const stduint elapsed = now - state.last_tick;
+	// The first tick after an idle wakeup describes the preceding interval, not a full tick of IRQ work.
+	const stduint idle_elapsed = state.is_idle ? elapsed :
+		(elapsed && state.interrupt.depth == 1 && state.interrupt.idle &&
+			state.last_tick == state.interrupt.entry_tick ? 1 : 0);
+	state.idle_ticks += idle_elapsed;
+	state.busy_ticks += elapsed - idle_elapsed;
+	state.last_tick = now;
+}
+
+void Sysinfo::RecordCpuCoreOnline(stduint core_id, bool idle) {
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return;
+	SpinlockLocal guard(&scheduler_lock);
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || percore->cpu_usage.initialized) return;
+	auto& state = percore->cpu_usage;
+	state.busy_ticks = 0;
+	state.idle_ticks = 0;
+	state.last_tick = Systime::GetTick();
+	state.is_idle = idle;
+	state.interrupt = {};
+	state.initialized = true;
+}
+
+void Sysinfo::RecordCpuSwitch(stduint core_id, bool idle) {
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return;
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return;
+	auto& state = percore->cpu_usage;
+	SettleCpuUsage(state, Systime::GetTick());
+	state.is_idle = idle && !state.interrupt.depth;
+}
+
+bool Sysinfo::RecordCpuInterruptEnter() {
+	SpinlockLocal guard(&scheduler_lock);
+	const stduint core_id = Taskman::getID();
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return false;
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return false;
+	auto& state = percore->cpu_usage;
+	const stduint now = Systime::GetTick();
+	SettleCpuUsage(state, now);
+	if (!state.interrupt.depth) {
+		state.interrupt.entry_tick = now;
+		state.interrupt.idle = state.is_idle;
+	}
+	++state.interrupt.depth;
+	state.is_idle = false;
+	return true;
+}
+
+void Sysinfo::RecordCpuInterruptLeave() {
+	SpinlockLocal guard(&scheduler_lock);
+	const stduint core_id = Taskman::getID();
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return;
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return;
+	auto& state = percore->cpu_usage;
+	if (!state.interrupt.depth) return;
+	SettleCpuUsage(state, Systime::GetTick());
+	--state.interrupt.depth;
+	state.is_idle = !state.interrupt.depth && state.interrupt.idle;
+}
+
+CpuUsageInterruptState Sysinfo::SuspendCpuInterrupts(stduint core_id) {
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return {};
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return {};
+	auto& state = percore->cpu_usage;
+	SettleCpuUsage(state, Systime::GetTick());
+	const auto saved = state.interrupt;
+	state.interrupt = {};
+	return saved;
+}
+
+void Sysinfo::ResumeCpuInterrupts(const CpuUsageInterruptState& saved) {
+	if (!saved.depth) return;
+	SpinlockLocal guard(&scheduler_lock);
+	const stduint core_id = Taskman::getID();
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return;
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return;
+	auto& state = percore->cpu_usage;
+	SettleCpuUsage(state, Systime::GetTick());
+	state.interrupt = saved;
+	state.is_idle = false;
+}
+#endif
+
+bool Sysinfo::GetCpuUsage(stduint core_id, syscall_stat_cpu_t& stat) {
+	#if CONFIG_DEBUG_CPUSUSAGE
+	if (core_id >= Taskman::PCU_CORES || core_id >= PCU_CORES_MAX) return false;
+	// The scheduler serializes writers; Cortex-M commits with interrupts masked on its only core.
+	SpinlockLocal guard(&scheduler_lock);
+	auto* percore = Taskman::PCU_CORES_PERCORE[core_id];
+	if (!percore || !percore->cpu_usage.initialized) return false;
+	auto& state = percore->cpu_usage;
+	SettleCpuUsage(state, Systime::GetTick());
+	stat.busy_ticks = state.busy_ticks;
+	stat.idle_ticks = state.idle_ticks;
+	stat.core_count = Taskman::PCU_CORES;
+	return true;
+	#else
+	(void)core_id;
+	(void)stat;
+	return false;
+	#endif
+}
+
 void mecfetch() {
 	#if ((_MCCA & 0xFF00) == 0x8600)
 	const rostr blue = "\033[48;2;88;200;248m"; 	//  ento_gui ? "\xFE\xF8\xC8\x58" : "\xFF\x30";
