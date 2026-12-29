@@ -1,37 +1,79 @@
 # ASCII Makefile TAB4 LF
 # Attribute: Shell(Bash)
-# ModuTitle: Build subapps for Mecocoa ARM32 (M-profile, NoMMU)
+# ModuTitle: Build subapps for Mecocoa ARM32 (Cortex-M7 and Cortex-A7)
+
+cpu ?= all
+.DEFAULT_GOAL := all
+
+ifeq ($(strip $(uobjpath)),)
+$(error uobjpath is empty; set it before building or cleaning)
+endif
+
+ifeq ($(cpu),all)
+.PHONY: all clean all-cm7 all-ca7 clean-cm7 clean-ca7
+all: all-cm7 all-ca7
+clean: clean-cm7 clean-ca7
+
+all-cm7 all-ca7:
+	+$(MAKE) -f subapps/Makefile.clang.a32 cpu=$(patsubst all-%,%,$@) all
+
+clean-cm7 clean-ca7:
+	+$(MAKE) -f subapps/Makefile.clang.a32 cpu=$(patsubst clean-%,%,$@) clean
+else
+ifeq ($(cpu),cm7)
+MCCA_TARGET := armv7em-none-eabihf
+MCCA_CPUFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16
+MCCA_TRIPLE ?= armv7em-mcca-eabihf
+MCCA_NOMMU_FLAGS := -D_NOMMU
+MCCA_IMAGE_KIND := NoMMU PIE
+MCCA_CODEFLAGS := -fPIC
+MCCA_LINKFLAGS := -Wl,-pie
+MCCA_LIBC_NAME := libc-pic.a
+BIN_DIR = $(uobjpath)/sapp-a32-$(cpu)-pi
+else ifeq ($(cpu),ca7)
+MCCA_TARGET := armv7a-none-eabihf
+MCCA_CPUFLAGS := -mcpu=cortex-a7 -mthumb -mfloat-abi=hard -mfpu=vfpv4-d16
+MCCA_TRIPLE ?= armv7a-mcca-eabihf
+MCCA_NOMMU_FLAGS :=
+MCCA_IMAGE_KIND := MMU static ELF
+MCCA_CODEFLAGS := -fno-pic -fno-pie
+MCCA_IMAGE_BASE ?= 0x00400000
+MCCA_LINKFLAGS = -static -Wl,--no-pie -Wl,--image-base=$(MCCA_IMAGE_BASE)
+MCCA_LIBC_NAME := libc.a
+BIN_DIR = $(uobjpath)/sapp-a32-$(cpu)
+else
+$(error Unsupported cpu '$(cpu)'; use all, cm7 or ca7)
+endif
 
 # NoMMU: a user program is a position-independent flat image, the kernel loads
 # the segments itself and applies the relocations, so no dynamic linker is used.
-BIN_DIR = $(uobjpath)/sapp-a32-pi
-# the user libraries come from the sysroot, published by accma32.clang.make's install target
+# CA7 uses fixed virtual addresses; the MMU loader maps each ELF PT_LOAD segment.
+# User libraries come from the CPU-specific sysroot published by accma32.clang.make.
 MCCA_SYSROOT ?= accmlib/sysroot
-MCCA_TRIPLE ?= armv7em-mcca-eabihf
 MCCA_REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 COTLAB_DIR ?= $(if $(strip $(uherpath)),$(abspath $(uherpath)/COTLAB),$(abspath $(MCCA_REPO_ROOT)/../COTLAB))
 COTLAB_SOURCES := $(wildcard $(COTLAB_DIR)/src/*.cpp)
 UNISYM_ROOT ?= $(abspath $(uincpath)/..)
 UNISYM_UTILITIES_DIR ?= $(UNISYM_ROOT)/demo/utilities
 MCCA_GCC ?= arm-none-eabi-gcc
-MCCA_BUILTINS ?= $(shell $(MCCA_GCC) -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -print-libgcc-file-name)
+MCCA_BUILTINS ?= $(shell $(MCCA_GCC) $(MCCA_CPUFLAGS) -print-libgcc-file-name)
 
-MCCA_CC ?= clang --target=armv7em-none-eabihf
-MCCA_CXX ?= clang++ --target=armv7em-none-eabihf
+MCCA_CC ?= clang --target=$(MCCA_TARGET)
+MCCA_CXX ?= clang++ --target=$(MCCA_TARGET)
 MCCA_CRT0 = $(MCCA_SYSROOT)/usr/lib/$(MCCA_TRIPLE)/crt0.o
-MCCA_LIBC_PIC = $(MCCA_SYSROOT)/usr/lib/$(MCCA_TRIPLE)/libc-pic.a
+MCCA_LIBC = $(MCCA_SYSROOT)/usr/lib/$(MCCA_TRIPLE)/$(MCCA_LIBC_NAME)
 MCCA_HEAP_HEADER = $(MCCA_SYSROOT)/usr/include/accm_nommu.h
 MCCA_HEAP_APPS = $(BIN_DIR)/ribbon $(BIN_DIR)/playmzk $(BIN_DIR)/playmov
 # the POSIX API layer names id_t/pid_t/uid_t as macros, so the C library must not typedef them
 MCCA_COMFLAGS = -D_ACCM=0x2032 -D_OPT_ARM32 -D_DEBUG -D_ID_T_DECLARED -D_PID_T_DECLARED -D_UID_T_DECLARED -I$(uincpath) -I$(uincpath)/c/ISO_IEC_STD -I$(uincpath)/c/API-POSIX -Iaccmlib/sysroot/usr/include
-MCCA_CFLAGS_PIE = $(MCCA_COMFLAGS) -O2 -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 \
+MCCA_CFLAGS = $(MCCA_COMFLAGS) -O2 $(MCCA_CPUFLAGS) \
 	-fno-builtin -nostdlib -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections \
-	-fPIC -Wno-incompatible-library-redeclaration -Wno-unknown-warning-option
-MCCA_CXXFLAGS_PIE = $(MCCA_COMFLAGS) -O2 -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 \
+	$(MCCA_CODEFLAGS) -Wno-incompatible-library-redeclaration -Wno-unknown-warning-option
+MCCA_CXXFLAGS = $(MCCA_COMFLAGS) -O2 $(MCCA_CPUFLAGS) \
 	-fno-builtin -nostdlib -nostdinc++ -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections \
-	-fPIC -fno-exceptions -fno-rtti -fno-use-cxa-atexit \
+	$(MCCA_CODEFLAGS) -fno-exceptions -fno-rtti -fno-use-cxa-atexit \
 	-Wno-incompatible-library-redeclaration -Wno-invalid-constexpr -Wno-empty-body -Wno-unknown-warning-option
-MCCA_LDLIBS_PIE = -Wl,-pie $(MCCA_CRT0) $(MCCA_LIBC_PIC) $(MCCA_BUILTINS) -fuse-ld=lld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-e,_start -Wl,--build-id=none -Wl,-s
+MCCA_LDLIBS = $(MCCA_LINKFLAGS) $(MCCA_CRT0) $(MCCA_LIBC) $(MCCA_BUILTINS) -fuse-ld=lld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-e,_start -Wl,--build-id=none -Wl,-s
 
 # [useless]
 # apps=\
@@ -69,147 +111,150 @@ apps=\
 all: $(apps)
 
 # An undefined root retains the executable note through --gc-sections and -s.
-$(MCCA_HEAP_APPS): MCCA_LDLIBS_PIE += -Wl,-u,__mcca_heap_note
+ifeq ($(cpu),cm7)
+$(MCCA_HEAP_APPS): MCCA_LDLIBS += -Wl,-u,__mcca_heap_note
+endif
 
-$(BIN_DIR)/testpie: subapps/testpie.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK testpie (NoMMU PIE)"
+$(BIN_DIR)/testpie: subapps/testpie.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK testpie ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/fault: subapps/fault.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK fault (NoMMU PIE)"
+$(BIN_DIR)/fault: subapps/fault.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK fault ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/loop_echo: subapps/_basic/loop_echo.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK loop_echo (NoMMU PIE)"
+$(BIN_DIR)/loop_echo: subapps/_basic/loop_echo.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK loop_echo ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/cot: $(COTLAB_SOURCES) $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK cot (NoMMU PIE)"
+$(BIN_DIR)/cot: $(COTLAB_SOURCES) $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK cot ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
 	@test -n "$(strip $(COTLAB_SOURCES))" || { echo "COTLAB sources not found under $(COTLAB_DIR)/src" >&2; exit 1; }
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -D_NOMMU -o $@ \
-		$(COTLAB_SOURCES) $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) $(MCCA_NOMMU_FLAGS) -o $@ \
+		$(COTLAB_SOURCES) $(MCCA_LDLIBS)
 
-$(BIN_DIR)/free: subapps/free.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK free (NoMMU PIE)"
+$(BIN_DIR)/free: subapps/free.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK free ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/top: subapps/top.cpp include/syscall.hpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK top (NoMMU PIE)"
+$(BIN_DIR)/top: subapps/top.cpp include/syscall.hpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK top ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/ls: $(UNISYM_UTILITIES_DIR)/ls.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK ls (NoMMU PIE)"
+$(BIN_DIR)/ls: $(UNISYM_UTILITIES_DIR)/ls.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK ls ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/echo: $(UNISYM_UTILITIES_DIR)/echo.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK echo (NoMMU PIE)"
+$(BIN_DIR)/echo: $(UNISYM_UTILITIES_DIR)/echo.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK echo ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/cat: $(UNISYM_UTILITIES_DIR)/cat.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK cat (NoMMU PIE)"
+$(BIN_DIR)/cat: $(UNISYM_UTILITIES_DIR)/cat.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK cat ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/cp: $(UNISYM_UTILITIES_DIR)/cp.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK cp (NoMMU PIE)"
+$(BIN_DIR)/cp: $(UNISYM_UTILITIES_DIR)/cp.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK cp ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/clear: $(UNISYM_UTILITIES_DIR)/clear.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK clear (NoMMU PIE)"
+$(BIN_DIR)/clear: $(UNISYM_UTILITIES_DIR)/clear.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK clear ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/grep: $(UNISYM_UTILITIES_DIR)/grep.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK grep (NoMMU PIE)"
+$(BIN_DIR)/grep: $(UNISYM_UTILITIES_DIR)/grep.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK grep ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/mkdir: $(UNISYM_UTILITIES_DIR)/mkdir.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK mkdir (NoMMU PIE)"
+$(BIN_DIR)/mkdir: $(UNISYM_UTILITIES_DIR)/mkdir.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK mkdir ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/mv: $(UNISYM_UTILITIES_DIR)/mv.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK mv (NoMMU PIE)"
+$(BIN_DIR)/mv: $(UNISYM_UTILITIES_DIR)/mv.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK mv ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/pwd: $(UNISYM_UTILITIES_DIR)/pwd.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK pwd (NoMMU PIE)"
+$(BIN_DIR)/pwd: $(UNISYM_UTILITIES_DIR)/pwd.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK pwd ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/rm: $(UNISYM_UTILITIES_DIR)/rm.c $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK rm (NoMMU PIE)"
+$(BIN_DIR)/rm: $(UNISYM_UTILITIES_DIR)/rm.c $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK rm ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CC) $(MCCA_CFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CC) $(MCCA_CFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/sleep: $(UNISYM_UTILITIES_DIR)/sleep.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK sleep (NoMMU PIE)"
+$(BIN_DIR)/sleep: $(UNISYM_UTILITIES_DIR)/sleep.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK sleep ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/whoami: $(UNISYM_UTILITIES_DIR)/whoami.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK whoami (NoMMU PIE)"
+$(BIN_DIR)/whoami: $(UNISYM_UTILITIES_DIR)/whoami.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK whoami ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/id: $(UNISYM_UTILITIES_DIR)/id.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK id (NoMMU PIE)"
+$(BIN_DIR)/id: $(UNISYM_UTILITIES_DIR)/id.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK id ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/netinfo: subapps/netinfo.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK netinfo (NoMMU PIE)"
+$(BIN_DIR)/netinfo: subapps/netinfo.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK netinfo ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.com.hpp include/console.hpp $(wildcard include/autoconf.h) $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK chserial (NoMMU PIE)"
+$(BIN_DIR)/chserial: subapps/chserial.cpp include/distrib.hpp include/taskman.com.hpp include/console.hpp $(wildcard include/autoconf.h) $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK chserial ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/testudp: subapps/testudp.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK testudp (NoMMU PIE)"
+$(BIN_DIR)/testudp: subapps/testudp.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK testudp ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/testtcp: subapps/testtcp.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK testtcp (NoMMU PIE)"
+$(BIN_DIR)/testtcp: subapps/testtcp.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK testtcp ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/sysc: subapps/sysc.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK sysc (NoMMU PIE)"
+$(BIN_DIR)/sysc: subapps/sysc.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK sysc ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/playmzk: subapps/playmzk.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK playmzk (NoMMU PIE)"
+$(BIN_DIR)/playmzk: subapps/playmzk.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK playmzk ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/playmov: subapps/playmov.cpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK playmov (NoMMU PIE)"
+$(BIN_DIR)/playmov: subapps/playmov.cpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK playmov ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $< $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $< $(MCCA_LDLIBS)
 
-$(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(MCCA_CRT0) $(MCCA_LIBC_PIC)
-	@echo "MK ribbon (NoMMU PIE)"
+$(BIN_DIR)/ribbon: $(wildcard subapps/ribbon/*.cpp) subapps/ribbon/ribbon.hpp $(MCCA_CRT0) $(MCCA_LIBC)
+	@echo "MK ribbon ($(MCCA_IMAGE_KIND))"
 	@mkdir -p $(BIN_DIR)
-	@$(MCCA_CXX) $(MCCA_CXXFLAGS_PIE) -o $@ $(wildcard subapps/ribbon/*.cpp) $(MCCA_LDLIBS_PIE)
+	@$(MCCA_CXX) $(MCCA_CXXFLAGS) -o $@ $(wildcard subapps/ribbon/*.cpp) $(MCCA_LDLIBS)
 
 clean:
 	@rm -rf $(BIN_DIR)
 
 # Keep source prerequisites first because the single-source recipes use $<.
 $(apps): $(MCCA_SYSROOT)/usr/include/aaaaa.h $(MCCA_HEAP_HEADER) subapps/Makefile.clang.a32
+endif

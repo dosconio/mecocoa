@@ -20,7 +20,6 @@
 #include <c/driver/RCC/RCC-registers.hpp>
 #include <c/format/filesys/FAT.h>
 #include <cstddef>
-#include "openedv-loader/metutor.h"
 #include "boards/mp135-openedv/unicfg.hpp"
 
 using namespace uni;
@@ -45,6 +44,7 @@ namespace {
 	alignas(32) byte fat_table_sector[kSectorSize];
 	alignas(32) byte image_header[kSectorSize];
 	stduint loader_heap_cursor = kLoaderHeapBegin;
+	auto& status_led = GPIO[BoardConfig::Gpio::StatusLed::Port][BoardConfig::Gpio::StatusLed::Pin];
 
 	stduint ReadLe32(const byte* source) {
 		return stduint(source[0]) | (stduint(source[1]) << 8) |
@@ -191,19 +191,25 @@ fn main() -> int {
 	uint32 kernel_entry = 0;
 	const KernelLoadResult result = LoadKernelFromFat(kernel_entry);
 	if (result != KernelLoadResult::Success) loop;
+	// Leave SDMMC in its deinitialized state before the kernel takes ownership.
+	asrtret(SDCard1.canMode());
 	Handler_t kernel = (Handler_t)kernel_entry;
 	kernel();
 	loop {
-		LED.Toggle();
+		status_led.Toggle();
 		SysDelay(2000);
 	}
 }
+
+extern bool init_clock(void);
+
+#define init_specific() StrAppend(_IDN_BOARD, BOARD_DETAIL)
 
 uni::OstreamTrait* con0_out;
 static bool init() {
 	if (!init_specific() || !init_clock()) return false;
 	// LED
-	LED.setMode(GPIOMode::OUT_PushPull);
+	status_led.setMode(BoardConfig::Gpio::StatusLed::Mode);
 	if (!XART4.canMode()) return false;
 	if (!ConfigDeviceClock(uni::QrsDeviceList::XART4)) return false;
 	if (!ConfigDeviceGPIN(uni::QrsDeviceList::XART4)) return false;
@@ -316,7 +322,7 @@ _ESYM_C void assert_failed(void) { erro(); }
 
 void erro(const char*) {
 	loop{
-		LED.Toggle();
+		status_led.Toggle();
 		SysDelay(2000);
 	}
 }

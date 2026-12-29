@@ -7,6 +7,9 @@
 #include <c/format/ELF.h>
 #include "../include/filesys.hpp"
 #include "../include/sysinfo.hpp"
+#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32 && CONFIG_ENABLE_MMU
+#include <c/proctrl/ARM/cortex_a7.h>
+#endif
 #if CONFIG_ENABLE_MMU
 namespace uni {
 	bool RegisterSharedFileAlias(vfs_inode* inode, uint64 file_offset,
@@ -295,6 +298,42 @@ stduint Taskman::CreatePaging(ProcessBlock *ppb, byte ring, stduint stack_norm) 
                 PGPROP_present | PGPROP_writable);
 	return ppb->paging.MakeSATP();
 
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	if (ring == RING_M) {
+		ppb->paging.root_level_page = kernel_paging.root_level_page;
+		return _IMM(ppb->paging.root_level_page);
+	}
+	stduint ttbcr;
+	__get_CP(15, 0, ttbcr, 2, 0, 2);
+	// The A7 bring-up uses one full short-descriptor TTBR0 address space.
+	if (ttbcr != 0) return 0;
+	ppb->paging.Reset();
+	if (!ppb->paging.root_level_page || !kernel_paging.root_level_page) return 0;
+	stduint ctr;
+	// ARM ARM DDI 0406C: CTR.DminLine gives the cache-line size in words.
+	__get_CP(15, 0, ctr, 0, 0, 1);
+	const stduint line_size = stduint(4) << ((ctr >> 16) & 15u);
+	for (stduint index = 0; index < 4096; index++) {
+		PageEntry inherited = kernel_paging.root_level_page[index];
+		if (inherited.isTable(1)) {
+			auto* table = (PageEntry*)mempool.allocate(0x1000, PAGESIZE_4KB);
+			if (!table) return 0;
+			MemCopyN(table, (void*)inherited.getAddress(1), 0x400);
+			inherited.l1p_table_entry.address = _IMM(table) >> 10;
+			for (stduint offset = 0; offset < 0x400; offset += line_size)
+				__set_DCCMVAC(uint32(_IMM(table) + offset));
+		}
+		ppb->paging.root_level_page[index] = inherited;
+	}
+	if (!ppb->paging.Map(_IMM(ppb->main_thread->stack_lineaddr), stack_norm,
+		ppb->main_thread->stack_size, PAGESIZE_4KB,
+		PGPROP_present | PGPROP_writable | PGPROP_user_access |
+		PGPROP_nonexecutable | PGTYPE_writeback)) return 0;
+	for (stduint offset = 0; offset < 0x4000; offset += line_size)
+		__set_DCCMVAC(uint32(_IMM(ppb->paging.root_level_page) + offset));
+	__DSB();
+	return _IMM(ppb->paging.root_level_page);
+
 	#endif
 	return nil;
 }
@@ -513,10 +552,11 @@ ProcessBlock* Taskman::Create(void* entry, byte ring, bool append)
 
 	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
 	tb->stack_size = DEFAULT_STACK_SIZE;
-	tb->stack_lineaddr = (byte*)mempool.allocate(tb->stack_size, 3);
+	// A user stack owns whole pages; its SVC stack remains privileged.
+	tb->stack_lineaddr = (byte*)mempool.allocate(tb->stack_size,
+		ring == RING_U ? PAGESIZE_4KB : 3);
 	tb->stack_levladdr = (byte*)mempool.allocate(tb->stack_size, 3);
-	if (!tb->stack_lineaddr || tb->stack_lineaddr == (byte*)~_IMM0 ||
-		!tb->stack_levladdr || tb->stack_levladdr == (byte*)~_IMM0) {
+	auto discard = [&]() -> ProcessBlock* {
 		if (tb->stack_lineaddr && tb->stack_lineaddr != (byte*)~_IMM0)
 			mempool.deallocate(tb->stack_lineaddr, tb->stack_size);
 		if (tb->stack_levladdr && tb->stack_levladdr != (byte*)~_IMM0)
@@ -527,11 +567,50 @@ ProcessBlock* Taskman::Create(void* entry, byte ring, bool append)
 		ppb->thread_list_head = nullptr;
 		ProcessBlock::Release(ppb);
 		return nullptr;
-	}
+	};
+	if (!tb->stack_lineaddr || tb->stack_lineaddr == (byte*)~_IMM0 ||
+		!tb->stack_levladdr || tb->stack_levladdr == (byte*)~_IMM0)
+		return discard();
+	if (ring == RING_U) MemSet(tb->stack_lineaddr, 0, tb->stack_size);
 	*(stduint*)tb->stack_lineaddr = 0xDEADBEEF;
 	*(stduint*)tb->stack_levladdr = 0xDEADBEEF;
 	#if CONFIG_ENABLE_MMU
-	ppb->paging.root_level_page = kernel_paging.root_level_page;
+	if (ring == RING_U) {
+		stduint ttbcr;
+		__get_CP(15, 0, ttbcr, 2, 0, 2);
+		// This bootstrap clone uses the full 4096-entry short-descriptor TTBR0 table.
+		if (ttbcr != 0) return discard();
+		// Own both table levels so permission changes and destruction cannot alter kernel tables.
+		ppb->paging.Reset();
+		if (!ppb->paging.root_level_page || !kernel_paging.root_level_page)
+			return discard();
+		stduint ctr;
+		// ARM ARM DDI 0406C: CTR.DminLine gives the cache-line size in words.
+		__get_CP(15, 0, ctr, 0, 0, 1);
+		const stduint line_size = stduint(4) << ((ctr >> 16) & 15u);
+		for (stduint index = 0; index < 4096; index++) {
+			PageEntry inherited = kernel_paging.root_level_page[index];
+			if (inherited.isTable(1)) {
+				auto* table = (PageEntry*)mempool.allocate(0x1000, PAGESIZE_4KB);
+				if (!table) return discard();
+				MemCopyN(table, (void*)inherited.getAddress(1), 0x400);
+				// A coarse L2 table has 256 descriptors; preserve its parent's attributes.
+				inherited.l1p_table_entry.address = _IMM(table) >> 10;
+				for (stduint offset = 0; offset < 0x400; offset += line_size)
+					__set_DCCMVAC(uint32(_IMM(table) + offset));
+			}
+			ppb->paging.root_level_page[index] = inherited;
+		}
+		const stduint user_stack = _IMM(tb->stack_lineaddr);
+		if (!ppb->paging.Map(user_stack, user_stack, tb->stack_size, PAGESIZE_4KB,
+			PGPROP_present | PGPROP_writable | PGPROP_user_access |
+			PGPROP_nonexecutable | PGTYPE_writeback)) return discard();
+		// DCCMVAC publishes copied descriptors; DSB completes the cleans before a TTBR switch.
+		for (stduint offset = 0; offset < 0x4000; offset += line_size)
+			__set_DCCMVAC(uint32(_IMM(ppb->paging.root_level_page) + offset));
+		__DSB();
+	}
+	else ppb->paging.root_level_page = kernel_paging.root_level_page;
 	#endif
 	auto& ctx = tb->context;
 	ctx = {};
@@ -550,6 +629,12 @@ ProcessBlock* Taskman::Create(void* entry, byte ring, bool append)
 	_ASM volatile("mrc p15, 0, %0, c2, c0, 2" : "=r"(ctx.TTBCR));
 	_ASM volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(ctx.DACR));
 	_ASM volatile("mrc p15, 0, %0, c13, c0, 1" : "=r"(ctx.CONTEXTIDR));
+	#if CONFIG_ENABLE_MMU
+	if (ring == RING_U) {
+		// ARM ARM DDI 0406C: preserve TTBR0's cacheability/shareability bits for the new root.
+		ctx.TTBR0 = _IMM(ppb->paging.root_level_page) | (ctx.TTBR0 & 0x7Bu);
+	}
+	#endif
 	ctx.FPEXC = 0x40000000u;
 
 	#endif

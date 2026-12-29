@@ -15,7 +15,7 @@ CFLAGS += -nostdlib -fno-builtin -z norelro
 CFLAGS += --static -mno-red-zone -m64  -mno-sse -mno-sse2 -mno-avx -mno-avx2
 # -msoft-float
 CFLAGS += -I$(uincpath) -D_MCCA=0x8664 -D_UEFI -D_DEBUG
-CFLAGS += -Idepends/freetype/x86/include
+CFLAGS += -Idepends/freetype/source/include
 CFLAGS += -fno-strict-aliasing -fno-exceptions -fno-stack-protector -ffreestanding
 CFLAGS += -Wextra -Wno-multichar
 XFLAGS  = $(CFLAGS) -fno-rtti -fno-use-cxa-atexit
@@ -34,7 +34,7 @@ QFLAGS = -drive file=$(ubinpath)/AMD64/OVMF/OVMF_CODE.fd,format=raw,if=pflash -d
 #
 LDFILE  = prehost/$(arch)/$(arch).ld
 LDFLAGS = -T $(LDFILE)
-FREETYPE_X64_LIB = depends/freetype/x86/libfreetype-x64.a
+FREETYPE_X64_LIB = depends/freetype/build/libfreetype-x64.a
 
 
 archdir=$(ubinpath)/AMD64/mecocoa

@@ -16,6 +16,9 @@
 #endif
 
 _ESYM_C void R_SDCARD_INIT();
+#if defined(_MPU_STM32MP13)
+_ESYM_C void SDMMC1_IRQHandler(void);
+#endif
 
 extern file_system_type fs_fat;
 
@@ -34,7 +37,7 @@ static Mutex sd_lock;
 static bool sd_online = false;
 static stduint sd_strikes = 0;
 
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 static DeviceNode* sd_host_node = nullptr;
 static DeviceNode* sd_card_node = nullptr;
 
@@ -48,7 +51,11 @@ static DeviceNode* SdmmcRegisterHost(const char* name, SDMMC_t& host, bool confi
 	SdmmcUpdateClock(node, host);
 	if (!configured) return node;
 
+	#if defined(_MPU_STM32MP13)
+	constexpr auto register_size = (_IMM(SDReg::SIDR) + 1) * sizeof(uint32);
+	#else
 	constexpr auto register_size = (_IMM(SDReg::IPVR) + 1) * sizeof(uint32);
+	#endif
 	const bool ready = Devsman::AddMemoryResource(node, 0, host.getAddress(), register_size) &&
 		Devsman::AddResource(node, DeviceResource{uint16(DeviceResourceType::IrqLine),
 			DeviceResourceFlag_None, 0, uint64(_IMM(host.getRequest())), 1, 0});
@@ -63,7 +70,7 @@ public:
 	uni::StorageTrait& base;
 	bool online = false;
 	SdCardStorage(uni::StorageTrait& stor) : base(stor) { Block_Size = stor.Block_Size; }
-#if defined(_MCU_STM32H7x)
+	#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	HD_Info partitions{};
 	bool layout_ready = false;
 	bool scanning_layout = false;
@@ -82,7 +89,7 @@ public:
 	}
 	virtual bool Read(stduint BlockIden, void* Dest, stduint Times = 1) override {
 		MutexLocal guard(&sd_lock);
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 		if (scanning_layout && (BlockIden >= base.getUnits() || Times > base.getUnits() - BlockIden)) {
 			MemSet(Dest, 0, Times * Block_Size);
 			return false;
@@ -93,7 +100,7 @@ public:
 			sd_strikes = 0;
 			return true;
 		}
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 		if (scanning_layout) {
 			read_failed = true;
 			MemSet(Dest, 0, Times * Block_Size);
@@ -128,7 +135,7 @@ static stduint sd_offline_wait = 0;
 
 static void SdCardPoll(void*, ...);
 
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 static void SdCardSetNodeState(DriverBindingState state) {
 	if (!sd_card_node) return;
 	sd_card_node->fields.binding.state = _IMM(state);
@@ -229,7 +236,12 @@ static int SdCardInit() {
 #else
 	if (!SDCard1.setMode()) return 0;
 #endif
+#if defined(_MPU_STM32MP13)
+	register_interrupt_handler(IRQ_SDMMC1, SDMMC1_IRQHandler);
+	GIC.setPriority(IRQ_SDMMC1, 0x80);
+#else
 	NVIC.setPriority(IRQ_SDMMC1, 6);// above SVCall(15): the blocking SD read spins inside that handler, an equal priority irq would never run there
+#endif
 	SDCard1.Block_Size = 512;
 	SDCard1.storage_method = IOMethod::DMA;
 	if (sd_mounted) {
@@ -238,7 +250,7 @@ static int SdCardInit() {
 		if (sd_storage) sd_storage->online = true;
 		sd_online = true;
 		sd_strikes = 0;
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 		SdCardSetNodeState(DriverBindingState::Started);
 #endif
 		ploginfo("[SD] card back online, units=%u block=%u", SDCard1.getUnits(), SDCard1.Block_Size);
@@ -256,7 +268,7 @@ static bool SdCardMountVolume(uni::StorageTrait& volume, DeviceNode* source, std
 	}
 	// Keep the existing bare FAT fallback after all registered backends have been tried.
 	if (part) return false;
-	#if defined(_MCU_STM32H7x)
+	#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	if (!volume.Read(0, sd_sec_buf) || !SdCardHasFatBootSector(sd_sec_buf, volume.getUnits())) return false;
 	#endif
 	auto* fs = new uni::FilesysFAT(0, volume, sd_sec_buf, sd_fat_buf);
@@ -279,7 +291,7 @@ static bool SdCardMountVolume(uni::StorageTrait& volume, DeviceNode* source, std
 	return true;
 }
 
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 static bool SdCardMountLayout() {
 	auto& storage = *sd_storage;
 	SdCardRegisterNode();
@@ -317,7 +329,7 @@ static bool SdCardMountLayout() {
 #endif
 
 static bool SdCardMount() {
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	if (sd_online) return SdCardMountLayout();
 #endif
 	int state = SdCardInit();
@@ -341,11 +353,11 @@ static bool SdCardMount() {
 	}
 	if (!sd_storage) sd_storage = new SdCardStorage(SDCard1);
 	if (!sd_storage) return false;
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	sd_storage->layout_ready = false;
 #endif
 	SdCardOnline(true);
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	return SdCardMountLayout();
 #else
 	if (SdCardMountVolume(*sd_storage, nullptr, 0)) return true;
@@ -360,7 +372,7 @@ static void SdCardPoll(void*, ...) {
 	stduint now = tick;
 	if (!sd_last_work || (now - sd_last_work) >= CONFIG_SysTickFreq) {
 		sd_last_work = now;
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 		if (!sd_online) SdCardRemoveNodes();
 		const bool ready = sd_online && sd_mounted;
 #else
@@ -381,7 +393,7 @@ static void SdCardPoll(void*, ...) {
 }
 
 void R_SDCARD_INIT() {
-#if defined(_MCU_STM32H7x)
+#if defined(_MCU_STM32H7x) || defined(_MPU_STM32MP13)
 	sd_host_node = SdmmcRegisterHost("sdmmc1", SDCard1, true);
 	if (!sd_host_node) plogwarn("[SD] SDMMC1 node registration failed");
 	if (!SdmmcRegisterHost("sdmmc2", SDCard2, false)) plogwarn("[SD] SDMMC2 node registration failed");

@@ -4,10 +4,26 @@
 #define _MCCA_MP135_UNICFG_HPP_
 
 #include <cpp/MCU/ST/STM32MP13>
+#include <cpp/Device/GPIO>
 #include <cpp/MCU/_DEVLIST/DEVL-STM32.h>
 #include <c/driver/UART.h>
 
 namespace BoardConfig {
+	namespace Gpio {
+		struct StatusLed {
+			enum : unsigned { Port = 'I', Pin = 3 };
+			static constexpr uni::GPIOMode Mode = uni::GPIOMode::OUT;
+			static constexpr bool ActiveHigh = true;
+		};
+		//    : ! The Pin also CONNECT the JTAG TCK. So using this is bad while debugging !
+		struct Key {
+			enum : unsigned { Port = 'F', Pin = 14 };
+			static constexpr uni::GPIOMode Mode = uni::GPIOMode::IN_Pull;
+			static constexpr bool ActiveHigh = false, PullUp = true;
+			static constexpr uni::GPIORupt::RuptEdge Edge = uni::GPIORupt::Negedge;
+		};
+	}
+
 	namespace Xart4 {
 		// ATK-DLMP135 USB_TTL connects to UART4 through J7.
 		enum : unsigned {

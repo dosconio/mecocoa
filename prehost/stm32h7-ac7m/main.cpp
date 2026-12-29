@@ -6,8 +6,8 @@
 #include "unicfg.hpp"
 
 /*
-make -f accmlib/accma32.clang.make all
-make -f subapps/Makefile.clang.a32 all
+make -f accmlib/accma32.clang.make cpu=cm7 all
+make -f subapps/Makefile.clang.a32 cpu=cm7 all
 */
 
 void BoardInitialize();

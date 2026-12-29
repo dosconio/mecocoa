@@ -8,9 +8,9 @@
 #define MCCA_FREETYPE_SECTION(name)
 #endif
 
-#include "freetype/x86/include/ft2build.h"
-#include "freetype/x86/include/freetype/freetype.h"
-#include "freetype/x86/include/freetype/ftsizes.h"
+#include "freetype/source/include/ft2build.h"
+#include "freetype/source/include/freetype/freetype.h"
+#include "freetype/source/include/freetype/ftsizes.h"
 #include "../include/filesys.hpp"
 
 FT_Library ft_library;

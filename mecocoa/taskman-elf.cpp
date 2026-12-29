@@ -405,10 +405,11 @@ bool Taskman::CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* sourc
 	stduint allocated_page_count = 0;
 	stduint bytes_read = 0; 
 	for0(i, page_count) {
-		auto page_entry = pg.getEntry(_IMM(v_start1));
+		pageint page = v_start1;
+		auto page_entry = pg.getEntry(page);
 		stduint phy;
 		
-		if (_IMM(page_entry) == ~_IMM0 || !page_entry->isPresent()) {
+		if (_IMM(page_entry) == ~_IMM0 || !page_entry->isPresent() || page.crt_level != 0) {
 			phy = _IMM(mempool.allocate(0x1000, 12));
 			if (!phy || phy == ~_IMM0) {
 				RollbackELFPages(pg, allocated_pages.get(), allocated_page_count);
@@ -431,14 +432,15 @@ bool Taskman::CreateELF_Carry(char* vaddr, stduint mem_length, BlockTrait* sourc
 				return false;
 			}
 			allocated_pages[allocated_page_count++] = v_start1;
-			page_entry = pg.getEntry(_IMM(v_start1));
-			if (_IMM(page_entry) == ~_IMM0 || !page_entry->isPresent()) {
+			page = v_start1;
+			page_entry = pg.getEntry(page);
+			if (_IMM(page_entry) == ~_IMM0 || !page_entry->isPresent() || page.crt_level != 0) {
 				plogerro("Mapping failed %[x] -> %[x]", v_start1, phy);
 				RollbackELFPages(pg, allocated_pages.get(), allocated_page_count);
 				return false;
 			}
 		}
-		else phy = page_entry->getAddress(0);
+		else phy = page_entry->getAddress(page.crt_level);
 
 		stduint chunk_size = 0x1000 - compensation;
 		if (chunk_size > mem_length - bytes_read) {
@@ -1017,7 +1019,7 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	#if !CONFIG_ENABLE_MMU
 	if (info && info->identity_change) return nullptr;
 	#endif
-	#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000
+	#if (_MCCA & 0xFF00) == 0x8600 || (_MCCA & 0xFF00) == 0x1000 || (defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
 	#if CONFIG_ENABLE_MMU
 	uint64 image_version = 0;
 	uint64 image_size = 0;
@@ -1046,7 +1048,11 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 		if (units > ~_IMM0 / unit_size) return nullptr;
 		source_size = uint64(units) * unit_size;
 	}
+	#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	const bool map_main_file = false;
+	#else
 	const bool map_main_file = CONFIG_ENABLE_MMU && image_file && ring != RING_M;
+	#endif
 	#if CONFIG_ENABLE_MMU
 	auto program_headers = map_main_file ?
 		uni::make_unique<ELF_PHT_t[]>(header.e_phnum) :
@@ -1090,7 +1096,11 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	image_scope.privileged_stack = stack_ring;
 	#endif
 	if (!stack_norm || !stack_ring) return nullptr;
+	#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	tb->stack_lineaddr = stack_norm;
+	#else
 	tb->stack_lineaddr = (byte*)0x1000;
+	#endif
 	tb->stack_levladdr = stack_ring;
 	// [DIAG] Write stack canary at the bottom of the kernel stack
 	*(stduint*)stack_ring = 0xDEADBEEF;
@@ -1104,10 +1114,36 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 	#endif
 	#elif _MCCA == 0x1032 || _MCCA == 0x1064
 	tb->context.satp = Taskman::CreatePaging(pb, ring, _IMM(stack_norm));
+	#elif defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	const stduint ttbr0 = Taskman::CreatePaging(pb, ring, _IMM(stack_norm));
+	if (!ttbr0) return nullptr;
+	stduint current_ttbr0;
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(current_ttbr0));
+	tb->context = {};
+	const stduint entry_value = _IMM(header.e_entry) + ((header.e_type == ET_DYN) ? 0x400000 : 0);
+	tb->context.pc = entry_value & ~stduint(1);
+	tb->context.lr = entry_value;
+	tb->context.sp = (_IMM(tb->stack_lineaddr) + tb->stack_size) & ~stduint(7);
+	tb->context.SP_svc = (_IMM(tb->stack_levladdr) + tb->stack_size) & ~stduint(7);
+	stduint creator_cpsr;
+	_ASM volatile("mrs %0, cpsr" : "=r"(creator_cpsr));
+	tb->context.CPSR = (ring & 0x1Fu) | (1u << 6) |
+		(creator_cpsr & (1u << 8)) |
+		((entry_value & 1u) ? (1u << 5) : 0u);
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 1" : "=r"(tb->context.TTBR1));
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 2" : "=r"(tb->context.TTBCR));
+	_ASM volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(tb->context.DACR));
+	_ASM volatile("mrc p15, 0, %0, c13, c0, 1" : "=r"(tb->context.CONTEXTIDR));
+	tb->context.TTBR0 = ttbr0 | (current_ttbr0 & 0x7Bu);
+	tb->context.FPEXC = 0x40000000u;
 	#endif
 
 	stduint load_bias = (header.e_type == ET_DYN) ? 0x400000 : 0;
 	tb->context.IP = _IMM(header.e_entry) + load_bias;
+	#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	tb->context.IP &= ~stduint(1);
+	tb->context.LR = _IMM(header.e_entry) + load_bias;
+	#endif
 
 	uni::vfs_file* opened_interp = nullptr;
 	if (!_Taskman_Resolve_Interp(source, header, source_size,
@@ -1134,6 +1170,27 @@ static ProcessBlock* CreateELFImage(BlockTrait* source,
 				program_headers.get(), header.e_phnum, load_bias,
 				(byte*)block_buffer.reflect()))
 			return nullptr;
+	}
+	#endif
+	#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+	// Remove inherited low-address identity mappings before installing ELF-owned pages.
+	for0(i, header.e_phnum) {
+		struct ELF_PHT_t ph;
+		stduint ph_offset = header.e_phoff + header.e_phentsize * i;
+		if (source->Read(ph_offset, &ph, sizeof(ph), (byte*)block_buffer.reflect()) != sizeof(ph))
+			return nullptr;
+		if (ph.p_type != PT_LOAD || !ph.p_memsz) continue;
+		const stduint segment_begin = ph.p_vaddr + load_bias;
+		if (segment_begin < ph.p_vaddr || ph.p_memsz > ~_IMM0 - segment_begin) return nullptr;
+		const stduint map_begin = segment_begin & ~_IMM(PAGE_SIZE - 1);
+		const stduint segment_end = segment_begin + ph.p_memsz;
+		if (segment_end > ~_IMM0 - (PAGE_SIZE - 1)) return nullptr;
+		const stduint map_end = (segment_end + PAGE_SIZE - 1) & ~_IMM(PAGE_SIZE - 1);
+		if (!pb->paging.Unmap(map_begin, map_end - map_begin)) {
+			plogerro("%s: failed to clear inherited ELF range [%[x],%[x])",
+				__FUNCIDEN__, map_begin, map_end);
+			return nullptr;
+		}
 	}
 	#endif
 	for0(i, header.e_phnum) {

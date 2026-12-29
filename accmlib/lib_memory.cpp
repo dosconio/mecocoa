@@ -10,7 +10,9 @@ class UserHeapMmapAllocator : public uni::trait::Malloc {
 public:
 	virtual void* allocate(stduint size, stduint alignment = 0, stduint boundary = 0) override {
 		stduint page_size = (size + 0xFFF) & ~_IMM(0xFFF);
-		return (void*)syscall(syscall_t::MMAP, page_size, PGPROP_present | PGPROP_writable | PGPROP_user_access, ~_IMM0);
+		void* result = (void*)syscall(syscall_t::MMAP, page_size,
+			PGPROP_present | PGPROP_writable | PGPROP_user_access, ~_IMM0);
+		return result == (void*)~_IMM0 ? nullptr : result;
 	}
 	virtual bool deallocate(void* ptr, stduint size = 0) override {
 		if (!ptr) return true;

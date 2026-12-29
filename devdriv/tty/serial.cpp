@@ -619,7 +619,7 @@ SerialObject& SerialMainUART() {
 
 // Runs from the UART vector, which calls the handler installed by xart_main.setInterrupt.
 void Handint_XART() {
-	// UniSYM calls this handler after abortReceive() disables RXNEIE on overrun.
+	// UniSYM calls this handler after AbortReceive() disables RXNEIE on overrun.
 	if (!_IMM(USART_CR1_RXNEIE(xart_main)) && xart_main.error && !StrCompare(xart_main.error, "ORE")) {
 		serial_xart.ReportReceiveLoss();
 		// RM0433 USART_RQR/USART_ICR: discard pending data before rearming continuous RX.

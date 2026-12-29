@@ -13,10 +13,11 @@ her-note: false
 - **license**: BSD-3-Clause license
 
 **Dependence** :
-- Ubuntu (Dev.Env)
 - GCC and GLIBC
+	- `arm-none-eabi-* (Arm GNU Toolchain 12.2.MPACBTI-Rel1 (Build arm-12-mpacbti.34)) 12.2.1 20230214`
+- LLVM Clang
 - QEMU, or x86 native virtual machines
-- EDK2
+- EDK2 if using UEFI
 	- git clone https://github.com/tianocore/edk2.git
 	- git checkout edk2-stable202502 # edk2-stable202208
 	- git submodule update --init --recursive
@@ -31,9 +32,11 @@ EDK2: mcca
 FreeType 2.14.3: mcca
 ```
 
-**Branch**
-	- `main`/master: add new features and test for UNISYM.
-	- `tutorial` (TODO)
+The master uses magice and unic/c++, `mulango` provides other implementations
+- `c++` modcpp or stlcpp(stdcpp)
+- `d`
+- `kotlin`
+- `rust`
 
 ## Requirement
 
@@ -45,14 +48,6 @@ Hardware
 Development-Environment
 - `(Stable)` Ubuntu 22.04, gcc 11.4.0, qemu 9.2.4
 - `(Newest)` ArchLinux, gcc, qemu
-
-## Programming
-
-The master uses magice and unic/c++, `mulango` provides other implementations
-- `c++` modcpp or stlcpp(stdcpp)
-- `d`
-- `kotlin`
-- `rust`
 
 
 
@@ -82,33 +77,7 @@ Format $board-architecture(-mode)$
 * (ISA) x86&64 modes: real16 <=> flap32 <=> long64, uefi64. No IA-64
 * (board) aTX for IBM, ATX, ITX ...
 
-Kernel Name:
-- mx86.elf
-- mx64.elf
-- ux64.elf
+## Build and Run
 
-## Configuration
-
-- arch
-- **macro** PCU_CORES_MAX
-
-## Toolchain
-
-Build
-- `arm-none-eabi-* (Arm GNU Toolchain 12.2.MPACBTI-Rel1 (Build arm-12-mpacbti.34)) 12.2.1 20230214`
-
-Build Example:
-- `x86` Intel x86/64 (i586+)
-	- `make` -> mx32.elf
-	- `make install -f configs/atx-x86-flap32.make` for grub bootstraps
-- `x64` AMD64 (IA-32e)
-	- `arch=atx-x64-long64 make` -> mx64.elf
-	- `arch=atx-x64-uefi64 make` -> ux64.elf
-
-Emulate
-- VMware, VMBox, Bochs, QEMU-system-i386(9.2.4), TODO(Simics,Wel)
-
-## Test
-
-x86 : QEMU, VMware. (VMBox and Bochs are cancelled)
+Font：`make -C depends/freetype clean x86 x64 ac7m-keil ac7m-gcc`
 

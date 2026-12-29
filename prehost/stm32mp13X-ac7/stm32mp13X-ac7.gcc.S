@@ -34,6 +34,8 @@
 	.extern IRQ_EndOfInterrupt
 	.extern _ZN7Taskman8ScheduleEb // Taskman::Schedule(bool)
 	.extern exception_handler
+	.extern ResolveUserDataAbort
+	.extern DataAbortFatal
 	.extern syscall
 
 // Return the registration bounds collected by the kernel linker script.
@@ -83,7 +85,65 @@ RMOD_BoundLimit:
 
 	fatal_exception Undef_Handler, 1
 	fatal_exception PAbt_Handler, 3
-	fatal_exception DAbt_Handler, 4
+	.section .text.DAbt_Handler, "ax", %progbits
+	.balign 4
+	.thumb
+	.global DAbt_Handler
+	.type DAbt_Handler, %function
+	.thumb_func
+DAbt_Handler:
+	cpsid	if
+	// DataAbort LR points eight bytes past the faulting instruction.
+	sub	lr, lr, #8
+	// Save the abort return frame on the current task's SVC stack.
+	srsdb	sp!, #MODE_SVC
+	cps	#MODE_SVC
+	stmdb	sp!, {r0-r12, lr}
+	mov	r4, sp
+
+	// Only user-mode aborts may be resumed; kernel aborts remain fatal.
+	ldr	r0, [r4, #60]
+	and	r1, r0, #0x1f
+	cmp	r1, #0x10
+	bne	.Ldabt_unhandled
+
+	// Pass DFAR and DFSR to the existing VMA fault resolver.
+	mrc	p15, 0, r0, c6, c0, 0
+	mov	r5, r0
+	mrc	p15, 0, r1, c5, c0, 0
+	mov	r6, r1
+	bl	ResolveUserDataAbort
+	cmp	r0, #0
+	bne	.Ldabt_retry
+
+	// Preserve the old diagnostic path for an unhandled user abort.
+	mov	r0, r4
+	mov	r1, r5
+	mov	r2, r6
+	ldr	r3, [r4, #56]
+	bl	DataAbortFatal
+	b	.Ldabt_stop
+
+.Ldabt_retry:
+	mov	sp, r4
+	ldmia	sp!, {r0-r12, lr}
+	// Restore SPSR and retry the instruction that faulted.
+	rfeia	sp!
+	.size DAbt_Handler, .-DAbt_Handler
+	.ltorg
+
+.Ldabt_unhandled:
+	mrc	p15, 0, r5, c6, c0, 0
+	mrc	p15, 0, r6, c5, c0, 0
+	mov	r0, r4
+	mov	r1, r5
+	mov	r2, r6
+	ldr	r3, [r4, #56]
+	bl	DataAbortFatal
+.Ldabt_stop:
+	cpsid	if
+	wfi
+	b	.Ldabt_stop
 	fatal_exception Rsvd_Handler, 5
 	fatal_exception FIQ_Handler, 7
 

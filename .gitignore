@@ -20,3 +20,4 @@ language.settings.xml
 #
 depends/fonts/
 depends/*.zip
+depends/freetype/build/

@@ -664,8 +664,8 @@
       <tvExp>0</tvExp>
       <tvExpOptDlg>0</tvExpOptDlg>
       <bDave2>0</bDave2>
-      <PathWithFileName>..\..\..\..\depends\freetype\x86\libfreetype-ac7m.a</PathWithFileName>
-      <FilenameWithoutPath>libfreetype-ac7m.a</FilenameWithoutPath>
+      <PathWithFileName>..\..\..\..\depends\freetype\build\libfreetype-ac7m-keil.a</PathWithFileName>
+      <FilenameWithoutPath>libfreetype-ac7m-keil.a</FilenameWithoutPath>
       <RteFlg>0</RteFlg>
       <bShared>0</bShared>
     </File>

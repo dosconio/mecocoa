@@ -32,7 +32,7 @@ SECTIONS
 	/* FreeType */
 	.ft : {
 		*/mcca-atx-x86-flap32/freetype.o(.text .text.* .rodata .rodata.* .data .data.* .got)
-		depends/freetype/x86/libfreetype.a:(.data .data.* .data.rel.ro .data.rel.ro.* .got)
+		depends/freetype/build/libfreetype.a:(.data .data.* .data.rel.ro .data.rel.ro.* .got)
 	} > RAM2
 	/* Bitmap fonts */
 	.font : {

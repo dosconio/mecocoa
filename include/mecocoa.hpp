@@ -37,13 +37,6 @@
 #include "config-embed.h"
 #endif
 
-// _MCCA MAGIC byte3: 0x10..0x19 Cortex-A, 0x1A Cortex-M, 0x1B Cortex-R, 0x00 means no MAGIC
-#if defined(_MCCA) && ((_MCCA >> 24) == 0x1A)
-	#define _ARCH_ARM_ProfileM
-#elif defined(_MCCA) && ((_MCCA >> 24) >= 0x10) && ((_MCCA >> 24) <= 0x1B)
-	#define _ARCH_ARM_ProfileA
-#endif
-
 #if 1
 #define KASSERT(x) do { if (!(x)) plogerro("assert: %s", #x); } while (0)
 #else
@@ -62,6 +55,10 @@
 #ifndef _DEV_KEIL
 #define _HER_TIME_H
 #define _TIME_H	1
+#endif
+
+#if (_MCCA & 0xFF00) == 0x2000// ARM
+#include <c/proctrl/ARM.h>
 #endif
 
 #include <c/consio.h>
@@ -148,6 +145,8 @@ extern "C" void register_interrupt_handler(stduint irq_id, Handler_t handler);
 #define ARCH_NAME "x64"
 #elif defined(_ARCH_ARM_ProfileM) && (_MCCA == 0x1A072032)
 #define ARCH_NAME "ac7m"
+#elif defined(_ARCH_ARM_ProfileA) && (_MCCA == 0x10072032)
+#define ARCH_NAME "ac7"
 #endif
 
 //

@@ -27,6 +27,9 @@ namespace uni {
 	bool FlushSharedFilePage(uint64 identity, uint64 file_offset);
 	bool FlushSharedFilePageWithCopyLock(uint64 identity, uint64 file_offset);
 }
+
+static bool PageIsUserAccessible(ProcessBlock* pb, stduint address);
+static bool RemoveInheritedKernelMapping(ProcessBlock* pb, stduint address);
 #endif
 
 stduint MccaMemCopyPPrepared(
@@ -286,10 +289,10 @@ bool PrepareUserBuffer(ProcessBlock* pb, stduint address,
 	const stduint first_page = address & ~_IMM(0xFFF);
 	const stduint last_page = (address + length - 1) & ~_IMM(0xFFF);
 	for (stduint page = first_page;; page += 0x1000) {
-		if (_IMM(pb->paging[page]) == ~_IMM0) {
+		if (!PageIsUserAccessible(pb, page)) {
 			void* physical = pb->EnsureVmaPage(page, write ?
 				VirtualMemoryAccess::Write : VirtualMemoryAccess::Read);
-			if (!physical && (!write || _IMM(pb->paging[page]) == ~_IMM0))
+			if (!physical && !PageIsUserAccessible(pb, page))
 				return false;
 		}
 		pageint page_index = page;
@@ -349,14 +352,26 @@ bool ProcessBlock::FindFreeVmaRange(stduint length, stduint& address) {
 			}
 		}
 		if (occupied) continue;
+		bool range_occupied = false;
 		for (stduint page = candidate; page < candidate + length; page += 0x1000) {
-			if (_IMM(paging[page]) != ~_IMM0) {
+			bool page_occupied;
+			#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+			pageint page_index = page;
+			PageEntry* entry = paging.getEntry(page_index);
+			stduint properties;
+			page_occupied = entry && _IMM(entry) != ~_IMM0 &&
+				(!entry->DecodeLeafProperties(page_index.crt_level, properties) ||
+					(properties & PGPROP_user_access));
+			#else
+			page_occupied = _IMM(paging[page]) != ~_IMM0;
+			#endif
+			if (page_occupied) {
 				candidate = page + 0x1000;
-				occupied = true;
+				range_occupied = true;
 				break;
 			}
 		}
-		if (!occupied) {
+		if (!range_occupied) {
 			address = candidate;
 			return true;
 		}
@@ -993,6 +1008,41 @@ static bool PageAllowsAccess(ProcessBlock* pb, stduint address,
 	return physical != (void*)~_IMM0;
 }
 
+static bool PageIsUserAccessible(ProcessBlock* pb, stduint address) {
+	#if !(defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
+	return _IMM(pb->paging[address]) != ~_IMM0;
+	#else
+	pageint page = address;
+	PageEntry* entry = pb->paging.getEntry(page);
+	stduint properties;
+	const bool accessible = entry && _IMM(entry) != ~_IMM0 &&
+		entry->DecodeLeafProperties(page.crt_level, properties) &&
+		(properties & PGPROP_present) && (properties & PGPROP_user_access);
+	return accessible;
+	#endif
+}
+
+static bool RemoveInheritedKernelMapping(ProcessBlock* pb, stduint address) {
+	#if !(defined(_ARCH_ARM_ProfileA) && __BITS__ == 32)
+	(void)pb;
+	(void)address;
+	return true;
+	#else
+	pageint page = address;
+	PageEntry* entry = pb->paging.getEntry(page);
+	if (!entry || _IMM(entry) == ~_IMM0) return true;
+	stduint properties;
+	if (!entry->DecodeLeafProperties(page.crt_level, properties) ||
+		!(properties & PGPROP_present) || (properties & PGPROP_user_access))
+		return true;
+	// Only replace a 4 KiB inherited leaf; section splitting is separate work.
+	if (page.crt_level != 0) return false;
+	if (!pb->paging.Unmap(address, PAGE_SIZE)) return false;
+	RefreshVirtualAddress(address);
+	return true;
+	#endif
+}
+
 static void ReleaseVmaReadFile(uni::vfs_file* file) {
 	if (!file) return;
 	Filesys::Close(file);
@@ -1086,7 +1136,7 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access, V
 			if (vma.vm_type == VirtualMemoryAreaType::Device ||
 				!VmaAllowsAccess(vma, access)) return nullptr;
 			void* physical;
-			if (_IMM(paging[address]) != ~_IMM0)
+			if (PageIsUserAccessible(this, address))
 				return PageAllowsAccess(this, address, access, physical) ? physical : nullptr;
 			expected_type = vma.vm_type;
 			expected_mode = vma.vm_mode;
@@ -1117,7 +1167,7 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access, V
 				const auto& vma = vmas[i];
 				if (address < vma.vm_start || address >= vma.vm_end) continue;
 				void* physical = nullptr;
-				if (_IMM(paging[address]) != ~_IMM0) {
+				if (PageIsUserAccessible(this, address)) {
 					raced = true;
 					raced_allowed = VmaAllowsAccess(vma, access) && PageAllowsAccess(this, address, access, physical);
 					raced_physical = physical;
@@ -1202,7 +1252,7 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access, V
 			const auto& vma = vmas[i];
 			if (address < vma.vm_start || address >= vma.vm_end) continue;
 			if (!VmaAllowsAccess(vma, access)) break;
-			if (_IMM(paging[address]) != ~_IMM0) {
+			if (PageIsUserAccessible(this, address)) {
 				PageAllowsAccess(this, address, access, result);
 				break;
 			}
@@ -1213,7 +1263,8 @@ void* ProcessBlock::EnsureVmaPage(stduint address, VirtualMemoryAccess access, V
 				address - vma.vm_start + vma.file_offset != expected_file_offset)) break;
 			stduint properties = vma.vm_flags & (PGPROP_present |
 				PGPROP_writable | PGPROP_user_access | PGPROP_nonexecutable);
-			if (paging.Map(address, (stduint)physical, 0x1000,
+			if (RemoveInheritedKernelMapping(this, address) &&
+				paging.Map(address, (stduint)physical, 0x1000,
 				PAGESIZE_4KB, properties)) {
 				RefreshVirtualAddress(address);
 				result = physical;

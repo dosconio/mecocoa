@@ -1070,6 +1070,41 @@ void exception_handler(const ExceptionFrame* frame) {
 	for (;;) HALT();
 }
 
+#if defined(_ARCH_ARM_ProfileA) && __BITS__ == 32
+// Resolve a user DataAbort through the existing VMA/page-fault machinery.
+extern "C" bool ResolveUserDataAbort(stduint address, stduint dfsr) {
+	ThreadBlock* thread = Taskman::CurrentTB();
+	ProcessBlock* process = thread ? thread->parent_process : nullptr;
+	if (!process || process->ring != RING_U) return false;
+	const auto access = (dfsr & (1u << 11))
+		? VirtualMemoryAccess::Write : VirtualMemoryAccess::Read;
+	VmaFaultCause cause = VmaFaultCause::None;
+	// Let EnsureVmaPage replace inherited supervisor-only identity mappings.
+	return process->ResolveVmaFault(address, access, false, &cause) != nullptr;
+}
+
+// Keep the existing fatal diagnostic format for an unresolved user abort.
+extern "C" [[noreturn]] __attribute__((no_stack_protector))
+void DataAbortFatal(const uint32* saved, uint32 address, uint32 dfsr,
+	uint32 fault_pc) {
+	ExceptionFrame frame{};
+	for (unsigned i = 0; i < 13; ++i) frame.r[i] = saved[i];
+	frame.exception_lr = fault_pc + 8;
+	frame.saved_cpsr = saved[15];
+	frame.dfsr = dfsr;
+	frame.dfar = address;
+	frame.number = 4;
+	frame.source_valid = 0;
+	_ASM volatile("mrs %0, cpsr" : "=r"(frame.handler_cpsr));
+	_ASM volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(frame.sctlr));
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(frame.ttbr0));
+	_ASM volatile("mrc p15, 0, %0, c2, c0, 2" : "=r"(frame.ttbcr));
+	_ASM volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(frame.dacr));
+	_ASM volatile("mrc p15, 0, %0, c12, c0, 0" : "=r"(frame.vbar));
+	exception_handler(&frame);
+}
+#endif
+
 #pragma GCC pop_options
 
 _ESYM_C

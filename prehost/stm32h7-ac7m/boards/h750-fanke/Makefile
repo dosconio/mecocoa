@@ -25,7 +25,7 @@ OBJCOPY = $(CROSS_COMPILE)objcopy
 SIZE = $(CROSS_COMPILE)size
 
 UNISYM_H7_LIB ?= $(ubinpath)/libSTM32H7.a
-FREETYPE_AC7M_LIB ?= $(REPO_ROOT)/depends/freetype/x86/libfreetype-ac7m-gcc.a
+FREETYPE_AC7M_LIB ?= $(REPO_ROOT)/depends/freetype/build/libfreetype-ac7m-gcc.a
 BUILD_DIR := $(uobjpath)/mcca-$(arch)-gcc
 OUTPUT := $(ubinpath)/mcca-$(arch)-gcc
 ELF := $(OUTPUT).elf
@@ -36,7 +36,7 @@ LD_SCRIPT := $(BOARD_DIR)/mcca.ld
 
 CPUFLAGS := -mcpu=cortex-m7 -mthumb -mfpu=fpv5-d16 -mfloat-abi=hard
 OPT ?= -O1
-CPPFLAGS += -I. -I$(uincpath) -I$(REPO_ROOT)/depends/freetype/x86/include
+CPPFLAGS += -I. -I$(uincpath) -I$(REPO_ROOT)/depends/freetype/source/include
 CPPFLAGS += -D_MCU_STM32H7x -D_HIS_IMPLEMENT -D_MCCA=0x1A072032 -D_OPT_ARM32 -D_DEBUG
 CXXFLAGS += $(CPUFLAGS) $(OPT) -g3 -std=gnu++20 -ffreestanding -nostdinc++
 CXXFLAGS += -fno-builtin -fno-strict-aliasing -fno-stack-protector -fno-pic -fno-pie
@@ -119,7 +119,7 @@ $(UNISYM_H7_LIB):
 
 $(FREETYPE_AC7M_LIB):
 	@echo "Missing FreeType Cortex-M7 library: $@" >&2
-	@echo "Build depends/freetype/x86/libfreetype-ac7m-gcc.a first, or set FREETYPE_AC7M_LIB." >&2
+	@echo "Build depends/freetype/ac7m-gcc first, or set FREETYPE_AC7M_LIB." >&2
 	@exit 1
 
 $(ELF): $(OBJECTS) $(FREETYPE_AC7M_LIB) $(UNISYM_H7_LIB) $(LD_SCRIPT) $(H750_MAKEFILE)

@@ -11,6 +11,15 @@ syscall_bridge:
 	svc #0
 	bx lr
 
+#if defined(__ARM_ARCH_7A__)
+	.global __sigrestorer
+	.thumb_func
+__sigrestorer:
+	movs r0, #0x16// syscall_t::SIGR; the kernel must restore the saved signal frame.
+	svc #0
+	udf #0// A successful sigreturn never returns here.
+#endif
+
 	.global _start
 	.thumb_func
 _start:

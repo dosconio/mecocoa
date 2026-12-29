@@ -1,3 +1,7 @@
+## 2026-12-29
+
+- 21:00（UTC+8） Cortex-A7 接入从系统运行根目录 `ac7/apps/cot` 加载用户 ELF：加入 A-profile ELF 分支、独立短描述 TTBR0 页表与用户栈映射，首轮采用加载时复制 PT_LOAD 页面，待 SD 挂载完成后启动 cot。
+
 ## 2026-12-11
 
 - 统一 x86/x64、STM32H7 与 RISC-V 串口输入经 `SerialObject::Receive()` 按 `SerialType` 处理；不新增 RX 队列或串口事件。
